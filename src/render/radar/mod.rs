@@ -61,6 +61,6 @@ mod visibility;
 mod visibility_cache;
 pub(crate) use visibility::RadarFacts;
 
-#[cfg(all(test, tests_app_presentation))]
+#[cfg(all(test, tests_render_a_r))]
 #[path = "../../app/presentation/renderer_tests/live_world_minimap_tests.rs"]
 mod live_world_minimap_tests;

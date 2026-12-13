@@ -688,6 +688,10 @@ fn engine_per_client_reads_have_pinned_callers() {
                 // IsTimerVisible's observer case, as for `current_house`.
                 ("sim/superweapon/ares_presentation.rs", 1),
                 ("sim/superweapon/mod.rs", 1),
+                // Telemetry excludes passive observers. Timing host eligibility uses
+                // the shared launch roster, independent of the local viewer.
+                ("sim/telemetry.rs", 1),
+                ("sim/world/network_commands.rs", 1),
                 // The third is `only_ai_compete`: it asks of every House,
                 // and each peer holds the same observer list from the room.
                 ("sim/world/house_defeat.rs", 3),

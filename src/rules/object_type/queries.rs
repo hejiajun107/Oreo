@@ -3,10 +3,10 @@
 //! factory roles, extension keys), plus the projections `RuleSet` stamps in.
 
 use crate::rules::ini_parser::{IniSection, is_native_none_type_name};
+use crate::rules::locomotor_type::LocomotorKind;
 use crate::rules::sound_ini::SoundRegistry;
 use crate::util::native_x87::NativeF64Bits;
 
-#[cfg(feature = "phobos")]
 use super::PhobosOreGathering;
 use super::WEAPON_SLOT_PRIMARY;
 #[cfg(any(test, feature = "test-support"))]
@@ -15,8 +15,90 @@ use super::{BuildCategory, DOCK_CONTACT_LIMIT, FactoryType, HouseMasks, Infantry
 use super::{InfantryInfiltration, InfantryPips, ObjectCategory, ObjectType, PipScale};
 
 impl ObjectType {
+    pub const fn secondary_fire_sequence_land_only(&self) -> Option<bool> {
+        self.secondary_fire_sequence_land_only
+    }
+
+    #[inline]
     pub(crate) fn threat_coefficients(&self) -> super::threat_coefficients::ThreatCoefficients {
         self.threat_coefficients
+    }
+
+    /// Phobos `TechnoTypeExt::MakesWake`: whether the active locomotor leaves a
+    /// wake on water. The type key overrides the `[AudioVisual]` switch for its
+    /// current locomotor; with Phobos off the stock three locomotors answer
+    /// true and Walk remains silent.
+    pub fn makes_wake(
+        &self,
+        locomotor: LocomotorKind,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) -> bool {
+        if !rules.phobos() {
+            return matches!(
+                locomotor,
+                LocomotorKind::Drive | LocomotorKind::Hover | LocomotorKind::Ship
+            );
+        }
+        if !matches!(
+            locomotor,
+            LocomotorKind::Walk | LocomotorKind::Hover | LocomotorKind::Drive | LocomotorKind::Ship
+        ) {
+            return false;
+        }
+        self.makes_wake.unwrap_or(match locomotor {
+            LocomotorKind::Walk => rules.general.walk_locomotor_makes_wake,
+            LocomotorKind::Hover => rules.general.hover_locomotor_makes_wake,
+            LocomotorKind::Drive => rules.general.drive_locomotor_makes_wake,
+            LocomotorKind::Ship => rules.general.ship_locomotor_makes_wake,
+            _ => false,
+        })
+    }
+
+    /// Phobos `TechnoTypeExt::Wake`: the movement wake, else `[General] Wake`.
+    pub fn wake_name<'a>(&'a self, rules: &'a crate::rules::ruleset::RuleSet) -> &'a str {
+        if rules.phobos() {
+            self.wake.as_deref().unwrap_or(&rules.general.wake.name)
+        } else {
+            &rules.general.wake.name
+        }
+    }
+
+    /// Phobos `TechnoTypeExt::Wake_Grapple`: the parasite wake chain.
+    pub fn grapple_wake_name<'a>(&'a self, rules: &'a crate::rules::ruleset::RuleSet) -> &'a str {
+        if rules.phobos() {
+            self.wake_grapple
+                .as_deref()
+                .or(rules.general.wake_grapple.as_deref())
+                .or(self.wake.as_deref())
+                .unwrap_or(&rules.general.wake.name)
+        } else {
+            &rules.general.wake.name
+        }
+    }
+
+    /// Phobos `TechnoTypeExt::Wake_Sinking`: the sinking wake chain.
+    pub fn sinking_wake_name<'a>(&'a self, rules: &'a crate::rules::ruleset::RuleSet) -> &'a str {
+        if rules.phobos() {
+            self.wake_sinking
+                .as_deref()
+                .or(rules.general.wake_sinking.as_deref())
+                .or(self.wake.as_deref())
+                .unwrap_or(&rules.general.wake.name)
+        } else {
+            &rules.general.wake.name
+        }
+    }
+
+    /// The authored Phobos wake inputs, for the multiplayer rules digest.
+    pub(crate) fn phobos_wake_config(
+        &self,
+    ) -> (Option<bool>, Option<&str>, Option<&str>, Option<&str>) {
+        (
+            self.makes_wake,
+            self.wake.as_deref(),
+            self.wake_grapple.as_deref(),
+            self.wake_sinking.as_deref(),
+        )
     }
 
     pub(crate) fn project_threat_coefficients(
@@ -55,6 +137,7 @@ impl ObjectType {
     }
 
     /// GetFLH6F3B28 after GetWeapon has qualified the base or elite record.
+    #[inline]
     pub fn weapon_flh(&self, index: i32, use_elite: bool) -> crate::rules::flh::Flh {
         self.weapon_offsets.weapon(index, use_elite)
     }
@@ -65,6 +148,7 @@ impl ObjectType {
     }
 
     /// Kratos' frozen status inputs for this type (`kratos_freeze`).
+    #[inline]
     pub(crate) fn kratos_freeze(&self) -> &crate::rules::kratos_freeze::FreezeRules {
         &self.kratos_freeze
     }
@@ -135,28 +219,30 @@ impl ObjectType {
 
     /// Phobos `UnitTypeExt`'s gather-overlay lists. Every list is empty for a
     /// type that authors none, which is the constructor state.
-    #[cfg(feature = "phobos")]
     pub fn ore_gathering(&self) -> &PhobosOreGathering {
         &self.ore_gathering
     }
 
-    #[cfg(feature = "phobos")]
     pub(crate) fn project_ore_gathering(&mut self, gathering: &PhobosOreGathering) {
         self.ore_gathering = gathering.clone();
     }
+    #[inline]
     pub(crate) fn emp_rules(&self) -> Option<&crate::rules::ares_emp::EmpTypeRules> {
         self.emp.as_ref()
     }
+    #[inline]
     pub(crate) fn promotion_abilities(
         &self,
     ) -> Option<&crate::rules::ares_abilities::PromotionAbilities> {
         self.promotion_abilities.as_ref()
     }
+    #[inline]
     pub(crate) fn self_attach_effect(
         &self,
     ) -> Option<&crate::rules::ares_warhead::AttachEffectRules> {
         self.self_attach_effect.as_ref()
     }
+    #[inline]
     pub(crate) fn cloak_allowed(&self) -> bool {
         self.cloak_allowed
     }
@@ -218,6 +304,11 @@ impl ObjectType {
     }
 
     /// The type's TechnoTypeExt combat and movement keys.
+    #[inline]
+    pub fn refinery_use_storage(&self) -> bool {
+        self.techno_combat().tiberium().refinery_use_storage()
+    }
+
     pub(crate) fn techno_combat(&self) -> &crate::rules::ares_techno_type::AresTechnoTypeRules {
         &self.techno_combat
     }
@@ -391,13 +482,7 @@ impl ObjectType {
 
     /// `NoSpawnAlt=yes`.
     pub fn no_spawn_alt(&self) -> bool {
-        self.no_spawn_alt_model.is_some()
-    }
-
-    /// The `<TYPE>WO` art a `NoSpawnAlt=yes` type draws while no spawn is
-    /// docked, named after the section.
-    pub fn no_spawn_alt_model(&self) -> Option<&str> {
-        self.no_spawn_alt_model.as_deref()
+        self.no_spawn_alt
     }
 
     /// `SmallVisceroid=` or `LargeVisceroid=` of a VehicleType (UnitType
@@ -446,6 +531,7 @@ impl ObjectType {
     }
 
     /// Ares BuildingTypeExt rubble and repair keys (`rules::ares_building_type`).
+    #[inline]
     pub(crate) fn building_type_ext(
         &self,
     ) -> &crate::rules::ares_building_type::BuildingTypeExtRules {
@@ -667,6 +753,7 @@ impl ObjectType {
         self.explicit_factory.clone_from(state);
     }
 
+    #[inline]
     pub fn armor_id(&self) -> crate::rules::armor::ArmorId {
         self.armor_id
     }
@@ -676,7 +763,6 @@ impl ObjectType {
     }
 
     /// Phobos `ShieldType=`: the bound `[ShieldTypes]` entry name.
-    #[cfg(feature = "phobos")]
     pub(crate) fn shield_type(&self) -> Option<&str> {
         self.shield_type.as_deref()
     }
@@ -696,16 +782,48 @@ impl ObjectType {
 
     /// Phobos extension rank abilities (`ReadAdditionalAbilities`).
     #[cfg(feature = "phobos")]
+    #[inline]
     pub fn phobos_abilities(&self) -> &crate::rules::phobos_crit::PhobosAbilityFlags {
         &self.phobos_abilities
     }
 
     /// Phobos `DigitalDisplayTypes=`, in authored list order.
-    #[cfg(feature = "phobos")]
     pub fn digital_display_types(&self) -> &[String] {
         &self.digital_display_types
     }
 
+    /// Phobos `PassengerDeletion.*`; `None` when the merged section configures
+    /// no positive rate.
+    pub fn phobos_passenger_deletion(
+        &self,
+    ) -> Option<&crate::rules::phobos_passenger_deletion::PassengerDeletionSettings> {
+        self.phobos_passenger_deletion.as_ref()
+    }
+
+    /// Phobos `AutoDeath.*`; `Behavior=` absent disables the mechanism.
+    pub fn phobos_auto_death(&self) -> &crate::rules::phobos_auto_death::AutoDeathTypeSettings {
+        &self.phobos_auto_death
+    }
+
+    /// Phobos `HealthBar.Permanent=`.
+    pub fn health_bar_permanent(&self) -> bool {
+        self.health_bar_permanent
+    }
+
+    /// Phobos `HealthBar.Hide=`.
+    pub fn health_bar_hide(&self) -> bool {
+        self.health_bar_hide
+    }
+
+    /// Phobos `HealthBar.HidePips=`.
+    pub fn health_bar_hide_pips(&self) -> bool {
+        self.health_bar_hide_pips
+    }
+
+    /// Phobos `HealthBar.Permanent.PipScale=`.
+    pub fn health_bar_permanent_pip_scale(&self) -> bool {
+        self.health_bar_permanent_pip_scale
+    }
     /// Phobos `AttachEffect.AttachTypes`, in authored list order.
     #[cfg(feature = "phobos")]
     pub fn attach_effect_attach_types(&self) -> &[String] {
@@ -741,7 +859,6 @@ impl ObjectType {
     }
 
     /// Phobos `DigitalDisplay.Disable=`.
-    #[cfg(feature = "phobos")]
     pub fn digital_display_disable(&self) -> bool {
         self.digital_display_disable
     }
@@ -754,49 +871,41 @@ impl ObjectType {
     }
 
     /// Phobos `DigitalDisplay.Health.FakeAtDisguise=`, `None` when inheriting.
-    #[cfg(feature = "phobos")]
     pub fn digital_display_health_fake_at_disguise(&self) -> Option<bool> {
         self.digital_display_health_fake_at_disguise
     }
 
     /// Phobos `PlacementPreview=` (per building type).
-    #[cfg(feature = "phobos")]
     pub fn placement_preview(&self) -> bool {
         self.placement_preview
     }
 
     /// Phobos `PlacementPreview.Shape=`.
-    #[cfg(feature = "phobos")]
     pub fn placement_preview_shape(&self) -> Option<&str> {
         self.placement_preview_shape.as_deref()
     }
 
     /// Phobos `PlacementPreview.ShapeFrame=`.
-    #[cfg(feature = "phobos")]
     pub fn placement_preview_shape_frame(&self) -> Option<i32> {
         self.placement_preview_shape_frame
     }
 
     /// Phobos `PlacementPreview.Offset=` in leptons.
-    #[cfg(feature = "phobos")]
     pub fn placement_preview_offset(&self) -> [i32; 3] {
         self.placement_preview_offset
     }
 
     /// Phobos `PlacementPreview.Remap=`.
-    #[cfg(feature = "phobos")]
     pub fn placement_preview_remap(&self) -> bool {
         self.placement_preview_remap
     }
 
     /// Phobos `PlacementPreview.Palette=`.
-    #[cfg(feature = "phobos")]
     pub fn placement_preview_palette(&self) -> Option<&str> {
         self.placement_preview_palette.as_deref()
     }
 
     /// Phobos `PlacementPreview.Translucency=`; `None` inherits the global.
-    #[cfg(feature = "phobos")]
     pub fn placement_preview_translucency(
         &self,
     ) -> Option<crate::rules::phobos_placement_preview::Translucency> {
@@ -825,7 +934,6 @@ impl ObjectType {
     }
 
     /// Phobos `InfantryTypeExt::ProneSpeed`, unset when the key is absent.
-    #[cfg(feature = "phobos")]
     pub(crate) const fn prone_speed(&self) -> Option<f64> {
         self.prone_speed
     }
@@ -998,6 +1106,57 @@ impl ObjectType {
         self.pip_wrap
     }
 
+    /// Phobos `TechnoTypeExt::AmmoPipFrame=` (PIPS2 frame, default 13).
+    pub const fn ammo_pip_frame(&self) -> i32 {
+        self.ammo_pip_frame
+    }
+
+    /// Phobos `TechnoTypeExt::EmptyAmmoPipFrame=` (PIPS2 frame, default -1;
+    /// negative draws no empty slot).
+    pub const fn empty_ammo_pip_frame(&self) -> i32 {
+        self.empty_ammo_pip_frame
+    }
+
+    /// Phobos `TechnoTypeExt::AmmoPipWrapStartFrame=` (default 14).
+    pub const fn ammo_pip_wrap_start_frame(&self) -> i32 {
+        self.ammo_pip_wrap_start_frame
+    }
+
+    /// Phobos `TechnoTypeExt::AmmoPipSize=`, `None` for the global size.
+    pub const fn ammo_pip_size(&self) -> Option<[i32; 2]> {
+        self.ammo_pip_size
+    }
+
+    /// Phobos `TechnoTypeExt::AmmoPipOffset=` in pixels (default `0,0`).
+    pub const fn ammo_pip_offset(&self) -> [i32; 2] {
+        self.ammo_pip_offset
+    }
+
+    /// Phobos `TechnoTypeExt::ShowSpawnsPips=` (default true).
+    pub const fn show_spawns_pips(&self) -> bool {
+        self.show_spawns_pips
+    }
+
+    /// Phobos `TechnoTypeExt::SpawnsPipFrame=` (default 1).
+    pub const fn spawns_pip_frame(&self) -> i32 {
+        self.spawns_pip_frame
+    }
+
+    /// Phobos `TechnoTypeExt::EmptySpawnsPipFrame=` (default 0).
+    pub const fn empty_spawns_pip_frame(&self) -> i32 {
+        self.empty_spawns_pip_frame
+    }
+
+    /// Phobos `TechnoTypeExt::SpawnsPipSize=`, `None` for the global size.
+    pub const fn spawns_pip_size(&self) -> Option<[i32; 2]> {
+        self.spawns_pip_size
+    }
+
+    /// Phobos `TechnoTypeExt::SpawnsPipOffset=` in pixels (default `0,0`).
+    pub const fn spawns_pip_offset(&self) -> [i32; 2] {
+        self.spawns_pip_offset
+    }
+
     /// Building4598A0's current-type query: UnitAbsorb OR InfantryAbsorb.
     /// Class-specific entry and lifecycle admission remain with each caller.
     /// Original instructions/readers: procedural_drawing_oracle/absorber_pips.
@@ -1032,6 +1191,7 @@ impl ObjectType {
 
     pub(crate) fn project_infantry_art(&mut self, art: InfantryArt) {
         self.crawls = art.crawls;
+        self.secondary_fire_sequence_land_only = art.secondary_fire_sequence_land_only;
         [
             self.fire_up_frame,
             self.fire_prone_frame,
@@ -1443,6 +1603,7 @@ impl ObjectType {
     /// `WEAPON_SLOT_COUNT`. Ares TechnoTypeClass_LoadFromINI_Weapons1
     /// (10042570, hook 0x7128C0) replaces the stock WeaponN block with
     /// LoadWeapons 10040020, which `native_processing::WeaponSlots` ports.
+    #[inline]
     pub fn weapon_record_count(&self) -> usize {
         self.weapon_list.len()
     }
@@ -1453,11 +1614,13 @@ impl ObjectType {
     /// `Primary=` to the same `+0x898`, so the `TurretCount` branch is decided
     /// while Rules are processed (`native_processing::WeaponSlots`); no reader
     /// has to know which INI keys a type authored.
+    #[inline]
     pub fn weapon_at(&self, index: usize) -> Option<&str> {
         self.weapon_list.get(index).and_then(|slot| slot.as_deref())
     }
 
     /// `EliteWeapon[index]` (`TechnoTypeClass+0xA94 + index*0x1C`).
+    #[inline]
     pub fn elite_weapon_at(&self, index: usize) -> Option<&str> {
         self.elite_weapon_list
             .get(index)
@@ -1470,6 +1633,7 @@ impl ObjectType {
     /// `native_processing::WeaponSlots`. Read it as the native field, not as
     /// "the `Primary=` key": for `[SREF]` and `[YAGGUN]` it holds the
     /// `Weapon1=` weapon even though neither section authors a live `Primary=`.
+    #[inline]
     pub fn primary(&self) -> Option<&str> {
         self.weapon_at(WEAPON_SLOT_PRIMARY)
     }
@@ -1632,6 +1796,7 @@ impl ObjectType {
     }
 
     /// Whether `CanOccupyFire=` lets occupants fire from this building.
+    #[inline]
     pub(crate) fn occupants_fire(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         if self.ra2_occupy_fire {
@@ -1642,6 +1807,7 @@ impl ObjectType {
 
     /// An infantry garrison built as a base defense. The stock YR rules
     /// give this combination to the Soviet Battle Bunker.
+    #[inline]
     pub(crate) fn is_battle_bunker(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         if self.ra2_occupy_fire {
@@ -1658,6 +1824,37 @@ impl ObjectType {
     fn art_silo_damage(&self, art: &crate::rules::art_data::ArtRegistry) -> bool {
         art.resolve_metadata_entry(&self.id, &self.image)
             .is_some_and(|entry| entry.silo_damage)
+    }
+
+    /// The ART `Refinery.UseNormalActiveAnim=` [`crate::rules::ruleset::RuleSet`]
+    /// projected; debug builds compare it with a fresh resolution against
+    /// `rules`' ART. A refinery with it opens with the ordinary active-anim
+    /// slots and keeps them as storage changes (`0x445FE4`, `0x450DAA`).
+    pub fn refinery_use_normal_active_anim(&self, rules: &crate::rules::ruleset::RuleSet) -> bool {
+        debug_assert!(
+            !crate::util::debug_checks::live_read_check_enabled()
+                || self.refinery_use_normal_active_anim
+                    == self.art_refinery_use_normal_active_anim(rules.art()),
+            "{}: Refinery.UseNormalActiveAnim projected from another ART",
+            self.id
+        );
+        self.refinery_use_normal_active_anim
+    }
+
+    /// Store the type's `Refinery.UseNormalActiveAnim=` resolved in `art`.
+    pub(crate) fn project_refinery_use_normal_active_anim(
+        &mut self,
+        art: &crate::rules::art_data::ArtRegistry,
+    ) {
+        self.refinery_use_normal_active_anim = self.art_refinery_use_normal_active_anim(art);
+    }
+
+    fn art_refinery_use_normal_active_anim(
+        &self,
+        art: &crate::rules::art_data::ArtRegistry,
+    ) -> bool {
+        art.resolve_metadata_entry(&self.id, &self.image)
+            .is_some_and(|entry| entry.refinery_use_normal_active_anim)
     }
 
     /// The AI base planning side filter: `AIBasePlanningSide=` (`+0x6D0`) is

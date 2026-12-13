@@ -905,3 +905,19 @@ fn enabling_surface_upgrades_a_resident_body_only_once() {
         assert_eq!(resident.hd_uploads[0].size, native.pixel_size.map(|n| n as u32 * 2));
     }
 }
+
+#[test]
+fn ground_vehicles_get_shadow_models_without_jumpjet_locomotor_warheads() {
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n0=TNK\n1=SHP\n2=TUN\n\
+         [TNK]\nStrength=100\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [SHP]\nStrength=100\nLocomotor={2BEA74E1-7CCA-11d3-BE14-00104B62A16C}\n\
+         [TUN]\nStrength=100\nLocomotor={4A582743-9839-11d1-B709-00A024DDAFD1}\n",
+    ))
+    .unwrap();
+    for id in ["TNK", "SHP", "TUN"] {
+        let shadow = ShadowModel::for_type(&rules, id)
+            .unwrap_or_else(|| panic!("{id} must admit native shadow templates without Magnetron"));
+        assert!(shadow.ground, "{id} should mark ground shadow support");
+    }
+}

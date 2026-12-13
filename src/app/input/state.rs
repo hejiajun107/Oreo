@@ -271,6 +271,8 @@ pub(crate) struct MatchInputState {
     pub(crate) type_select: crate::app::types::TypeSelectInputState,
     /// VERA formation line: its held key and the line being drawn.
     pub(crate) formation_line: super::formation_line::FormationLineState,
+    move_together_key: Option<KeyCode>,
+    move_together_serial: u32,
     /// VERA formation lock: which units keep their places in a move.
     pub(crate) formation_locks: super::formation_lock::FormationLocks,
     pub(crate) planning: crate::app::input::planning_mode::PlanningInputState,
@@ -417,6 +419,28 @@ impl FoundationLatch {
 mod ready_building_placement_tests;
 
 impl MatchInputState {
+    pub(crate) fn press_move_together(&mut self, key: KeyCode) {
+        self.move_together_key = Some(key);
+    }
+
+    pub(crate) fn release_move_together(&mut self, key: KeyCode) {
+        if self.move_together_key == Some(key) {
+            self.move_together_key = None;
+        }
+    }
+
+    /// Separate clicks from one sender even if they share a frame and a lead unit.
+    /// The order carries this number to every peer.
+    pub(crate) fn next_move_group(&mut self) -> u32 {
+        self.move_together_serial = self.move_together_serial.wrapping_add(1);
+        self.move_together_serial
+    }
+
+    pub(crate) fn move_together_held(&self) -> bool {
+        self.move_together_key.is_some()
+    }
+
+
     /// DetermineAction692610 returns the selected object's action early.
     /// With no selection, its armed targeted Super overrides Repair/Sell
     /// and Power at692B06..692B24. Those three bytes are never on together
@@ -736,6 +760,8 @@ impl MatchInputState {
             last_cheer_frame: -100,
             type_select: crate::app::types::TypeSelectInputState::default(),
             formation_line: super::formation_line::FormationLineState::default(),
+            move_together_key: None,
+            move_together_serial: 0,
             formation_locks: super::formation_lock::FormationLocks::default(),
             planning: Default::default(),
             ferry: Default::default(),
@@ -970,6 +996,7 @@ impl MatchInputState {
         self.reset_cheer_clock();
         self.planning.reset();
         self.formation_line = Default::default();
+        self.move_together_key = None;
         self.formation_locks.clear();
         // Its building ids and frames belong to the world that ended.
         self.auto_repair = Default::default();
@@ -1081,6 +1108,7 @@ impl MatchInputState {
                     self.type_select.clear_held();
                 }
                 self.formation_line.release_key(released);
+                self.release_move_together(released);
             }
         }
         self.paused_at_last_event = paused;
@@ -1108,6 +1136,7 @@ impl MatchInputState {
     /// released again.
     pub(crate) fn clear_command_latches(&mut self) {
         self.formation_line.clear_key();
+        self.move_together_key = None;
         self.ferry.disarm();
         self.guard_zone.disarm();
         // A command-latch clear does not end the local planning mode. Keep

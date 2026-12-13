@@ -24,6 +24,7 @@ use crate::rules::locomotor_type::{LocomotorKind, MovementZone};
 use crate::rules::ruleset::RuleSet;
 use crate::sim::ares_firestorm::FirestormHouses;
 use crate::sim::cell_rect::{PlayfieldBounds, cell_is_in_playfield_height_aware};
+use crate::sim::command::MoveTogetherRecord;
 use crate::sim::command::{
     ABSTRACT_OBJECT_TARGET_KIND, CELL_TARGET_KIND, Command, CommandEnvelope, CommandSender,
     MEGAMISSION_ACTION_OFFSET, MEGAMISSION_DESTINATION_KIND_OFFSET,
@@ -90,7 +91,7 @@ impl Simulation {
             &mut self.local_commands,
             &self.dispatch_reserved_slots,
             &mut self.frame_command_admissions,
-            *self.replaying_recorded_commands,
+            self.replaying_recorded_commands,
         )
     }
 }
@@ -151,7 +152,7 @@ impl Simulation {
             &mut self.local_commands,
             &self.dispatch_reserved_slots,
             &mut self.frame_command_admissions,
-            *self.replaying_recorded_commands,
+            self.replaying_recorded_commands,
             command,
         )
     }
@@ -206,7 +207,7 @@ impl Simulation {
             &mut self.local_commands,
             &self.dispatch_reserved_slots,
             &mut self.frame_command_admissions,
-            *self.replaying_recorded_commands,
+            self.replaying_recorded_commands,
             commands,
         )
     }
@@ -678,7 +679,7 @@ impl Simulation {
             &mut self.local_commands,
             &self.dispatch_reserved_slots,
             &mut self.frame_command_admissions,
-            *self.replaying_recorded_commands,
+            self.replaying_recorded_commands,
         )
     }
 }
@@ -745,7 +746,7 @@ impl Simulation {
             &self.local_commands,
             &self.dispatch_reserved_slots,
             &mut self.frame_command_admissions,
-            *self.replaying_recorded_commands,
+            self.replaying_recorded_commands,
             command,
         )
     }
@@ -802,7 +803,7 @@ impl Simulation {
             &self.local_commands,
             &self.dispatch_reserved_slots,
             &mut self.frame_command_admissions,
-            *self.replaying_recorded_commands,
+            self.replaying_recorded_commands,
             commands,
         )
     }
@@ -1352,7 +1353,7 @@ impl Simulation {
             &mut self.local_commands,
             &self.dispatch_reserved_slots,
             &mut self.frame_command_admissions,
-            *self.replaying_recorded_commands,
+            self.replaying_recorded_commands,
         )
     }
 }
@@ -1490,7 +1491,7 @@ impl Simulation {
     ) -> Vec<CommandEnvelope> {
         #[cfg(feature = "debug-tools")]
         self.set_debug_session_context(crate::sim::cheats::DebugSessionContext::Replay);
-        *self.replaying_recorded_commands = true;
+        self.replaying_recorded_commands = true;
         self.frame_command_admissions.clear();
         let commands: Vec<_> = commands.into_iter().collect();
         for recorded in &commands {
@@ -1662,6 +1663,21 @@ impl Simulation {
     fn native_formation_key(
         record: &crate::sim::command::CommandRecord,
     ) -> Option<((u8, i32, u8, i32), u16, u16)> {
+        if let Some(order) = MoveTogetherRecord::decode(record) {
+            let (x, y) = order.destination;
+            let (token, _) = crate::sim::command::MegaMissionTarget::Cell {
+                x: x as i16,
+                y: y as i16,
+            }
+            .token()
+            .ok()?;
+            // Keep each synchronized click separate from ordinary spreads.
+            return Some((
+                (MoveTogetherRecord::OPCODE, order.group as i32, 0, token),
+                x,
+                y,
+            ));
+        }
         let p = record.payload();
         if record.opcode() != MEGAMISSION_OPCODE
             || p[MEGAMISSION_DESTINATION_KIND_OFFSET] != CELL_TARGET_KIND
@@ -1704,6 +1720,9 @@ impl Simulation {
                 _ => None,
             });
         if let Some(record) = raw {
+            if let Some(order) = MoveTogetherRecord::decode(record) {
+                return Some(u64::from(order.actor));
+            }
             let p = record.payload();
             if record.opcode() != MEGAMISSION_OPCODE
                 || p[MEGAMISSION_SOURCE_KIND_OFFSET] != ABSTRACT_OBJECT_TARGET_KIND
@@ -1948,7 +1967,8 @@ pub(super) fn adjust_staged_megamission_destinations(
                     let granted_source = granted_source.filter(|_| {
                         command.admitted_formation_record().is_some_and(|record| {
                             record.house_id() == source
-                                && MegaMissionRecord::decode_planned(record).is_some()
+                                && (MegaMissionRecord::decode_planned(record).is_some()
+                                    || MoveTogetherRecord::decode(record).is_some())
                         })
                     });
                     let capability = if granted_source.is_some() {
@@ -2041,9 +2061,31 @@ pub(super) fn adjust_staged_megamission_destinations(
                 &members[..]
             };
             let mut member_target: Option<GroupMemberTarget> = None;
-            let mut assignments = group_destination::distribute_group_destinations(
+            let plain_move = rules.general.astar_corridor
+                && matches!(key.0.0, 2 | MoveTogetherRecord::OPCODE)
+                && key.0.2 == 0;
+            let mut assignments = group_destination::distribute_on_terrain(
                 clicked_target,
                 native_members,
+                Some(terrain),
+                |member| {
+                    use crate::rules::locomotor_type::{LocomotorKind, SpeedType};
+                    plain_move
+                        && entities.get(member.entity_id).is_some_and(|e| {
+                            e.category() == EntityCategory::Unit
+                                && e.unit_follower().is_none()
+                                && e.locomotor
+                                    .as_ref()
+                                    .is_some_and(|l| l.active_kind() == LocomotorKind::Drive)
+                                && interner.object_type(e.type_ref(), rules).is_some_and(|ty| {
+                                    !ty.is_train
+                                        && matches!(
+                                            ty.speed_type,
+                                            SpeedType::Track | SpeedType::Wheel
+                                        )
+                                })
+                        })
+                },
                 |member, candidate| {
                     if member_target
                         .as_ref()
@@ -2440,8 +2482,8 @@ impl Simulation {
                 DoListInsertion::Back,
             );
         }
-        let mut list = std::mem::take(&mut *self.pending_commands);
-        *self.dispatch_reserved_slots = list.native_occupancy();
+        let mut list = std::mem::take(&mut self.pending_commands);
+        self.dispatch_reserved_slots = list.native_occupancy();
         // One scan per command sender, in sender order. A sender is its
         // House's index, as in gamemd's House scan, unless players share
         // Houses (VERA): each of them then gets its own scan of that House.
@@ -2489,10 +2531,10 @@ impl Simulation {
         let result = list.dispatch(clock, &houses, mode, &mut host);
         let spawned = host.spawned;
         let executed = host.executed;
-        *self.dispatch_reserved_slots = Default::default();
-        let mut newly_admitted = std::mem::take(&mut *self.pending_commands);
+        self.dispatch_reserved_slots = Default::default();
+        let mut newly_admitted = std::mem::take(&mut self.pending_commands);
         list.append_retained(&mut newly_admitted);
-        *self.pending_commands = list;
+        self.pending_commands = list;
         result
             .map(|summary| (summary.executed, spawned))
             .map_err(|cause| (cause, executed, spawned))
@@ -2526,6 +2568,10 @@ fn write_formation_destination(
     .token() else {
         return;
     };
+    if record.opcode() == MoveTogetherRecord::OPCODE {
+        MoveTogetherRecord::assign(record, destination);
+        return;
+    }
     record.payload_mut()[MEGAMISSION_DESTINATION_VALUE_OFFSET..MEGAMISSION_DESTINATION_KIND_OFFSET]
         .copy_from_slice(&token.to_le_bytes());
 }

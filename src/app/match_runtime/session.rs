@@ -460,6 +460,10 @@ pub(crate) struct MatchSession {
     next_match_correlation: u64,
 }
 
+/// LAN startup only. Each stage gets two minutes in 16 ms wall-clock buckets.
+/// Established connections keep their ordinary loss detection timers.
+pub(crate) const LAN_STARTUP_BUCKETS: u32 = 120_000 / 16;
+
 /// One native wall-clock countdown `{start, clock, duration}` in 16 ms
 /// buckets: `0x004F1B00` starts it, `0x004F1B20` reports the remainder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

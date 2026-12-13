@@ -127,6 +127,13 @@ impl ElectricBolts {
         self.targets.clear();
         self.lighting.clear();
         self.camera = viewport.camera;
+        // `viewport.camera` is the battlefield top-left corner, so bolt
+        // projection is client-relative; clip against `[0, 0, w, h]` here and
+        // let the shared line rasterizer apply the docked frame offset once.
+        let client_viewport = SurfaceLineViewport {
+            clip: [0, 0, viewport.clip[2], viewport.clip[3]],
+            ..viewport
+        };
         for bolt in self.live.iter_mut().rev() {
             if bolt.decay != 0 {
                 let draw = ElectricBoltDraw {
@@ -153,7 +160,7 @@ impl ElectricBolts {
                 if draw.draw_as_laser {
                     if bolt.path.is_empty() {
                         draw.lines_with_heights(
-                            viewport,
+                            client_viewport,
                             palette.expect("loaded tactical PALETTE.PAL"),
                             main,
                             |mut line, lift| {
@@ -162,7 +169,7 @@ impl ElectricBolts {
                             },
                         );
                     } else {
-                        draw.advance_cached(viewport, main);
+                        draw.advance_cached(client_viewport, main);
                     }
                     if emit {
                         // The native lifetime is a single bit shifting from
@@ -179,7 +186,7 @@ impl ElectricBolts {
                     }
                 } else {
                     draw.lines_with_heights(
-                        viewport,
+                        client_viewport,
                         palette.expect("loaded tactical PALETTE.PAL"),
                         main,
                         |line, lift| {

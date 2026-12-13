@@ -17,7 +17,7 @@ use crate::map::cell_index::NativeCellIdentity;
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::NativeCellQuery;
 use crate::map::resolved_terrain::SharedCellDummy;
-use crate::rules::locomotor_type::{LocomotorKind, MovementZone};
+use crate::rules::locomotor_type::{LocomotorKind, MovementZone, SpeedType};
 use crate::rules::mission_data::MissionType;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
@@ -31,29 +31,27 @@ use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs};
 use crate::sim::house_diplomacy::HouseAlliances;
 use crate::sim::houses::Houses;
-use crate::sim::intern::StringInterner;
+use crate::sim::intern::{InternedId, StringInterner};
 use crate::sim::mission::MissionId;
 use crate::sim::mission::authority::LiveReadyInputProvider;
 use crate::sim::mission::authority::leave_destination_represented;
 use crate::sim::mission::authority::mission_queue_exact;
-use crate::sim::movement::foot_coordinate::foot_navigation_coordinate;
 use crate::sim::movement::foot_mark::foot_mark_put;
 use crate::sim::movement::foot_mark::foot_mark_remove;
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::movement::navcom::locomotor_stop_moving;
 use crate::sim::movement::path_batch::PathBatch;
 use crate::sim::movement::path_batch::answered_recursion;
-use crate::sim::movement::path_batch::empty_entry_facts;
+use crate::sim::movement::path_batch::sync_entry_facts;
 use crate::sim::movement::path_batch::entry_facts;
 use crate::sim::movement::path_batch::take_batched_search;
 use crate::sim::movement::track_path::assign_null_destination;
 use crate::sim::movement::walk_path::infantry_stop_driver;
-use crate::sim::occupancy::CellObjectMember;
 use crate::sim::occupancy::OccupancyGrid;
 use crate::sim::occupancy::RawCellOccupationGrid;
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::pathfinding::zone_hierarchy::ThreatPrecheckMemo;
-use crate::sim::pathfinding::zone_map::{ZoneGrid, ZoneQueryCell};
+use crate::sim::pathfinding::zone_map::{ZoneGrid, ZoneMap, ZoneQueryCell};
 use crate::sim::pathfinding::{CODE2_CHAIN_MAX_HOPS, TrainSearchPose};
 use crate::sim::rng::SimRng;
 use crate::sim::scenario_session::ScenarioSession;
@@ -72,7 +70,6 @@ use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::SimSoundEvent;
 use crate::sim::world::Simulation;
 use crate::sim::world::WorldMap;
-use crate::sim::world::cell_objects;
 use crate::sim::world::foot_can_enter;
 use crate::sim::world::foot_entry_receiver;
 use crate::sim::world::gated::DebugTools;
@@ -86,6 +83,14 @@ use crate::util::direction::DIRECTION_DELTAS;
 use crate::util::direction_tables::dir_from_facing16;
 #[cfg(test)]
 use crate::util::fixed_math::SIM_ZERO;
+
+/// Facts the path batch needs when this search returns. Each search
+/// records its own observations, including any chosen approach.
+#[derive(Clone, Copy, Default)]
+struct SearchObservations {
+    read_own_cell: bool,
+    files: Option<crate::sim::pathfinding::FileApproach>,
+}
 
 /// AStar429F54's live Foot +1AC receiver: Infantry 0x0051BF90 or Unit
 /// 0x0073F0A0, the one class port behind `Simulation::foot_can_enter`, with
@@ -118,7 +123,7 @@ struct FootSearchEntry<'a> {
     /// at the own cell exactly when it has that index
     /// ([`crate::map::resolved_terrain::ResolvedTerrainGrid::regular_cell_index`]).
     own_index: Option<usize>,
-    /// Whether the search asked about the own cell.
+    /// Whether this search asked about the own cell and which approach it chose.
     ///
     /// This and [`Self::previous`] are cells because the search can only
     /// share the entry: A* and path finishing hold the marker overlay that
@@ -128,11 +133,15 @@ struct FootSearchEntry<'a> {
     /// flood and A* each keep a `&dyn SearchFootEntry` copy of
     /// [`crate::sim::pathfinding::MoverSearchFacts`]. Each search builds its
     /// own entry on the thread that runs it, so no other thread sees them.
-    read_own_cell: std::cell::Cell<bool>,
+    observations: std::cell::Cell<SearchObservations>,
     /// The cell asked from: an expansion asks about up to eight neighbours
     /// from one cell.
     previous: LastRealCell,
     train_pose: Option<TrainSearchPose>,
+    corridor_window: Option<u16>,
+    corridor_vehicle: Option<(u64, InternedId)>,
+    coordinated_departure: bool,
+    approach_zones: Option<&'a ZoneMap>,
     /// A Unit whose type is `Passive=`.
     passive_unit: bool,
     /// The path batch's test whether a re-path goes on
@@ -144,7 +153,7 @@ struct FootSearchEntry<'a> {
 /// The last coordinate whose lookup found a real cell, with that cell. Such
 /// a lookup has no side effect, so it is not repeated; one that misses
 /// stamps the shared Dummy, so it is made at each ask. A cell for the reason
-/// at [`FootSearchEntry::read_own_cell`].
+/// at [`FootSearchEntry::observations`].
 #[derive(Default)]
 struct LastRealCell(std::cell::Cell<Option<((u16, u16), NativeCellIdentity)>>);
 
@@ -184,6 +193,100 @@ pub(super) enum MoverLift {
 }
 
 impl crate::sim::pathfinding::SearchFootEntry for FootSearchEntry<'_> {
+    fn corridor_window(&self) -> Option<u16> {
+        self.corridor_window
+    }
+
+    fn corridor_driver(&self) -> bool {
+        self.corridor_vehicle.is_some() && self.corridor_window.is_some()
+    }
+
+    fn coordinated_departure(&self) -> bool {
+        self.coordinated_departure
+    }
+
+    fn corridor_peer(&self, pos: (u16, u16), layer: MovementLayer) -> Option<(u16, u16)> {
+        use crate::sim::components::NavTargetRef;
+        let (id, owner) = self.corridor_vehicle?;
+        self.occupancy
+            .get(pos.0, pos.1)?
+            .iter_layer(layer)
+            .find_map(|m| {
+                if m.entity_id == id || m.is_building {
+                    return None;
+                }
+                let e = self.entities.get(m.entity_id)?;
+                if e.category() != EntityCategory::Unit || e.owner() != owner {
+                    return None;
+                }
+                match e.navigation.nav_com() {
+                    Some(NavTargetRef::Cell { rx, ry }) => Some((rx, ry)),
+                    None => Some(pos),
+                    _ => None,
+                }
+            })
+    }
+
+    fn passage(
+        &self,
+        grid: &crate::sim::pathfinding::PathGrid,
+        start: (u16, u16),
+        goal: (u16, u16),
+    ) -> Option<crate::sim::pathfinding::Passage> {
+        use crate::sim::components::NavTargetRef;
+        let (id, owner) = self.corridor_vehicle?;
+        if let Some(terrain) = self.terrain
+            && let Some(passage) = crate::sim::pathfinding::Passage::for_bridge(
+                grid,
+                terrain,
+                start,
+                goal,
+                self.corridor_window?,
+                self,
+                self.approach_zones,
+            )
+        {
+            self.observations.update(|seen| SearchObservations {
+                files: passage.files(),
+                ..seen
+            });
+            return Some(passage);
+        }
+        let passage = crate::sim::pathfinding::Passage::for_group(
+            grid,
+            start,
+            goal,
+            self.corridor_window?,
+            id,
+            |(x, y)| {
+                self.occupancy
+                    .get(x, y)
+                    .into_iter()
+                    .flat_map(|cell| cell.iter_layer(MovementLayer::Ground))
+                    .filter_map(move |member| {
+                        if member.is_building || member.entity_id == id {
+                            return None;
+                        }
+                        let peer = self.entities.get(member.entity_id)?;
+                        if peer.owner() != owner || peer.category() != EntityCategory::Unit {
+                            return None;
+                        }
+                        let target = match peer.navigation.nav_com() {
+                            Some(NavTargetRef::Cell { rx, ry }) => (rx, ry),
+                            None => (x, y),
+                            _ => return None,
+                        };
+                        Some((member.entity_id, target))
+                    })
+            },
+        )?;
+        self.observations.update(|seen| SearchObservations {
+            files: passage.files(),
+            ..seen
+        });
+        Some(passage)
+    }
+
     fn train_pose(&self) -> Option<TrainSearchPose> {
         self.train_pose
     }
@@ -207,7 +310,10 @@ impl crate::sim::pathfinding::SearchFootEntry for FootSearchEntry<'_> {
             );
             debug_assert_eq!(at_own, terrain.native_cell_coord(candidate) == own);
             if at_own {
-                self.read_own_cell.set(true);
+                self.observations.update(|seen| SearchObservations {
+                    read_own_cell: true,
+                    ..seen
+                });
             }
         }
         receiver.can_enter(
@@ -217,6 +323,36 @@ impl crate::sim::pathfinding::SearchFootEntry for FootSearchEntry<'_> {
                 height: query.path_height,
                 previous_cell: previous,
             },
+        )
+    }
+
+    #[inline]
+    fn classify_interior_step(
+        &self,
+        from: NativeCellIdentity,
+        candidate: NativeCellIdentity,
+        _from_coord: (u16, u16),
+        _candidate_coord: (u16, u16),
+        direction: i32,
+        path_height: i32,
+    ) -> Result<u8, String> {
+        let receiver = self.receiver.as_ref().map_err(Clone::clone)?;
+        if let (Some(own_index), NativeCellIdentity::Real(index)) = (self.own_index, candidate)
+            && index == own_index
+        {
+            self.observations.update(|seen| SearchObservations {
+                read_own_cell: true,
+                ..seen
+            });
+        }
+        receiver.can_enter_step(
+            candidate,
+            InfantryEntryArgs {
+                direction,
+                height: path_height,
+                previous_cell: Some(from),
+            },
+            true,
         )
     }
     fn hierarchy_house_threat(&self, padded_index: i32) -> Result<i32, String> {
@@ -350,28 +486,49 @@ pub(crate) fn astar_code2_chain(
     };
     let mut list = Some((cell, layer));
     for _ in 0..CODE2_CHAIN_MAX_HOPS {
-        let Some(object) = list.and_then(|(cell, layer)| {
-            cell_objects(occupancy, terrain_objects, cell, layer).find(|object| {
-                let mover = matches!(*object, CellObjectMember::Entity(id) if Some(id) == unlisted);
-                chain.shared &= !mover;
-                !mover
-            })
-        }) else {
+        let Some((cell, layer)) = list else {
             return clears(chain);
         };
-        // A terrain object is no Foot.
-        let CellObjectMember::Entity(id) = object else {
-            return Ok(chain);
+        let mut found_entity: Option<(Option<crate::sim::entity_store::EntitySlot>, u64)> = None;
+        if let Some(cell_occ) = occupancy.get(cell.0, cell.1) {
+            for occ in cell_occ.iter_layer(layer) {
+                // Native Ground cell-list order: non-building entities ->
+                // ground terrain objects -> building entities. A terrain
+                // object is no Foot and jams the chain before any trailing
+                // building is reached or recorded in `chain.named`.
+                if occ.is_building
+                    && layer == MovementLayer::Ground
+                    && terrain_objects.id_at_canonical(cell.0, cell.1).is_some()
+                {
+                    return Ok(chain);
+                }
+                if Some(occ.entity_id) == unlisted {
+                    chain.shared = false;
+                    continue;
+                }
+                found_entity = Some((occ.slot, occ.entity_id));
+                break;
+            }
+        }
+        let Some((slot_hint, id)) = found_entity else {
+            // No entity preceded it on the Ground layer; a terrain object is
+            // no Foot and jams the chain.
+            if layer == MovementLayer::Ground
+                && terrain_objects.id_at_canonical(cell.0, cell.1).is_some()
+            {
+                return Ok(chain);
+            }
+            return clears(chain);
         };
         chain.named |= Code2Chain::name_bit(id);
-        let foot = entities
-            .get(id)
+        let (_, foot) = entities
+            .get_with_slot_hint(slot_hint, id)
             .ok_or("a cell list names a retired object")?;
         if !foot.category().is_foot() {
             return Ok(chain);
         }
         let direction = if !foot.foot_speed.speed_fraction_is_positive() {
-            let Some(&word) = foot.navigation.path_replay().remaining_directions().first() else {
+            let Some(word) = foot.navigation.path_replay().first_direction() else {
                 return clears(chain);
             };
             word & 7
@@ -565,11 +722,11 @@ pub(crate) fn foot_path_request_runs(
 ) -> Result<bool, String> {
     // A batched request waits for the next frame's batch as if the +640
     // timer still ran (`path_batch`, a sim-scale deviation): 75AF4B..75AF66
-    // calls the owner's vt+0x548 and returns. So does the admission
-    // retry's recursion, whose +640 the retry just expired, unless it is
-    // the Foot's first request in a frame the batch answered; the request
-    // that takes its answer resumes with the retry spent, as the
-    // recursion runs. A request for the Foot's own cell never waits.
+    // calls the owner's vt+0x548 and returns. A request for the Foot's own
+    // cell never waits and searches here in native order; admission retry
+    // recursions wait in the batch and resume with the retry spent when
+    // answered.
+    // its request takes the answer, as the recursion runs.
     let resumes_recursion = answered_recursion(path_batch_slot.as_ref(), request.entity_id)
         == Some(super::path_batch::WaitingRequest::RetryRecursion);
     let waiting = if request.walk_retry_spent() {
@@ -715,6 +872,21 @@ impl Simulation {
                     .navigation
                     .path_runtime_mut()
                     .start_movement(frame, rules.general.path_delay_ticks());
+                // A temporary traffic refusal during a re-path shouldn't
+                // discard a distant formation order. The normal delay above
+                // still applies, as do the entry checks on the next search.
+                if rules.general.astar_corridor
+                    && request.urgency != 0
+                    && matches!(refusal, CoreRefusal::Native)
+                    && self.path_batch.as_ref().is_some_and(|batch| {
+                        self.substrate
+                            .entities
+                            .get(id)
+                            .is_some_and(|actor| batch.pending_slot(actor, frame))
+                    })
+                {
+                    return Ok(FindPathResult::Failed);
+                }
                 let answer = foot_stop_driver(
                     self.playfield_bounds(),
                     self.playfield_size_height(),
@@ -996,13 +1168,21 @@ impl Simulation {
                     rules,
                 );
                 //The search reads one unchanged world after Mark0, as a path
-                //batch's searches read theirs, so it keeps the entry facts it
-                //reads the same way (VERA-only; the answers are the same).
+                //batch's searches read theirs, so it syncs the kept entry
+                //facts incrementally (VERA-only; the answers are the same).
                 //It walks its code-2 chains itself.
-                empty_entry_facts(
-                    &self.substrate.entities,
+                let playfield_bounds = self.playfield_bounds();
+                sync_entry_facts(
+                    &mut self.substrate.entities,
+                    &mut self.substrate.occupancy,
+                    &mut self.substrate.raw_cell_occupation,
+                    &self.terrain_objects,
                     &mut self.path_batch,
                     self.map.resolved_terrain.as_ref(),
+                    self.map.overlay_grid.as_ref(),
+                    playfield_bounds,
+                    self.session.binary_frame(),
+                    rules,
                     false,
                 );
                 let counts = self.movement_pass_cache.current_blocker_plane();
@@ -1019,9 +1199,34 @@ impl Simulation {
                 crate::sim::pathfinding::zone_search::PathSearchFailure::CellSearchExhausted,
             ))
                 } else {
+                    let playfield_bounds = self.playfield_bounds();
+                    let placement_depth = self.object_placement_scope_depth();
+                    let threat_memo = self.map.zone_grid.as_ref().and_then(|zones| {
+                        let coeff = foot_path_threat_coefficient(
+                            &self.substrate.entities,
+                            &self.team_script_vm,
+                            id,
+                        );
+                        if !crate::sim::pathfinding::zone_hierarchy::is_active_threat_coefficient(
+                            coeff,
+                        ) {
+                            return None;
+                        }
+                        let actor = self.substrate.entities.get(id)?;
+                        let owner = actor.owner();
+                        let threat_gen = self
+                            .houses
+                            .get(&owner)
+                            .map_or(0, |h| h.spatial_threat_generation());
+                        let key = (owner, threat_gen, request.snapshot().movement_zone, coeff.bits());
+                        Some(
+                            self.approach_threat_memos
+                                .memo_for(zones.hierarchy_generation(), key),
+                        )
+                    });
                     foot_core_search(
-                        self.playfield_bounds(),
-                        self.object_placement_scope_depth(),
+                        playfield_bounds,
+                        placement_depth,
                         &self.substrate.occupancy,
                         &self.substrate.raw_cell_occupation,
                         &self.substrate.entities,
@@ -1043,7 +1248,9 @@ impl Simulation {
                         grid,
                         counts,
                         MoverLift::Marked,
+                        super::path_batch::group_pace::departing(self.path_batch.as_ref(), id),
                         entry_facts(&self.path_batch),
+                        threat_memo,
                         None,
                     )
                     .0
@@ -1142,12 +1349,7 @@ impl Simulation {
         // before the ordinary failed-search stop reaches the cars.
         let last = match &searched {
             Ok(directions) => directions.last().map(|&word| word as u8),
-            Err(_) if request.retain_head => actor
-                .navigation
-                .path_replay()
-                .remaining_directions()
-                .first()
-                .copied(),
+            Err(_) if request.retain_head => actor.navigation.path_replay().first_direction(),
             _ => None,
         };
         if let Some(last) = last {
@@ -1208,11 +1410,7 @@ impl Simulation {
             .get(request.entity_id)
             .ok_or("retired Find_Path follower initiator")?;
         if actor.category() != EntityCategory::Unit
-            || actor
-                .navigation
-                .path_replay()
-                .remaining_directions()
-                .is_empty()
+            || actor.navigation.path_replay().first_direction().is_none()
             || actor.is_unit_follower()
         {
             return Ok(());
@@ -1341,7 +1539,9 @@ impl Simulation {
 /// finishing passes) for `request` toward `goal` on the current world,
 /// reading the blocker counts `counts` and the kept entry `facts`
 /// ([`Simulation::empty_entry_facts`]). The flag says whether an
-/// [`MoverLift::Emulated`] search asked about the mover's own cell.
+/// [`MoverLift::Emulated`] search asked about the mover's own cell. A mover
+/// fact it reads needs its place in a batched answer's key
+/// (`path_batch::FootSearchKey`).
 pub(super) fn foot_core_search(
     playfield_bounds: Option<PlayfieldBounds>,
     object_placement_scope_depth: u32,
@@ -1366,11 +1566,14 @@ pub(super) fn foot_core_search(
     grid: &crate::sim::pathfinding::PathGrid,
     counts: &crate::sim::pathfinding::BlockerNeighborCounts,
     lift: MoverLift,
+    coordinated_departure: bool,
     facts: Option<&crate::sim::world::EntryFacts>,
+    threat_memo: Option<&ThreatPrecheckMemo>,
     keep_searching: Option<&dyn Fn(u32) -> bool>,
 ) -> (
     Result<Vec<i32>, super::movement_path::MovePathFailure>,
     bool,
+    Option<crate::sim::pathfinding::FileApproach>,
 ) {
     let id = request.entity_id;
     let frame = session.binary_frame();
@@ -1406,6 +1609,7 @@ pub(super) fn foot_core_search(
     // search fails at the first class question.
     let object = interner.object_type(actor.type_ref(), rules);
     let is_train = object.is_some_and(|object| object.is_train);
+    let threat_coefficient = foot_path_threat_coefficient(entities, teams, id);
     let entry = FootSearchEntry {
         occupancy,
         entities,
@@ -1435,13 +1639,34 @@ pub(super) fn foot_core_search(
             facts,
         ),
         chains: facts.filter(|_| lift == MoverLift::Emulated),
-        threat_coefficient: foot_path_threat_coefficient(entities, teams, id),
+        threat_coefficient,
+        // Trains have directional rail constraints. A team avoiding threats
+        // relies on the coarse route to keep it out of dangerous zones.
+        // A leader with followers needs the final direction of the whole trip.
+        corridor_window: (rules.general.astar_corridor
+            && !is_train
+            && actor.unit_follower().is_none()
+            && !crate::sim::pathfinding::zone_hierarchy::is_active_threat_coefficient(
+                threat_coefficient,
+            ))
+        .then_some(crate::sim::components::FIND_PATH_WINDOW_WORDS as u16),
+        coordinated_departure,
+        approach_zones: if rules.general.astar_corridor && grid.has_structural_bridges() {
+            zone_grid.and_then(|zones| zones.map_for(request.snapshot().movement_zone))
+        } else {
+            None
+        },
+        corridor_vehicle: (rules.general.astar_corridor
+            && actor.category() == EntityCategory::Unit
+            && object
+                .is_some_and(|ty| matches!(ty.speed_type, SpeedType::Track | SpeedType::Wheel)))
+        .then_some((id, actor.owner())),
         unlisted,
         own_cell: unlisted.map(|_| (own_cell.0 as i16, own_cell.1 as i16)),
         own_index: unlisted
             .and(resolved_terrain)
             .and_then(|terrain| terrain.regular_cell_index((own_cell.0 as i16, own_cell.1 as i16))),
-        read_own_cell: std::cell::Cell::new(false),
+        observations: std::cell::Cell::new(SearchObservations::default()),
         previous: LastRealCell::default(),
         train_pose: is_train.then(|| TrainSearchPose {
             facing_octant: dir_from_facing16(actor.body_facing.current(frame)),
@@ -1452,7 +1677,7 @@ pub(super) fn foot_core_search(
             && object.is_some_and(|object| object.passive),
         keep_searching,
     };
-    let searched = request.search(
+    let searched = request.search_with(
         goal,
         entities,
         super::PathfindingContext {
@@ -1472,8 +1697,48 @@ pub(super) fn foot_core_search(
             request,
             is_train,
         ),
+        threat_memo,
     );
-    (searched, entry.read_own_cell.get())
+    // A route through a parked row can repeatedly send the driver
+    // around the same end of the row. At the formation, let the normal
+    // blocked-path retry run if the requested space has no entrance.
+    let searched = if entry.corridor_vehicle.is_some()
+        && entry.corridor_window.is_some()
+        && !request.retain_head
+        && !actor.on_bridge()
+        && resolved_terrain.is_none_or(|t| t.tube_facts().is_empty())
+        && super::path_batch::corridor_move(actor)
+        && actor.attack_target.target().is_none()
+        && let Ok(directions) = &searched
+        && super::path_batch::formation_arrival::parking_detour(
+            grid,
+            own_cell,
+            ((goal.x / 256) as u16, (goal.y / 256) as u16),
+            directions,
+            |(x, y)| {
+                occupancy.get(x, y).is_some_and(|c| {
+                    c.iter_layer(MovementLayer::Ground).any(|p| {
+                        !p.is_building
+                            && p.entity_id != id
+                            && entities.get(p.entity_id).is_some_and(|e| {
+                                e.owner() == actor.owner()
+                                    && e.category() == EntityCategory::Unit
+                                    && e.navigation.nav_com().is_none()
+                                    && e.mission.queued() == MissionId::NONE
+                                    && e.navigation.path_replay().first_direction().is_none()
+                            })
+                    })
+                })
+            },
+        ) {
+        Err(super::movement_path::MovePathFailure::Search(
+            crate::sim::pathfinding::zone_search::PathSearchFailure::CellSearchExhausted,
+        ))
+    } else {
+        searched
+    };
+    let seen = entry.observations.get();
+    (searched, seen.read_own_cell, seen.files)
 }
 
 /// The mover's terms of AStar's allowHS (`0x0042CACC..0x0042CAEC`): the
@@ -2011,6 +2276,35 @@ pub(crate) fn find_path_redirect(
     match answer {
         6 => {
             let actor = entities.get(id).ok_or("retired Find_Path goal actor")?;
+            // A friendly vehicle on the far side can leave before we
+            // arrive. Retain the requested slot during a long approach.
+            // Admission and final short-distance stops still apply.
+            if rules.general.astar_corridor
+                && actor.category() == EntityCategory::Unit
+                && super::path_batch::corridor_move(actor)
+                && actor.unit_follower().is_none()
+                && !actor.on_bridge()
+                && actor
+                    .position
+                    .rx()
+                    .abs_diff(target.0 as u16)
+                    .max(actor.position.ry().abs_diff(target.1 as u16))
+                    > 8
+                && occupancy
+                    .get(target.0 as u16, target.1 as u16)
+                    .is_some_and(|cell| {
+                        cell.iter_layer(MovementLayer::Ground).any(|p| {
+                            !p.is_building
+                                && p.entity_id != id
+                                && entities.get(p.entity_id).is_some_and(|e| {
+                                    e.owner() == actor.owner()
+                                        && e.category() == EntityCategory::Unit
+                                })
+                        })
+                    })
+            {
+                return Ok(None);
+            }
             //0x4D3A30..0x4D3A57: a team member keeps a target within its
             //team's stray (TeamClass::Get_Stray 0x6F03B0), anyone else
             //within CloseEnough.
@@ -2554,19 +2848,34 @@ pub(crate) fn foot_allows_outside_playfield(
     is_train: bool,
 ) -> Result<bool, String> {
     let actor = entities.get(id).ok_or("missing Foot edge receiver")?;
-    if !actor.in_playfield() {
-        return Ok(false);
-    }
-    if is_train || actor.is_mission_only() || actor.mission.effective().raw() == 4 {
-        return Ok(true);
-    }
-    Ok(member_team_is_moving_outside_playfield(
+    Ok(actor_allows_outside_playfield(
         playfield_bounds,
+        actor,
         session,
         teams,
         terrain,
         id,
+        is_train,
     ))
+}
+
+/// [`foot_allows_outside_playfield`] for `id`'s entity, already looked up.
+fn actor_allows_outside_playfield(
+    playfield_bounds: Option<PlayfieldBounds>,
+    actor: &crate::sim::game_entity::GameEntity,
+    session: &ScenarioSession,
+    teams: &TeamScriptVm,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    id: u64,
+    is_train: bool,
+) -> bool {
+    if !actor.in_playfield() {
+        return false;
+    }
+    if is_train || actor.is_mission_only() || actor.mission.effective().raw() == 4 {
+        return true;
+    }
+    member_team_is_moving_outside_playfield(playfield_bounds, session, teams, terrain, id)
 }
 
 /// `FootClass::IsInSameZoneAs @ 0x004DBA50` (vt+0x2C4): the target's
@@ -2639,25 +2948,24 @@ pub(crate) fn foot_path_zone_precheck(
     if coord_cell(destination) == (0, 0) {
         return Ok(false);
     }
-    foot_can_reach_navigation_cell(
+    actor_can_reach_navigation_cell(
         playfield_bounds,
         playfield_size_height,
-        entities,
-        interner,
         session,
         teams,
         zone_grid,
         terrain,
         id,
+        actor,
+        object,
         destination,
-        rules,
     )
 }
 
 /// Shared Foot navigation/layer producers followed by Map56D100. The
 /// direct Walk75B163 caller has neither Foot4D3810's invalid-MZ bypass
 /// nor its null-cell rejection; those remain in the wrapper above.
-pub(super) fn foot_can_reach_navigation_cell(
+pub(crate) fn foot_can_reach_navigation_cell(
     playfield_bounds: Option<PlayfieldBounds>,
     playfield_size_height: Option<i32>,
     entities: &EntityStore,
@@ -2676,17 +2984,45 @@ pub(super) fn foot_can_reach_navigation_cell(
     let object = interner
         .object_type(actor.type_ref(), rules)
         .ok_or("missing Foot navigation reachability type")?;
-    let destination = coord_cell(destination);
-    let source = foot_navigation_coordinate(entities, resolved_terrain, id)?;
-    let allow_destination_fringe = foot_allows_outside_playfield(
+    actor_can_reach_navigation_cell(
         playfield_bounds,
-        entities,
+        playfield_size_height,
+        session,
+        teams,
+        zone_grid,
+        resolved_terrain,
+        id,
+        actor,
+        object,
+        destination,
+    )
+}
+
+/// [`foot_can_reach_navigation_cell`] for `id`'s entity and type, already
+/// looked up.
+fn actor_can_reach_navigation_cell(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    session: &ScenarioSession,
+    teams: &TeamScriptVm,
+    zone_grid: Option<&ZoneGrid>,
+    resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    id: u64,
+    actor: &crate::sim::game_entity::GameEntity,
+    object: &crate::rules::object_type::ObjectType,
+    destination: DriveCoord,
+) -> Result<bool, String> {
+    let destination = coord_cell(destination);
+    let source = super::foot_coordinate::navigation_coordinate(actor, resolved_terrain)?;
+    let allow_destination_fringe = actor_allows_outside_playfield(
+        playfield_bounds,
+        actor,
         session,
         teams,
         resolved_terrain,
         id,
         object.is_train,
-    )?;
+    );
     let terrain = resolved_terrain.ok_or("Foot precheck requires map cells")?;
     let cells = NativeCellQuery::canonical(terrain);
     let zones = zone_grid.ok_or("Foot precheck requires zone topology")?;

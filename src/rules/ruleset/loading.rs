@@ -194,7 +194,6 @@ impl RuleSet {
         // Phobos TechnoTypeExt reads insignia keys on every reached pass, so
         // the processor's accumulated state is the owner, not a projection of
         // the final merged section.
-        #[cfg(feature = "phobos")]
         for (category, name, insignia) in processed.techno_insignia_states() {
             if let Some(handle) = rules.object_handle_by_id(category, name) {
                 let object = &mut rules.object_list[handle.0 as usize];
@@ -794,11 +793,11 @@ impl RuleSet {
                     .phobos_super_weapon_metadata
                     .insert(name.to_ascii_uppercase(), availability);
             }
-            for (name, gathering) in processed.ore_gathering_states() {
-                if let Some(handle) = rules.type_handle_in_category(ObjectCategory::Vehicle, name) {
-                    let unit = &mut rules.object_list[handle.0 as usize];
-                    unit.project_ore_gathering(gathering);
-                }
+        }
+        for (name, gathering) in processed.ore_gathering_states() {
+            if let Some(handle) = rules.type_handle_in_category(ObjectCategory::Vehicle, name) {
+                let unit = &mut rules.object_list[handle.0 as usize];
+                unit.project_ore_gathering(gathering);
             }
         }
         if crate::rules::ares_switch::ares_way() {
@@ -1560,11 +1559,8 @@ impl RuleSet {
             .read_bool("AlliedWallTransparency", false);
         let elevation_model = ElevationModel::from_ini(ini);
         let radiation: RadiationRules = RadiationRules::from_ini(ini);
-        #[cfg(feature = "phobos")]
         let insignia_types = processed.insignia_types().cloned().unwrap_or_default();
-        #[cfg(feature = "phobos")]
         let phobos_draw_globals = crate::rules::insignia_type::PhobosDrawGlobals::from_ini(ini);
-        #[cfg(feature = "phobos")]
         let (shield_types, shield_globals) = {
             let shield_types = processed.shield_types().cloned().unwrap_or_default();
             log::info!(
@@ -1576,7 +1572,6 @@ impl RuleSet {
                 crate::rules::phobos_shields::ShieldGlobals::from_ini(ini),
             )
         };
-        #[cfg(feature = "phobos")]
         let (digital_display_types, digital_display_globals) = {
             let digital_display_types = processed
                 .digital_display_types()
@@ -1603,7 +1598,6 @@ impl RuleSet {
                 crate::rules::attach_effect::AttachEffectGlobals::from_ini(ini),
             )
         };
-        #[cfg(feature = "phobos")]
         let placement_preview_globals =
             crate::rules::phobos_placement_preview::PlacementPreviewGlobals::from_ini(ini);
         #[cfg(feature = "phobos")]
@@ -2116,31 +2110,23 @@ impl RuleSet {
             elevation_model,
             radiation,
             radiation_site_warhead: None,
-            #[cfg(feature = "phobos")]
             shield_types,
-            #[cfg(feature = "phobos")]
             insignia_types,
-            #[cfg(feature = "phobos")]
             phobos_draw_globals,
-            #[cfg(feature = "phobos")]
             shield_globals,
             #[cfg(feature = "phobos")]
             crit_globals: crate::rules::phobos_crit::CritGlobals::from_ini(ini),
             #[cfg(feature = "phobos")]
             invulnerability_globals:
                 crate::rules::invulnerability_rules::InvulnerabilityGlobals::from_ini(ini),
-            #[cfg(feature = "phobos")]
             phobos_warhead_anim:
                 crate::rules::phobos_warhead_anim::PhobosWarheadAnimGlobals::from_ini(ini),
-            #[cfg(feature = "phobos")]
             digital_display_types,
-            #[cfg(feature = "phobos")]
             digital_display_globals,
             #[cfg(feature = "phobos")]
             attach_effect_types,
             #[cfg(feature = "phobos")]
             attach_effect_globals,
-            #[cfg(feature = "phobos")]
             placement_preview_globals,
             skirmish_color_mode,
             radar_event_config,

@@ -32,6 +32,7 @@ mod anim_translucency_gpu_tests;
 #[cfg(all(test, tests_app_presentation_render))]
 mod bridge_shadow_gpu_tests;
 mod build_instances;
+mod building_anim_depth;
 #[cfg(all(test, tests_app_presentation_render))]
 mod building_bracket_gpu_tests;
 #[cfg(all(test, tests_app_presentation_render))]
@@ -179,6 +180,9 @@ impl RenderPhases {
     }
 }
 
+#[cfg(feature = "perf")]
+use crate::app::diagnostics::perf_recorder::RenderPerfStats;
+
 /// Output retained from one production game render.
 ///
 /// The counts are observation-only evidence derived from the same vectors
@@ -193,6 +197,9 @@ pub(crate) struct GameRenderOutput {
     pub particle_draws: Option<Vec<crate::app::presentation::instances::ParticleDrawObservation>>,
     /// Phase spans of this render, for the dashboard's meter and the performance panel.
     pub phases: Option<RenderPhases>,
+    /// Particle build and GPU pass/packed counters for the `perf` CSV.
+    #[cfg(feature = "perf")]
+    pub perf_stats: RenderPerfStats,
     /// The frame of this render's software cursor sprite, for a zoomed
     /// match's window pass (`window_ui::draw_battlefield`).
     pub software_cursor: Option<crate::app::presentation::ui_overlays::SoftwareCursorDraw>,
@@ -335,6 +342,13 @@ pub(crate) fn render_game(
     times: GameRenderTimes,
     cadence: crate::app::presentation::tactical_composite::CompositeCadence,
 ) -> Result<GameRenderOutput> {
+    // The draw reads the live world whenever no world copy stands
+    // (`SimHost::presentation`). The process's Dummy is the simulation's
+    // state: while this thread draws, a lookup that misses stamps a private
+    // word instead, so a peer that draws a frame and one that does not stay
+    // in step. No frame runs inside the draw
+    // (`Simulation::debug_assert_dummy_attached`).
+    let _drawing = state.process_assets.shared_cell_dummy.detach();
     // Phase accounting for the dashboard's render breakdown and the performance panel's
     // Most CPU row. One clock read per phase boundary; the spans are handed
     // back on `GameRenderOutput` and never written into the world here.
@@ -372,8 +386,9 @@ pub(crate) fn render_game(
     // can leave the view outside, until the player scrolls. VERA moves it at once.
     // HD voxels (`render::vxl_raster::VxlHd`): pictures the unit atlas
     // rasterizes from here on (this frame's first draws included) also make
-    // their 2x picture once the camera has zoomed in during this run, so they
-    // show at once when it zooms in again (`UnitAtlas::set_hd_voxels`).
+    // their 2x picture once the camera has zoomed in or HD art has been on
+    // during this run, so they show at once when it zooms in
+    // (`UnitAtlas::set_hd_voxels`). A match starts at 100% with HD art on too.
     let hd_art_on = crate::app::state::hd_art_on(&state.settings).0;
     // The camera's zoom: the wheel's times the Options zoom's.
     let zooms_in = state.match_state.input.zoom_level
@@ -381,28 +396,13 @@ pub(crate) fn render_game(
         > 1.0;
     let surface = state.renderer.reshade.as_ref().is_some_and(|fx| fx.tuning.vxl_surface);
     state.renderer.batch_renderer.set_vxl_surface(state.renderer.gpu.queue(), surface);
-    let hd_voxels = state.renderer.hd_art_zoom.note_camera_zoom(zooms_in) || surface;
+    let hd_voxels = state.renderer.hd_art_zoom.note_camera_zoom(zooms_in || hd_art_on) || surface;
     if let Some(atlas) = state.match_state.match_presentation.unit_atlas.as_mut() {
         atlas.set_hd_voxels(hd_voxels, surface);
     }
     if let Some(zoom) = crate::render::hd_switch::capture_zoom() {
         state.match_state.input.zoom_level = zoom;
         state.match_state.input.zoom_target = zoom;
-    } else if state.renderer.hd_art_zoom.take_first_frame_ease()
-        && hd_art_on
-        && crate::app::input::camera::wheel_zoom_enabled(&state.match_state, &state.settings)
-        && state.match_state.input.zoom_target < crate::render::hd_switch::EASE_BELOW
-    {
-        // A match's first frame with HD art on starts zoomed in, so the HD
-        // art shows; the wheel zooms out as ever.
-        crate::app::input::camera::ease_zoom_to_centre(
-            &state.platform,
-            &state.renderer,
-            &state.frontend.screen,
-            &mut state.match_state,
-            &state.settings,
-            crate::render::hd_switch::DEFAULT_ZOOM,
-        );
     }
     // Posed voxels are drawn afresh each frame: make their HD picture only
     // while the camera zooms in (`VxlPoseFrameCache::set_hd_switches`).
@@ -534,7 +534,7 @@ pub(crate) fn render_game(
     let presentation = &mut state.match_state.match_presentation;
     let (device, batch) = (state.renderer.gpu.device(), &state.renderer.batch_renderer);
     // VERA's HD art (`render::hd_switch`) is sampled inside the ordinary
-    // blitters while the camera zooms in with it on.
+    // blitters while the camera is at 100% or zoomed in with it on.
     crate::render::hd_art::bind_hd_twins(
         device,
         state.renderer.gpu.queue(),
@@ -952,7 +952,7 @@ pub(crate) fn render_game(
                     Some(sim.fog()),
                     rx,
                     ry,
-                    sim.session().game_options().fog_of_war,
+                    crate::app::presentation::instances::effective_fog_of_war(sim, viewer),
                     sim.resolved_terrain(),
                 )
             })
@@ -997,7 +997,7 @@ pub(crate) fn render_game(
                         [coord.x, coord.y, coord.z],
                         local_owner.as_deref(),
                         viewer,
-                        sim.session().game_options().fog_of_war,
+                        crate::app::presentation::instances::effective_fog_of_war(sim, viewer),
                     );
                 }
                 !effect_hidden(coord.x, coord.y)
@@ -1236,6 +1236,7 @@ pub(crate) fn render_game(
             viewport_rect: &sidebar.viewport_rect,
             smooth_chrome: sidebar.smooth_chrome,
             smooth_command_bar: sidebar.smooth_command_bar,
+            module_field_sheets: &world.module_field.sheet_runs,
         },
     );
     let finished = render_started.map(|_| Instant::now());
@@ -1283,6 +1284,21 @@ pub(crate) fn render_game(
                 .unwrap()
                 .duration_since(after_lights.unwrap()),
     });
+    #[cfg(feature = "perf")]
+    let perf_stats = {
+        let packed = state.renderer.terrain_draw_renderer.packed_frame_stats();
+        RenderPerfStats {
+            render_particles: world.particle_build.build_time,
+            particles_drawn: world.particle_build.particles_drawn,
+            translucent_particles_drawn: world.particle_build.translucent_particles_drawn,
+            render_passes: state.renderer.terrain_draw_renderer.closed_passes(),
+            render_submissions: state.renderer.terrain_draw_renderer.submissions() + 1,
+            packed_stages: packed.stages,
+            packed_waves: packed.waves,
+            packed_passes: packed.passes,
+            packed_pieces: packed.pieces,
+        }
+    };
     state
         .match_state
         .match_presentation
@@ -1294,6 +1310,8 @@ pub(crate) fn render_game(
         times,
         particle_draws: world.particle_draws,
         phases,
+        #[cfg(feature = "perf")]
+        perf_stats,
         software_cursor: ui.software_cursor_draw,
     })
 }
@@ -1799,6 +1817,7 @@ fn upload_to_gpu(
     pool.upload("cell_sparkles", &world.cell_sparkles);
     pool.upload("module_field_fill", &world.module_field.fills);
     pool.upload("module_field_art", &world.module_field.pictures);
+    pool.upload("module_field_sheets", &world.module_field.sheet_pictures);
     pool.upload("module_field_text", &world.module_field.text);
     // The parts' pictures come from the sidebar's atlas and zoom with the frame.
     pool.upload(
@@ -1830,7 +1849,6 @@ fn upload_to_gpu(
     pool.upload_strokes("ground_strokes", &ui.ground_strokes);
     pool.upload("software_cursor", &software_cursor);
     pool.upload("placement", &ui.placement);
-    #[cfg(feature = "phobos")]
     pool.upload("placement_ghost", &ui.placement_ghost);
     pool.upload_strokes("factory_rally_first", &ui.factory_rally_first);
     pool.upload_strokes("target_lines", &ui.target_line);

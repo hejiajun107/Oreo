@@ -396,7 +396,6 @@ impl RulesPassProcessor {
         // Phobos `RulesExt::LoadBeforeTypeData` runs
         // `InsigniaTypeClass::LoadFromINIList` before this pass's type bodies,
         // so a same-pass `InsigniaType=` resolves against it.
-        #[cfg(feature = "phobos")]
         self.allocate_insignia_types(pass);
         self.process_type_data(pass, fixed_art, fixed_eva, primary_rules, fixed_sounds);
         // RulesExt LoadAfterTypeData: installed679CAF ->1002C9B0 ->1002AAF0
@@ -534,9 +533,7 @@ impl RulesPassProcessor {
         self.allocate_radiation_references(pass);
         #[cfg(feature = "phobos")]
         self.allocate_radiation_types(pass);
-        #[cfg(feature = "phobos")]
         self.allocate_shield_types(pass);
-        #[cfg(feature = "phobos")]
         self.allocate_digital_display_types(pass);
         #[cfg(feature = "phobos")]
         self.allocate_attach_effect_types(pass);

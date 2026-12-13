@@ -10,7 +10,6 @@ pub(crate) mod building_anim;
 pub(crate) mod combat_lights;
 pub(crate) mod control_links;
 pub(crate) mod detail;
-#[cfg(feature = "phobos")]
 pub(crate) mod digital_display;
 pub(crate) mod display_members;
 pub(crate) mod electric_bolts;
@@ -37,7 +36,6 @@ pub(crate) mod overlay_index;
     expect(dead_code, reason = "only the Android touch HUD and the Phobos placement ghost use it")
 )]
 pub(crate) mod placement_geometry;
-#[cfg(feature = "phobos")]
 pub(crate) mod placement_preview;
 pub(crate) mod radial_indicators;
 pub(crate) mod radiation_beams;

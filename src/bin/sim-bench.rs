@@ -159,7 +159,8 @@
 //! vision slice's share of the mean frame, and every phase's mean. The vision
 //! slice is the frame's own refresh; objects move their sight at their own
 //! cell arrivals, inside the objects bucket. It needs a build with
-//! `--features telemetry`.
+//! `--features telemetry` (`--features unit-ai-split` adds AI-visit, hash, and
+//! per-cell arrival splits).
 //!
 //! `--lan` plays the frames as a LAN game: they take the multiplayer route,
 //! which stores a multiplayer sync checksum every frame. `--frame-hashes
@@ -286,10 +287,6 @@ impl Args {
             SIM_TICK_MS
         }
     }
-}
-
-fn parse_args() -> Result<Args, String> {
-    parse_args_from(std::env::args().skip(1))
 }
 
 fn parse_args_from(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -1409,12 +1406,17 @@ fn report(out: &mut impl Write, measured: &Measured, warmup: u64) -> std::io::Re
     Ok(())
 }
 
+#[cfg(not(vera20k_pgo_train))]
 fn main() -> Result<(), String> {
+    run(std::env::args().skip(1))
+}
+
+pub fn run(argv: impl Iterator<Item = String>) -> Result<(), String> {
     // `RUST_LOG=vera_ai=info` prints VERA AI's decisions, among others.
     if std::env::var_os("RUST_LOG").is_some() {
         let _ = vera20k_core::util::logging::init_stderr_logger("warn");
     }
-    let mut args = match parse_args() {
+    let mut args = match parse_args_from(argv) {
         Ok(args) => args,
         Err(error) => {
             eprintln!("{error}");
@@ -1430,9 +1432,9 @@ fn main() -> Result<(), String> {
                  [--income-cut 1:10 (skirmish)] [--seat-vera-ai-ini 2:<path> (skirmish)] \
                  [--difficulty hard|normal|easy (skirmish)] \
                  [--country Russia (skirmish)] [--countries Russia,America (skirmish)] \
-                 [--vera-ai-ini <path>] [--frame-hashes <path>] \
+                 [--vera-ai-ini <path>] [--frame-hashes <path|->] \
                  [--client-timing] [--threads N] [--battle-units 20000 (battle)] \
-                 [--record-skirmish-replay <new.json> (skirmish, --ticks)] \
+                 [--record-skirmish-replay <new.json|-> (skirmish, --ticks)] \
                  [--state-isolation-report <new.json> --prior-map <map> \
                  --isolation-mode lan|wol --isolation-humans 1|2]"
             );
@@ -1478,6 +1480,9 @@ fn main() -> Result<(), String> {
         replay
             .write_json(&mut bytes)
             .map_err(|error| error.to_string())?;
+        if output.as_os_str() == "-" {
+            return std::io::stdout().lock().write_all(&bytes).map_err(|error| error.to_string());
+        }
         return vera20k_core::util::file_system::write_new(output, &bytes)
             .map_err(|error| format!("write replay {}: {error}", output.display()));
     }
@@ -1643,6 +1648,10 @@ fn main() -> Result<(), String> {
         std::fs::write(path, csv(&measured)).map_err(|error| format!("{}: {error}", path.display()))
     });
     let frame_hashes_written = args.frame_hashes.as_ref().map_or(Ok(()), |path| {
+        if path.as_os_str() == "-" {
+            return std::io::stdout().lock().write_all(frame_hashes(&measured).as_bytes())
+                .map_err(|error| error.to_string());
+        }
         std::fs::write(path, frame_hashes(&measured))
             .map_err(|error| format!("{}: {error}", path.display()))
     });
@@ -1692,12 +1701,32 @@ fn main() -> Result<(), String> {
     let (asleep, counted) = runtime.simulation.idle_sleep_counts();
     let steady = runtime.simulation.steady_ai_visits();
     let locomotor_rests = runtime.simulation.locomotor_rest_visits();
+    let move_handlers = runtime.simulation.steady_move_handlers();
+    let recovers = runtime.simulation.steady_recovers();
+    let target_checks = runtime.simulation.steady_target_checks();
+    let scans = runtime.simulation.steady_scans();
     println!(
-        "idle_sleep asleep_now={asleep} visits_counted={counted} steady_ai_visits={steady} locomotor_rests={locomotor_rests}"
+        "idle_sleep asleep_now={asleep} visits_counted={counted} steady_ai_visits={steady} locomotor_rests={locomotor_rests} steady_move_handlers={move_handlers} steady_scans={scans} steady_recovers={recovers} steady_target_checks={target_checks}"
+    );
+    let (offered, reused) = runtime.simulation.fire_answer_counts();
+    println!("fire_answers offered={offered} reused={reused}");
+    println!(
+        "finished_loops planned={}",
+        runtime.simulation.finished_loops_planned()
+    );
+    println!(
+        "blocked_men planned={}",
+        runtime.simulation.blocked_men_planned()
+    );
+    println!(
+        "disguisers planned={}",
+        runtime.simulation.disguisers_planned()
     );
     if matches!(plan, Plan::Skirmish) {
         print_computer_houses(runtime, computers);
     }
+    let (tails, charging) = runtime.simulation.gattling_tails_planned();
+    println!("gattling_tails planned={tails} charging={charging}");
     if let Plan::Battle(battle) = &plan {
         println!(
             "battle fewest_mobile={} lost={} objects_made={}",
@@ -1781,6 +1810,32 @@ fn print_frame_profile(runtime: &SimRuntime) {
         .map(|(key, ms)| format!("{key}={ms:.3}"))
         .collect();
     println!("frame_profile_phases_ms {}", phases.join(" "));
+    #[cfg(feature = "unit-ai-split")]
+    {
+        use vera20k_core::sim::world::hash_profile::{NAMES as HASH_NAMES, read as read_hash};
+        use vera20k_core::sim::world::per_cell_profile::{
+            NAMES as PER_CELL_NAMES, counters, read as read_per_cell,
+        };
+        use vera20k_core::sim::world::unit_ai_profile::{NAMES as AI_NAMES, read as read_ai};
+        let frames = profile.frames.max(1) as f64;
+        let line = |label: &str, names: &[&str], nanos: &[u64]| {
+            let parts: Vec<String> = names
+                .iter()
+                .zip(nanos.iter())
+                .map(|(name, nanos)| format!("{name}={:.3}", *nanos as f64 / 1e6 / frames))
+                .collect();
+            println!("{label} {}", parts.join(" "));
+        };
+        line("unit_ai_split", &AI_NAMES, &read_ai());
+        line("hash_split", &HASH_NAMES, &read_hash());
+        line("per_cell_split", &PER_CELL_NAMES, &read_per_cell());
+        let (arrivals, crush_tests) = counters();
+        println!(
+            "per_cell_calls arrivals_per_frame={:.1} crush_tests_per_frame={:.1}",
+            arrivals as f64 / frames,
+            crush_tests as f64 / frames
+        );
+    }
 }
 
 /// The calling thread's CPU time, where the platform reports it.

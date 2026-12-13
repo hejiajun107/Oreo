@@ -544,6 +544,7 @@ mod tests {
 
     fn make_art_entry(walk: Option<u16>, firing: Option<u16>) -> ArtEntry {
         ArtEntry {
+            refinery_use_normal_active_anim: false,
             picture: None,
             picture_size: None,
             model: None,

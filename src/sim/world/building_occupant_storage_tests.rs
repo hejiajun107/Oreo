@@ -54,7 +54,7 @@ impl Scene {
         let options = sim.session.game_options_mut_for_test();
         options.multi_engineer = false;
         options.short_game = false;
-        *sim.fog = crate::sim::vision::FogState::new(32, 32);
+        sim.fog = crate::sim::vision::FogState::new(32, 32);
         for name in ["Americans", "Russians"] {
             sim.fog
                 .reveal_all_for_owner(sim.interner.get(name).unwrap());
@@ -221,7 +221,7 @@ impl Scene {
             &mut loaded.metallic_debris,
             &mut loaded.terrain_speed_config,
             resources.terrain_template.clone().unwrap(),
-            (*live.terrain_speed_config).clone(),
+            live.terrain_speed_config.clone(),
             &resources.rules,
         );
         loaded
@@ -329,7 +329,10 @@ fn captured_stock_bio_reactor_retains_absorber_cargo_without_publishing_occupant
     // GetOccupantCount4581F0 and Threat708B40 read Building+694, not Cargo.
     // ChangeOwner701701..701780 publishes that value to the new enemy map.
     assert_eq!(scene.threat(reactor), 0, "absorber Cargo is not a garrison");
-    assert_eq!(scene.actor(reactor).cached_spatial_threat(), Some(0));
+    assert_eq!(
+        scene.0.simulation.entities().cached_spatial_threat(reactor),
+        Some(0)
+    );
     let sim = &scene.0.simulation;
     assert_eq!(
         house_threat_at_cell(
@@ -370,6 +373,12 @@ fn combined_absorber_and_garrison_save_firing_order_then_unload_separate_lists()
     assert_eq!(
         crate::sim::building_art::current_body_frame(
             scene.actor(reactor),
+            scene
+                .0
+                .simulation
+                .entities()
+                .construction_stage_value(reactor)
+                .unwrap(),
             object,
             &scene.0.resources.rules,
             scene.0.simulation.object_tech_level(object),
@@ -439,6 +448,12 @@ fn combined_absorber_and_garrison_save_firing_order_then_unload_separate_lists()
     assert_eq!(
         crate::sim::building_art::current_body_frame(
             scene.actor(reactor),
+            scene
+                .0
+                .simulation
+                .entities()
+                .construction_stage_value(reactor)
+                .unwrap(),
             object,
             &scene.0.resources.rules,
             scene.0.simulation.object_tech_level(object),

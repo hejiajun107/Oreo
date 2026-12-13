@@ -33,6 +33,11 @@ fn main() -> Result<ExitCode> {
 }
 
 fn run() -> Result<i32> {
+    #[cfg(vera20k_pgo_train)]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--pgo-train") {
+        vera20k_core::run_pgo_training(std::env::args().skip(2)).map_err(anyhow::Error::msg)?;
+        return Ok(0);
+    }
     // Before any switch below simulates: the pool's workers take simulation
     // items and need the game's stack (`sim::parallel::worker_pool`).
     #[cfg(not(target_arch = "wasm32"))]

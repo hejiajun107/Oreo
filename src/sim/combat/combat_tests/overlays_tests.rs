@@ -154,8 +154,8 @@ fn build_minimal_sim_with_gawall(rx: u16, ry: u16) -> (Simulation, RuleSet, Over
     let mut grid = OverlayGrid::new(10, 10);
     // Place GAWALL (overlay_id=2). Initial frame = 0 (isolated, stage 0).
     grid.place_overlay(rx, ry, 2, 0);
-    *sim.map.overlay_grid = Some(grid);
-    *sim.map.resolved_terrain = Some(crate::sim::tiberium::test_support::flat_terrain(10, 10));
+    sim.map.overlay_grid = Some(grid);
+    sim.map.resolved_terrain = Some(crate::sim::tiberium::test_support::flat_terrain(10, 10));
 
     (sim, rules, registry)
 }
@@ -167,8 +167,8 @@ fn vehicle_on_overlay(rules: &RuleSet, veh_type: &str, overlay_id: u8) -> Simula
     let mut sim = Simulation::new();
     let mut grid = OverlayGrid::new(10, 10);
     grid.place_overlay(5, 5, overlay_id, 0);
-    *sim.map.overlay_grid = Some(grid);
-    *sim.map.resolved_terrain = Some(crate::sim::tiberium::test_support::flat_terrain(10, 10));
+    sim.map.overlay_grid = Some(grid);
+    sim.map.resolved_terrain = Some(crate::sim::tiberium::test_support::flat_terrain(10, 10));
     let owner_id = sim.interner.intern("Test");
     let obj = rules.object(veh_type).expect("veh object");
     let veh_type_id = sim.interner.intern(veh_type);
@@ -178,9 +178,14 @@ fn vehicle_on_overlay(rules: &RuleSet, veh_type: &str, overlay_id: u8) -> Simula
     veh.lifecycle.set_in_limbo_for_test(false);
     veh.set_owner_for_test(owner_id);
     veh.set_type_ref_for_test(veh_type_id);
-    veh.mover_facts.set_regular_crusher_for_test(obj.crusher);
     veh.locomotor = Some(crate::sim::movement::locomotor::LocomotorState::from_object_type(obj, 0));
+    let veh_id = veh.stable_id();
     sim.substrate.entities.insert(veh);
+    sim.substrate
+        .entities
+        .mover_facts_mut_for_test(veh_id)
+        .unwrap()
+        .set_regular_crusher_for_test(obj.crusher);
     sim.substrate.entities.rebuild_class_registries();
     sim
 }
@@ -300,8 +305,12 @@ fn crusher_driveover_destroys_wall_but_noncrusher_does_not() {
         let mut sim = vehicle_on_overlay(&rules, veh_type, 2);
         let obj = rules.object(veh_type).expect("veh object");
         let veh = sim.substrate.entities.get_mut(2).unwrap();
-        veh.mover_facts.set_omni_crusher_for_test(obj.omni_crusher);
         veh.health = Health::new(300);
+        sim.substrate
+            .entities
+            .mover_facts_mut_for_test(2)
+            .unwrap()
+            .set_omni_crusher_for_test(obj.omni_crusher);
         sim
     };
 
@@ -501,6 +510,7 @@ fn crushable_fence_falls_to_any_crusher_and_plays_its_crush_sound() {
             .get(2)
             .unwrap()
             .rocking
+            .as_ref()
             .unwrap()
             .native_bits()[3],
         u32::from_str_radix(expected["output"]["velocity_bits"].as_str().unwrap(), 16).unwrap()

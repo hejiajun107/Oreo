@@ -1131,7 +1131,7 @@ fn dispatch_retail_hotkey(
             );
         }
         // A held key: `input::keyboard::in_game_key_edge` tracks it.
-        HotkeyCommand::FormationLine => {}
+        HotkeyCommand::FormationLine | HotkeyCommand::MoveTogether => {}
         HotkeyCommand::FormationLock => {
             let mut sounds = UiSounds::default();
             crate::app::input::context_order::toggle_formation_lock(

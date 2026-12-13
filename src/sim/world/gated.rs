@@ -41,10 +41,7 @@ pub(crate) type HouseAiActivationOrderTestTrace = Vec<super::HouseAiActivationOr
 pub(crate) type HouseAiActivationOrderTestTrace = ();
 
 /// Phobos's per-warhead animation counters.
-#[cfg(feature = "phobos")]
 pub(crate) type WarheadAnimRuntime = crate::sim::warhead_anim::WarheadAnimRuntime;
-#[cfg(not(feature = "phobos"))]
-pub(crate) type WarheadAnimRuntime = ();
 
 /// The refinery unload gates tests record.
 #[cfg(any(test, feature = "test-support"))]
@@ -59,7 +56,4 @@ pub(crate) type BunkerWallEvents = Vec<crate::sim::components::BunkerWallAnimEve
 pub(crate) type BunkerWallEvents = ();
 
 /// Phobos's limbo delivery bookkeeping.
-#[cfg(feature = "phobos")]
 pub(crate) type PhobosLimboControl = crate::sim::house_tracking::PhobosLimboControl;
-#[cfg(not(feature = "phobos"))]
-pub(crate) type PhobosLimboControl = ();

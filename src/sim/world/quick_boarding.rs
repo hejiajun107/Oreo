@@ -36,7 +36,7 @@ pub(super) fn quick_boarding_target(entities: &EntityStore, id: u64) -> Option<u
         passenger.category(),
         EntityCategory::Infantry | EntityCategory::Unit
     ) || passenger.deactivated.is_offline()
-        || passenger.is_under_emp()
+        || entities.is_under_emp(id)
         || passenger.is_warping_in()
         || passenger.is_warped_out()
         || passenger.lifecycle.in_limbo()

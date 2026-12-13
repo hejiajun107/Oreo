@@ -2816,6 +2816,7 @@ fn advance_one_simulation_frame(
         // the cursor's kept answers, which ask the live world. Answered now,
         // with the world home, they are one tick late at most however many
         // ticks in a row are lent; no draw may find the world home between.
+        let asking = state.process_assets.shared_cell_dummy.detach();
         let rules_source = crate::app::shell_rules::RulesSource::of(
             state.frontend.shell_route,
             &state.frontend.screen,
@@ -2857,6 +2858,7 @@ fn advance_one_simulation_frame(
             .match_presentation
             .electric_bolts
             .capture_owner_sources(&state.match_state.sim_runtime);
+        drop(asking);
         state.match_state.sim_runtime.lend(Box::new(job));
         if let Some(request) = mouse_scroll {
             crate::app::input::camera::commit_camera_scroll(

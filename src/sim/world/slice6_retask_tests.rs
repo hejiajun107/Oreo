@@ -453,14 +453,32 @@ fn slice6_baseline_hash(ares: bool) -> u64 {
 
 #[test]
 fn replay_hash_stable_through_slice6() {
-    let rules = slice6_rules();
+    let mut rules = slice6_rules();
+    assert!(rules.general.astar_corridor);
+    // Preserve the original route and RNG contract separately. Corridor
+    // takes different directions with the same three RNG streams.
+    rules.general.astar_corridor = false;
+    let original = check_retask_replay(&rules, "slice6_original");
+    rules.general.astar_corridor = true;
+    // Oreo's corridor route changes entity and cell occupation digests.
+    // Unlike upstream, Oreo does not fold the #5764 radiation allocator.
+    // Original mode matches main for all 16 frames, including every owner.
+    let corridor = check_retask_replay(&rules, "slice6");
+    assert_eq!(
+        (original, corridor),
+        (slice6_baseline_hash(rules.ares()), 0x1E62_5802_F46A_0123),
+        "scripted-retask state drifted: establish the changed behavior, RNG producer, or hash composition before updating"
+    );
+}
+
+fn check_retask_replay(rules: &RuleSet, name: &str) -> u64 {
     let mut sim = Simulation::new();
     hash_state_every(&mut sim.state_hash_interval, std::num::NonZeroU64::MIN);
     crate::sim::arena_fixture::supply_native_map(&mut sim);
     let grid = (*path_grid_snapshot(&sim.map.path_grid).unwrap()).clone();
     // id 1: Americans MTNK (the unit we retask). id 2: enemy MTNK (Soviet, hostile
     // by default — no alliance entry). id 3: Americans E1 (second attacker).
-    let mut diagnostic = super::global_parity_harness_tests::replay_diagnostic_file("slice6");
+    let mut diagnostic = super::global_parity_harness_tests::replay_diagnostic_file(name);
     let mut seed = || {
         sim.spawn_from_map(
             &[
@@ -468,7 +486,7 @@ fn replay_hash_stable_through_slice6() {
                 unit("Soviet", "MTNK", 25, 3, EntityCategory::Unit),
                 unit("Americans", "E1", 5, 5, EntityCategory::Infantry),
             ],
-            Some(&rules),
+            Some(rules),
         )
     };
     let (_, seed_draws) = if diagnostic.is_some() {
@@ -548,7 +566,7 @@ fn replay_hash_stable_through_slice6() {
             .filter(|(t, _)| *t == tick + 1)
             .map(|(t, c)| cmd_envelope(&sim, "Americans", *t, c.clone()))
             .collect();
-        let mut advance = || sim.advance_tick(&due, Some(&rules), Some(&grid), None, 67);
+        let mut advance = || sim.advance_tick(&due, Some(rules), Some(&grid), None, 67);
         let (result, draws) = if diagnostic.is_some() {
             crate::sim::rng::trace_draws(advance)
         } else {
@@ -593,7 +611,7 @@ fn replay_hash_stable_through_slice6() {
                     &sim.interner,
                     &sim.houses,
                     3,
-                    &rules
+                    rules
                 ),
                 10
             );
@@ -645,7 +663,7 @@ fn replay_hash_stable_through_slice6() {
                     sim.map.resolved_terrain.as_ref(),
                     sim.session.binary_frame(),
                     1,
-                    &rules
+                    rules
                 ),
                 "the queued Attack waits for the drive to stop"
             );
@@ -700,12 +718,12 @@ fn replay_hash_stable_through_slice6() {
             unit("Soviet", "MTNK", 25, 3, EntityCategory::Unit),
             unit("Americans", "E1", 5, 5, EntityCategory::Infantry),
         ],
-        Some(&rules),
+        Some(rules),
     );
     let replayed = ReplayRunner::run_fixture_with_overlay_registry(
         &mut replay,
         &log,
-        Some(&rules),
+        Some(rules),
         Some(&grid),
         None,
         67,
@@ -738,9 +756,9 @@ fn replay_hash_stable_through_slice6() {
             "retask window must not turn into a combat/death fixture"
         );
     }
-    super::global_parity_harness_tests::print_replay_summary("slice6", &sim);
+    super::global_parity_harness_tests::print_replay_summary(name, &sim);
     assert_eq!(
-        [1, 2, 3].map(|id| sim.substrate.entities.get(id).unwrap().mission.ai_counter()),
+        [1, 2, 3].map(|id| sim.substrate.entities.mission_ai_counter(id).unwrap()),
         [15, 16, 7],
         "the tank's Move counts every visit since frame 1; Unit/Infantry Commence precedes the Techno counter increment"
     );
@@ -768,9 +786,5 @@ fn replay_hash_stable_through_slice6() {
             .rot_per_frame(),
         0x7F00
     );
-    assert_eq!(
-        sim.state_hash(),
-        slice6_baseline_hash(rules.ares()),
-        "scripted-retask state drifted: establish the changed behavior, RNG producer, or hash composition before updating"
-    );
+    sim.state_hash()
 }

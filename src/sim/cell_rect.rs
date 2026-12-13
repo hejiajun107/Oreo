@@ -1130,7 +1130,7 @@ pub(crate) fn cell_allows_burrowing(
     true
 }
 
-pub(crate) fn cell_is_in_playfield_height_aware_in_query(
+pub fn cell_is_in_playfield_height_aware_in_query(
     cell: (i32, i32),
     bounds: Option<PlayfieldBounds>,
     terrain: Option<&ResolvedTerrainGrid>,

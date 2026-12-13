@@ -23,7 +23,7 @@ pub(super) enum QueueContinuation {
 /// Apply the common Assign transition.
 ///
 /// Native Assign has only the Deliberate-to-Guard guard; Selling is allowed.
-pub(super) fn assign_base(state: &mut MissionCom, requested: MissionId, now: u32) {
+pub(in crate::sim) fn assign_base(state: &mut MissionCom, requested: MissionId, now: u32) {
     if state.current() == DELIBERATE && requested == GUARD {
         return;
     }

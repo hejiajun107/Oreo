@@ -81,6 +81,9 @@ pub(super) struct WorldInstances {
     /// performance panel's Most CPU row (`RenderPhases::terrain`,
     /// `RenderPhases::objects`).
     pub spans: WorldSpans,
+    /// Per-frame particle presentation build counters (populated in `perf` builds).
+    #[cfg(feature = "perf")]
+    pub particle_build: instances::ParticleBuildStats,
 }
 
 /// Two parts of phase 1's time, measured inside `build_world_instances`.
@@ -117,8 +120,8 @@ pub(super) struct UiInstances {
     pub ground_marks: Vec<SpriteInstance>,
     pub ground_strokes: Vec<SurfaceStroke>,
     pub placement: Vec<SpriteInstance>,
-    /// Phobos placement preview artwork, drawn after the PLACE cells.
-    #[cfg(feature = "phobos")]
+    /// Phobos placement preview artwork, drawn after the PLACE cells when
+    /// Phobos plays.
     pub placement_ghost: Vec<SpriteInstance>,
     pub target_line: Vec<SurfaceStroke>,
     pub tactical_line_calls: Vec<crate::app::presentation::airstrike_lines::TacticalLineCall>,
@@ -401,7 +404,12 @@ pub(super) fn build_world_instances(
     let smudge = smudges.instances;
 
     let objects_started = Instant::now();
-    renderer.unit_frame.poses().borrow_mut().begin_frame();
+    {
+        let images = match_state.match_presentation.voxel_images.borrow();
+        let mut poses = renderer.unit_frame.poses().borrow_mut();
+        poses.release_dropped(images.generation(), || images.stale_pages().collect());
+        poses.begin_frame();
+    }
     // Every voxel render shares the renderer's buffers and the UseBuffer
     // latch (`crate::render::voxel_image_cache`), so the objects draw in
     // the order Tactical draws them: the Display members, layer by layer
@@ -582,6 +590,8 @@ pub(super) fn build_world_instances(
                 .is_some(),
             }
         });
+    #[cfg(feature = "perf")]
+    let mut particle_build = instances::ParticleBuildStats::default();
     if let Some(input) = display_inputs.as_ref() {
         // Prepare slot binding/light pieces without querying the shared FPS
         // latch. Each Anim's retained Display encounter admits and appends its
@@ -600,11 +610,22 @@ pub(super) fn build_world_instances(
             &mut prepared_building_anims,
             display_order,
         );
-        particle_draws = instances::build_display_effect_instances(
+        #[cfg(feature = "perf")]
+        let stats = Some(&mut particle_build);
+        #[cfg(not(feature = "perf"))]
+        let stats = None;
+        super::building_anim_depth::constrain_tesla_body_anims(
+            input.sim,
+            input.frame,
+            &planned_objects,
+            &mut prepared_building_anims,
+        );
+        particle_draws = instances::build_display_effect_instances_with_stats(
             input,
             &mut planned_objects,
             display_order,
             prepared_building_anims,
+            stats,
         );
     }
 
@@ -678,7 +699,6 @@ pub(super) fn build_world_instances(
         let info_shift = crate::app::presentation::health_templates::family(
             crate::app::presentation::health_templates::Mark::InfoLabel,
         );
-        #[cfg(feature = "phobos")]
         let digital_shift = crate::app::presentation::health_templates::family(
             crate::app::presentation::health_templates::Mark::DigitalDisplay,
         );
@@ -762,7 +782,6 @@ pub(super) fn build_world_instances(
                 // Phobos DigitalDisplay: built here because the GAME.FNT atlas
                 // lives on the renderer; the value/position owner is
                 // presentation::digital_display.
-                #[cfg(feature = "phobos")]
                 if match_state.match_presentation.digital_display_enabled
                     && let Some(rules) = crate::app::shell_rules::active_rules(
                         rules_source,
@@ -793,7 +812,9 @@ pub(super) fn build_world_instances(
                         digital
                             .texts
                             .iter_mut()
-                            .flat_map(|text| text.rectangles.iter_mut().chain(text.text.iter_mut()))
+                            .flat_map(|(_, text)| {
+                                text.rectangles.iter_mut().chain(text.text.iter_mut())
+                            })
                             .chain(digital.shapes.iter_mut().map(|(_, shape)| shape)),
                         offset,
                     );
@@ -850,19 +871,9 @@ pub(super) fn build_world_instances(
         let sim = &rt.simulation;
         if let Some(viewer) = instances::translucent_fog_viewer(config, match_state, sim) {
             let rules = &rt.resources.rules;
-            let fog_of_war = sim.session().game_options().fog_of_war
-                && !sim
-                    .houses()
-                    .get(&viewer)
-                    .is_some_and(|house| house.is_defeated());
+            let fog_of_war = sim.effective_fog_of_war(Some(viewer));
             let concealed = |entity: &crate::app::presentation::frame::ObjectRecord| {
-                instances::translucent_fog_conceals(
-                    sim,
-                    viewer,
-                    entity.stable_id(),
-                    &entity.position,
-                    entity.owner(),
-                )
+                entity.seen.translucent_fog_concealed
             };
             let members = frame.display_members(sim);
             let trace = match_state
@@ -1163,6 +1174,8 @@ pub(super) fn build_world_instances(
             terrain: terrain_span,
             objects: objects_span,
         },
+        #[cfg(feature = "perf")]
+        particle_build,
     }
 }
 
@@ -1478,10 +1491,8 @@ pub(super) fn update_minimap(
             // only then the acknowledgement of the minimap's own backlog.
             let view = runtime.view();
             let viewer = local_owner.and_then(|owner| view.interner().get(owner));
-            let viewer_defeated = viewer
-                .or_else(|| view.session().current_house())
-                .and_then(|house| view.houses().get(&house))
-                .is_some_and(|house| house.is_defeated());
+            let effective_fog_of_war =
+                view.effective_fog_of_war(viewer.or_else(|| view.session().current_house()));
             Ok::<_, std::convert::Infallible>(
                 minimap.update_unit_dots(
                     renderer.gpu.device(),
@@ -1510,7 +1521,7 @@ pub(super) fn update_minimap(
                         .as_ref()
                         .map(|art| (art, beacon_draws.as_slice())),
                     presentation.relation_color_generation,
-                    translucent_fog && view.session().game_options().fog_of_war && !viewer_defeated,
+                    translucent_fog && effective_fog_of_war,
                 ),
             )
         });
@@ -1697,7 +1708,6 @@ pub(super) fn build_ui_instances(
         ground_marks,
         ground_strokes,
         placement: placement_preview.cells,
-        #[cfg(feature = "phobos")]
         placement_ghost: placement_preview.ghost,
         target_line,
         tactical_line_calls,
@@ -1785,10 +1795,9 @@ fn build_beacon_instances(match_state: &MatchState) -> Vec<Vec<SpriteInstance>> 
     rows
 }
 
-/// The PLACE cells and, in Phobos builds, the preview artwork drawn after them.
+/// The PLACE cells and, when Phobos plays, the preview artwork drawn after them.
 struct PlacementPreviewInstances {
     cells: Vec<SpriteInstance>,
-    #[cfg(feature = "phobos")]
     ghost: Vec<SpriteInstance>,
 }
 
@@ -1797,7 +1806,6 @@ struct PlacementPreviewInstances {
 /// or the pending frame1. Keep one ordered stream rather than regrouping
 /// overlapping cells by admitted color. `process_assets` serves the Phobos
 /// ghost only, and `high_terrain` places it.
-#[cfg_attr(not(feature = "phobos"), allow(unused_variables))]
 fn build_placement_preview(
     platform: &PlatformState,
     renderer: &RendererState,
@@ -1810,7 +1818,6 @@ fn build_placement_preview(
 ) -> PlacementPreviewInstances {
     let mut out = PlacementPreviewInstances {
         cells: Vec::new(),
-        #[cfg(feature = "phobos")]
         ghost: Vec::new(),
     };
     let current = match_state.input.building_placement_preview.as_ref();
@@ -1833,21 +1840,12 @@ fn build_placement_preview(
         .and_then(|overlay| overlay.placement_shape());
     // Phobos `0x47EFAE` selects the grid translucency from the rules global
     // plus the client switch, independently of the per-type preview gate.
-    #[cfg(feature = "phobos")]
-    let alpha = rules.map_or(1.0, |rules| {
-        rules
-            .placement_preview_globals()
-            .effective_grid_translucency(match_state.match_presentation.show_placement_preview)
-            .opacity()
-    });
-    #[cfg(not(feature = "phobos"))]
-    let alpha = 1.0;
+    let alpha = placement_grid_alpha(rules, match_state.match_presentation.show_placement_preview);
     if let Some(shape) = shape {
         out.cells = shape.build_building_preview(&draws, alpha);
     }
     // The ghost (`0x6D528A`) follows the current grid, inside the same
     // tactical-rect gate.
-    #[cfg(feature = "phobos")]
     if let Some(preview) = current.filter(|_| cursor_in) {
         out.ghost = build_placement_ghost(
             renderer,
@@ -1861,10 +1859,25 @@ fn build_placement_preview(
     out
 }
 
+/// Phobos `0x47EFAE` grid alpha. A stock game, or one whose master switch
+/// keeps Phobos off, keeps the stock opaque grid.
+fn placement_grid_alpha(
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    client_switch: bool,
+) -> f32 {
+    match rules {
+        Some(rules) if rules.phobos() => rules
+            .placement_preview_globals()
+            .effective_grid_translucency(client_switch)
+            .opacity(),
+        _ => 1.0,
+    }
+}
+
 /// Phobos `TacticalClass_DrawPlacement_PlacementPreview 0x6D528A`: the
 /// per-type preview image at the current placement cell. The rules global,
-/// the client switch and the type's own `PlacementPreview=` must all admit it.
-#[cfg(feature = "phobos")]
+/// the client switch and the type's own `PlacementPreview=` must all admit it;
+/// the per-game Phobos switch also has to be on.
 fn build_placement_ghost(
     renderer: &RendererState,
     match_state: &MatchState,
@@ -1876,6 +1889,9 @@ fn build_placement_ghost(
     let Some(rules) = rules else {
         return Vec::new();
     };
+    if !rules.phobos() {
+        return Vec::new();
+    }
     let globals = rules.placement_preview_globals();
     if !globals.enabled || !match_state.match_presentation.show_placement_preview {
         return Vec::new();
@@ -2006,7 +2022,10 @@ pub(super) fn build_sidebar_instances(
 
     let (minimap, viewport_rect, content_boundary) = if minimap_visible {
         let markers = match_state.ui_modules.as_ref().map(|ui| {
-            let sim = match_state.sim_runtime.presentation().map(|rt| &rt.simulation);
+            let sim = match_state
+                .sim_runtime
+                .presentation()
+                .map(|rt| &rt.simulation);
             let frame = match_state.sim_runtime.frame();
             let player = crate::app::input::commands::preferred_local_owner_name(match_state);
             let player =
@@ -2019,7 +2038,11 @@ pub(super) fn build_sidebar_instances(
             crate::app::ui_modules::field::radar_markers(ui, |id| {
                 let entity = frame?.object(id)?;
                 crate::app::presentation::ui_overlays::module_status_anchor(
-                    sim?, entity, rules, player, match_state.sandbox_full_visibility,
+                    sim?,
+                    entity,
+                    rules,
+                    player,
+                    match_state.sandbox_full_visibility,
                 )?;
                 Some((entity.position.rx(), entity.position.ry()))
             })
@@ -2654,5 +2677,31 @@ mod tests {
                 uv_size: [1.0, 1.0],
             })
         );
+    }
+
+    #[test]
+    fn placement_grid_alpha_keeps_stock_opaque_and_follows_phobos_switches() {
+        let stock = crate::rules::ruleset::RuleSet::from_ini(
+            &crate::rules::ini_parser::IniFile::from_str(""),
+        )
+        .expect("empty rules");
+        assert_eq!(placement_grid_alpha(Some(&stock), true), 1.0);
+
+        let disabled =
+            crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+                "[General]\nPhobos=no\n[AudioVisual]\nPlacementGrid.Translucency=75\n\
+                 PlacementGrid.TranslucencyWithPreview=25\n",
+            ))
+            .expect("disabled rules");
+        assert_eq!(placement_grid_alpha(Some(&disabled), true), 1.0);
+
+        let enabled =
+            crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+                "[AudioVisual]\nPlacementPreview=yes\nPlacementGrid.Translucency=75\n\
+                 PlacementGrid.TranslucencyWithPreview=25\n",
+            ))
+            .expect("enabled rules");
+        assert_eq!(placement_grid_alpha(Some(&enabled), false), 0.25);
+        assert_eq!(placement_grid_alpha(Some(&enabled), true), 0.75);
     }
 }

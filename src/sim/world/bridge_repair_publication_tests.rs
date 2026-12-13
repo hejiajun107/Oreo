@@ -106,7 +106,7 @@ fn walk_boundary_relinks_current_xyz_and_leaves_the_raw_bit_on_the_head() {
     );
     let e = sim.substrate.entities.get(id).unwrap();
     assert_eq!(ground_pose::position_world_coord(&e.position), crossing);
-    assert!(e.lifecycle.cell_marked() && e.foot_occupation_enabled());
+    assert!(e.lifecycle.cell_marked() && sim.substrate.entities.foot_occupation_enabled(id));
     assert_eq!(e.sub_cell(), Some(0));
     assert_eq!(e.locomotor.as_ref().unwrap().step_head(), Some(head));
     assert_eq!(e.navigation.path_replay().clone(), queue);
@@ -162,7 +162,7 @@ fn production_fresh_head_and_raw_history_match_original_walk_producer() {
             c.level = 2;
             c.slope_type = 1;
         }
-        *sim.map.path_grid = Some(Arc::new(PathGrid::from_resolved_terrain(
+        sim.map.path_grid = Some(Arc::new(PathGrid::from_resolved_terrain(
             sim.map.resolved_terrain.as_ref().unwrap(),
         )));
         let owner = {
@@ -246,7 +246,7 @@ pub(in crate::sim::world) fn ready_repair_fixture(
     u64,
 ) {
     let (mut sim, rules, registry) = fixture();
-    *sim.mapgen_rng = Simulation::with_seed(0).mapgen_rng.into_inner();
+    sim.mapgen_rng = Simulation::with_seed(0).mapgen_rng;
     player_house(&mut sim);
     let hut = sim
         .spawn_object("CABHUT", "Soviets", 16, 15, 0, &rules)
@@ -369,9 +369,6 @@ fn repair_pointer_expiry_uses_descending_infantry_registry_and_preserves_paid_he
         let e = sim.substrate.entities.get_mut(id).unwrap();
         e.attack_target
             .set_for_test(Some(crate::sim::combat::TargetKind::Entity(hut)));
-        e.passive_scan
-            .timer_mut_for_test()
-            .arm(sim.session.binary_frame(), 30);
         e.navigation
             .set_nav_com_aux_for_test(Some(NavTargetRef::Cell { rx: 19, ry: 19 }));
         e.navigation
@@ -380,6 +377,12 @@ fn repair_pointer_expiry_uses_descending_infantry_registry_and_preserves_paid_he
             .push_nav_queue_for_test(NavTargetRef::Cell { rx: 16, ry: 15 });
         e.mark_live_contact_with(hut);
         locomotors.insert(id, serde_json::to_value(&e.locomotor).unwrap());
+        sim.substrate
+            .entities
+            .passive_scan_mut_for_test(id)
+            .unwrap()
+            .timer_mut_for_test()
+            .arm(sim.session.binary_frame(), 30);
     }
     // Registry membership survives Limbo and is independent of Logic's list.
     sim.substrate
@@ -403,7 +406,15 @@ fn repair_pointer_expiry_uses_descending_infantry_registry_and_preserves_paid_he
     assert_eq!(sim.scenario_rng.state(), expected.state());
     for id in [a, b, c] {
         let e = sim.substrate.entities.get(id).unwrap();
-        assert_eq!(e.passive_scan.timer().duration(), delays[&id]);
+        assert_eq!(
+            sim.substrate
+                .entities
+                .passive_scan(id)
+                .unwrap()
+                .timer()
+                .duration(),
+            delays[&id]
+        );
         assert!(e.attack_target.target().is_none());
         assert_eq!(e.navigation.nav_com(), None);
         assert_eq!(e.navigation.nav_com_aux(), None, "native clears the pair");
@@ -476,18 +487,18 @@ fn hut_queries_pending_uninit_and_active_tube_exit_before_other_gates() {
         row["output"]["dummy"]
     );
     let terrain = sim.map.resolved_terrain.as_ref().unwrap();
-    *sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells_with_tubes(
+    sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells_with_tubes(
         33,
         33,
         terrain.cells().to_vec(),
         vec![TubeFact::explicit((15, 15), (u16::MAX, 2), 0, vec![0])],
     ));
     let e = sim.substrate.entities.get_mut(id).unwrap();
-    e.low_bridge_tube_state = Some(LowBridgeTubeMovementState::for_test(
+    e.low_bridge_tube_state = Some(Box::new(LowBridgeTubeMovementState::for_test(
         TubeId(0),
         0,
         DriveCoord::cell(7, 8, 999),
-    ));
+    )));
     e.locomotor = None;
     let coord = foot_navigation_coordinate(
         &sim.substrate.entities,

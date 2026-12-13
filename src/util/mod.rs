@@ -39,7 +39,6 @@ pub mod flh_transform;
 pub mod fnv;
 pub mod folder_picker;
 pub mod gzip;
-pub mod forked;
 pub mod import_status;
 pub mod ini_roots;
 pub mod ini_writer;
@@ -74,6 +73,8 @@ pub mod sha256;
 pub mod transfer_digest;
 pub mod synced;
 pub mod single_instance;
+pub(crate) mod dense_id_map;
+pub(crate) mod small_ids;
 pub mod sparse;
 pub mod version;
 // Portable state hashing; `rules` and `sim` both fold identities through it.

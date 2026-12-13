@@ -1861,12 +1861,11 @@ fn construction_yard_repair(
                         rules.general.condition_yellow,
                     )
                 });
-            if let Some(building) = substrate.entities.get_mut(yard) {
-                building.begin_building_body(
-                    crate::sim::building_construction::BuildingBodyMode::Active,
-                    now as i32,
-                );
-            }
+            substrate.entities.begin_building_body(
+                yard,
+                crate::sim::building_construction::BuildingBodyMode::Active,
+                now as i32,
+            );
             set_building_anim_slot(
                 object_placement_scope_depth,
                 substrate,
@@ -2755,9 +2754,8 @@ mod tests {
         let owner = sim.substrate.entities.get(1).unwrap().owner();
         sim.substrate
             .entities
-            .get_mut(1)
+            .estimated_health_mut_for_test(1)
             .unwrap()
-            .estimated_health
             .reset(100);
         let rng = sim.scenario_rng.state();
 
@@ -2899,7 +2897,7 @@ mod tests {
         rules.mission_control = crate::sim::mission::MissionControl::from_ini(&IniFile::from_str(
             "[Enter]\nRate=.1\n[Guard]\nRate=.03\n",
         ));
-        *sim.scenario_rng = crate::sim::rng::SimRng::new(1);
+        sim.scenario_rng = crate::sim::rng::SimRng::new(1);
         sim.substrate
             .mission_assign_exact(1, MissionId::from_known(MissionType::Enter), 0)
             .unwrap();

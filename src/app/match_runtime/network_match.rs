@@ -635,7 +635,13 @@ pub(crate) fn live_wait_periods(info: LiveWaitInfo) -> (u32, u32) {
             (info.response_time_at_entry.wrapping_mul(3) as i32).max(row.dialog_floor)
         }
     };
-    (dialog as u32, row.timeout as u32)
+    let timeout = match (info.mode, info.kind) {
+        (crate::net::live_commands::LiveCommandMode::Lan, LiveWaitKind::Initial) => {
+            super::session::LAN_STARTUP_BUCKETS
+        }
+        _ => row.timeout as u32,
+    };
+    (dialog as u32, timeout)
 }
 
 /// One `Wait_For_Players` call.
@@ -1676,15 +1682,15 @@ mod tests {
             entered_at: 100,
             response_time_at_entry: u32::MAX,
         };
-        assert_eq!(live_wait_periods(info), (900, 2400));
+        assert_eq!(live_wait_periods(info), (900, 7500));
         let mut wait = NetworkMatchWait::default();
         wait.observe_live_wait(info);
         // First UI service may be late; deadlines remain anchored to the
         // already reached live wait, not the first UI observation.
         assert_eq!(wait.wait.as_ref().unwrap().dialog_timer.remaining(999), 1);
         assert_eq!(wait.wait.as_ref().unwrap().dialog_timer.remaining(1000), 0);
-        assert_eq!(wait.timeout_action(2499), None);
-        assert_eq!(wait.timeout_action(2500), Some(WaitTimeout::InitialFailure));
+        assert_eq!(wait.timeout_action(7599), None);
+        assert_eq!(wait.timeout_action(7600), Some(WaitTimeout::InitialFailure));
         let ordinary = LiveWaitInfo {
             mode: LiveCommandMode::Lan,
             kind: LiveWaitKind::Ordinary,

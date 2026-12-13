@@ -67,5 +67,15 @@ pub mod skirmish_modes;
 
 // Fixture files that library tests read from the checkout; client tests reach
 // them through the `test-support` feature.
+
+// The instrumented game runs the same workloads as the standalone benchmark.
+// Its modules refer to this facade by the package name in both builds.
+#[cfg(vera20k_pgo_train)]
+extern crate self as vera20k_core;
+#[cfg(vera20k_pgo_train)]
+#[path = "bin/sim-bench.rs"]
+mod training;
+#[cfg(vera20k_pgo_train)]
+pub use training::run as run_pgo_training;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture;

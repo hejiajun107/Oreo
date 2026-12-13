@@ -367,7 +367,6 @@ pub(crate) fn install_world_presentation(
     ));
     // Phobos placement preview strips embed the active theater's palette and
     // the local house colour; a map load invalidates them.
-    #[cfg(feature = "phobos")]
     match_state
         .match_presentation
         .placement_preview_art
@@ -445,12 +444,12 @@ pub(crate) fn build_selection_overlay(
     );
     // Phobos DigitalDisplay `Shape=`/`Palette=` assets, retained once per match
     // like `DigitalDisplayTypeClass`'s SHP pointers.
-    #[cfg(feature = "phobos")]
     if let Some(assets) = process_assets.manager()
         && let Some(rules) = match_state
             .sim_runtime
             .runtime()
             .map(|runtime| &runtime.resources.rules)
+        && rules.phobos()
     {
         selection_overlay.load_digital_display_shapes(
             renderer.gpu.device(),

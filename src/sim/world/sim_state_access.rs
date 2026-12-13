@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use crate::map::houses::HouseAllianceMap;
 use crate::map::resolved_terrain::RealCellBridgeFlags0x1180;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
-use crate::map::resolved_terrain::SavedCellLandValues;
 use crate::map::resolved_terrain::SharedCellDummy;
 #[cfg(any(test, feature = "test-support"))]
 use crate::rules::ruleset::RuleSet;
@@ -155,10 +154,10 @@ pub(crate) fn retain_process_state_for_load(
         SnapshotProcessState::Live(live) => {
             if !retain_continuation {
                 session.record_random_seed(live.session.seed());
-                *mapgen_rng = (*live.mapgen_rng).clone();
+                *mapgen_rng = live.mapgen_rng.clone();
                 raw_occupation.retain_process_dummy_from(&live.substrate.raw_cell_occupation);
             }
-            *main_rng = (*live.main_rng).clone();
+            *main_rng = live.main_rng.clone();
             bind_shared_cell_dummy(
                 resolved_terrain,
                 shared_cell_dummy,
@@ -495,34 +494,6 @@ pub(crate) fn crate_slot_updates<'w>(
 }
 
 impl Simulation {
-    pub(in crate::sim) fn reset_crates_after_user_load(
-        &mut self,
-        saved_land: &SavedCellLandValues,
-    ) -> Result<(), crate::sim::snapshot::SnapshotRestoreError> {
-        reset_crates_after_user_load(
-            &mut self.map.overlay_grid,
-            &mut self.map.crate_authority,
-            saved_land,
-        )
-    }
-}
-
-pub(in crate::sim) fn reset_crates_after_user_load(
-    overlay_grid: &mut Option<crate::sim::overlay_grid::OverlayGrid>,
-    crate_authority: &mut crate::sim::crates::CrateAuthority,
-    saved_land: &SavedCellLandValues,
-) -> Result<(), crate::sim::snapshot::SnapshotRestoreError> {
-    let overlays = overlay_grid.as_mut().ok_or(
-        crate::sim::snapshot::SnapshotRestoreError::MissingMapAuthorityComponent {
-            component: "OverlayGrid",
-        },
-    )?;
-    crate_authority.reset_coordinates_after_user_load();
-    overlays.reset_crate_fields_after_user_load(saved_land.allocated_cells());
-    Ok(())
-}
-
-impl Simulation {
     pub fn smudge_grid(&self) -> Option<&crate::sim::smudge_grid::SmudgeGrid> {
         self.map.smudge_grid.as_ref()
     }
@@ -532,11 +503,11 @@ impl Simulation {
     }
 
     pub fn playfield_bounds(&self) -> Option<crate::sim::cell_rect::PlayfieldBounds> {
-        *self.playfield_bounds
+        self.playfield_bounds
     }
 
     pub fn playfield_size_height(&self) -> Option<i32> {
-        *self.playfield_size_height
+        self.playfield_size_height
     }
 
     /// Advances on every frame step and every debug-trainer write. Between
@@ -545,7 +516,7 @@ impl Simulation {
     /// production, power or superweapon state; a presentation cache of values
     /// derived from those holds while this and the rules serial are unchanged.
     pub fn revision(&self) -> u64 {
-        *self.revision
+        self.revision
     }
 
     /// Mark a write that a presentation cache keyed on [`Self::revision`]
@@ -563,7 +534,7 @@ pub(crate) fn note_revision(revision: &mut u64) {
 
 impl Simulation {
     pub fn playfield_revision(&self) -> u64 {
-        *self.playfield_revision
+        self.playfield_revision
     }
 
     pub fn bridge_explosions(&self) -> &[InternedId] {
@@ -657,7 +628,7 @@ pub(crate) fn record_authored_tiberium_value_total(
 impl Simulation {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn authored_tiberium_value_total(&self) -> Option<i32> {
-        *self.authored_tiberium_value_total
+        self.authored_tiberium_value_total
     }
 
     /// A mission or production step placed new objects this frame; the frame
@@ -689,11 +660,11 @@ pub(crate) fn custom_sound_objects(
 
 impl Simulation {
     pub fn input_delay_ticks(&self) -> u64 {
-        *self.input_delay_ticks
+        self.input_delay_ticks
     }
 
     pub fn quit_requested(&self) -> bool {
-        *self.quit_requested
+        self.quit_requested
     }
 
     pub fn base_reservations(&self) -> &crate::sim::cell_rect::CellReservationGrid {
@@ -974,10 +945,14 @@ impl Simulation {
         handicap: crate::sim::house_state::BenchHandicap,
         rules: &crate::rules::ruleset::RuleSet,
     ) -> bool {
+        let Some(array_index) = self.houses.index_of(house) else {
+            return false;
+        };
+        let frame = self.session.binary_frame() as i32;
         let Some(state) = self.houses.get_mut(&house) else {
             return false;
         };
-        state.set_bench_handicap(handicap, rules);
+        state.set_bench_handicap(handicap, rules, array_index as i32, frame);
         true
     }
 }
@@ -993,6 +968,43 @@ pub fn make_house_multiplay_passive(
     };
     state.make_multiplay_passive();
     true
+}
+
+impl Simulation {
+    /// Whether `viewer` is a defeated house (including seated lobby observers
+    /// after frame 1), whose entire map is revealed without FogOfWar hiding
+    /// live objects or buildings.
+    pub fn viewer_is_defeated(&self, viewer: Option<InternedId>) -> bool {
+        viewer_is_defeated(&self.houses, viewer)
+    }
+
+    /// Whether `FogOfWar` concealment applies to `viewer`
+    /// (`gamemd 0x00480249..0x00480290`): defeated houses and seated observers
+    /// drop FogOfWar and keep only ground shroud.
+    pub fn effective_fog_of_war(&self, viewer: Option<InternedId>) -> bool {
+        effective_fog_of_war(&self.session, &self.houses, viewer)
+    }
+}
+
+/// Whether `viewer` is a defeated house (including seated lobby observers
+/// after frame 1).
+pub fn viewer_is_defeated(
+    houses: &crate::sim::houses::Houses,
+    viewer: Option<InternedId>,
+) -> bool {
+    viewer
+        .and_then(|owner| houses.get(&owner))
+        .is_some_and(|house| house.is_defeated())
+}
+
+/// Whether `FogOfWar` concealment applies to `viewer`: false once `viewer`
+/// is defeated (or a seated lobby observer after frame 1).
+pub fn effective_fog_of_war(
+    session: &crate::sim::scenario_session::ScenarioSession,
+    houses: &crate::sim::houses::Houses,
+    viewer: Option<InternedId>,
+) -> bool {
+    session.game_options().fog_of_war && !viewer_is_defeated(houses, viewer)
 }
 
 impl Simulation {
@@ -1337,6 +1349,11 @@ impl Simulation {
     #[cfg(any(test, feature = "test-support"))]
     pub fn session_mut_for_test(&mut self) -> &mut ScenarioSession {
         &mut self.session
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn initialize_fog_for_test(&mut self, context: crate::sim::world::UninitContext<'_>) {
+        self.initialize_fog_of_war(context);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1776,6 +1793,7 @@ impl Simulation {
     /// Install a newly constructed map grid and capture the real CellClass
     /// `0x1180` value authority after row-major OverlayPack marking.
     pub fn install_resolved_terrain_for_new_map(&mut self, resolved_terrain: ResolvedTerrainGrid) {
+        self.approach_threat_memos.clear();
         install_resolved_terrain_for_new_map(
             &mut self.terrain_objects,
             &mut self.houses,

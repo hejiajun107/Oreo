@@ -1110,11 +1110,13 @@ pub(crate) fn drop_as_bomb(
             context.registry(),
         );
     } else {
+        let slot = substrate.entities.slot_of(stable_id);
         for &(rx, ry) in &cells {
-            substrate.occupancy.add(
+            substrate.occupancy.add_with_slot(
                 rx,
                 ry,
                 stable_id,
+                slot,
                 MovementLayer::Ground,
                 sub_cell,
                 insertion,

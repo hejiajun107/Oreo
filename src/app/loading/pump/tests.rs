@@ -983,6 +983,14 @@ fn native_loading_percentage_controls_and_completion_match_original() {
 }
 
 #[test]
+fn lan_loading_wait_allows_cold_start_and_rearms_on_progress() {
+    let mut wait = NetworkLoadWait::lan(0, 0.5);
+    assert_eq!(wait.poll(7499, 0.75), NetworkLoadPoll::ReportProgress);
+    assert_eq!(wait.poll(14998, 0.75), NetworkLoadPoll::ReportProgress);
+    assert_eq!(wait.poll(14999, 0.75), NetworkLoadPoll::TimedOut);
+}
+
+#[test]
 fn network_loading_wait_resends_rearms_on_regression_and_expires_before_completion() {
     let mut wait = NetworkLoadWait::new(0, 0.5);
     assert_eq!(wait.poll(299, 0.5), NetworkLoadPoll::Pending);

@@ -65,18 +65,16 @@ pub(super) fn spawn_rule_backed_unit(
         true,
     );
     entity.locomotor = Some(LocomotorState::from_object_type(obj, binary_frame));
-    entity.mover_facts.set_regular_crusher_for_test(obj.crusher);
-    entity
-        .mover_facts
-        .set_drive_accelerates_for_test(obj.accelerates);
-    entity
-        .mover_facts
-        .set_omni_crusher_for_test(obj.omni_crusher);
     // A directly-inserted GameEntity keeps the constructed `in_limbo`
     // byte; production spawns clear it through Reveal. Order admission
     // reads that byte, so the fixture must model a revealed object.
     entity.lifecycle.set_in_limbo_for_test(false);
+    let id = entity.stable_id();
     entities.insert(entity);
+    let facts = entities.mover_facts_mut_for_test(id).unwrap();
+    facts.set_regular_crusher_for_test(obj.crusher);
+    facts.set_drive_accelerates_for_test(obj.accelerates);
+    facts.set_omni_crusher_for_test(obj.omni_crusher);
 }
 
 /// NPExt item 15: ext173 (`0x5F6C5C -> 0xC2D1DB`, `WhatAmI==2`,
@@ -182,7 +180,7 @@ fn stop_admits_a_live_actor_at_zero_strength() {
     ))
     .expect("HARV rules");
     let mut sim = Simulation::new();
-    *sim.map.resolved_terrain = Some(crate::map::resolved_terrain::test_grid(
+    sim.map.resolved_terrain = Some(crate::map::resolved_terrain::test_grid(
         32,
         32,
         crate::map::resolved_terrain::test_flat_cell,
@@ -303,7 +301,7 @@ fn accepted_archive_keeps_its_tokens_after_capture_and_resolves_missing_target_t
         &mut sim.local_commands,
         &sim.dispatch_reserved_slots,
         &mut sim.frame_command_admissions,
-        *sim.replaying_recorded_commands,
+        sim.replaying_recorded_commands,
         CommandEnvelope::new(
             old_owner,
             0,
@@ -321,7 +319,7 @@ fn accepted_archive_keeps_its_tokens_after_capture_and_resolves_missing_target_t
         &mut sim.local_commands,
         &sim.dispatch_reserved_slots,
         &mut sim.frame_command_admissions,
-        *sim.replaying_recorded_commands,
+        sim.replaying_recorded_commands,
     )
     .local_records()
     .unwrap()[0]
@@ -340,7 +338,7 @@ fn accepted_archive_keeps_its_tokens_after_capture_and_resolves_missing_target_t
         &mut sim.local_commands,
         &sim.dispatch_reserved_slots,
         &mut sim.frame_command_admissions,
-        *sim.replaying_recorded_commands,
+        sim.replaying_recorded_commands,
     );
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].owner, old_owner);

@@ -37,6 +37,9 @@ pub(crate) struct Capture<'a> {
     /// The local player drawing reads the frame for, by name and id.
     pub(crate) observer: Option<&'a str>,
     pub(crate) observer_id: Option<InternedId>,
+    /// `Simulation::effective_fog_of_war` for `observer_id`, hoisted once per
+    /// frame capture.
+    pub(crate) observer_fog_of_war: bool,
     /// The object types the local sidebar asks
     /// ([`crate::app::sidebar_projection::SidebarTypes`]).
     pub(crate) sidebar_types: &'a crate::app::sidebar_projection::SidebarTypes,
@@ -189,10 +192,18 @@ struct ModuleFacts {
     local_look: LocalLook,
     /// Captured only while the match has status templates.
     status: Option<StatusFacts>,
+    /// The live weapon slot an insignia's `WeaponN` selection reads.
+    current_weapon_number: i32,
+    /// A transport's cargo, which the passenger insignia and PipScale draw.
+    cargo: Option<Cargo>,
 }
 
 impl ModuleFacts {
     fn capture(entity: &GameEntity, at: &Capture<'_>, seen: Seen) -> Option<Box<Self>> {
+        let cargo = entity.passenger_role().cargo().map(|cargo| Cargo {
+            count: cargo.count(),
+            total_size: cargo.total_size(),
+        });
         let facts = Self {
             tint: entity.module_tint(),
             image: at
@@ -215,11 +226,15 @@ impl ModuleFacts {
                 .copied()
                 .unwrap_or_default(),
             status: at.status_amounts.then(|| StatusFacts::capture(entity, at)),
+            current_weapon_number: entity.current_weapon_number(),
+            cargo,
         };
         let plain = facts.tint.is_none()
             && facts.image.is_none()
             && facts.local_look == LocalLook::default()
-            && facts.status.is_none();
+            && facts.status.is_none()
+            && facts.current_weapon_number == 0
+            && facts.cargo.is_none();
         (!plain).then(|| Box::new(facts))
     }
 }
@@ -269,9 +284,8 @@ impl StatusFacts {
 struct Answers {
     is_fully_deployed: bool,
     unit_deploying: bool,
+    deploy_anim: Option<crate::sim::anim_class::AnimId>,
     current_turret_index: i32,
-    #[cfg(feature = "phobos")]
-    current_weapon_number: i32,
     is_falling_down: bool,
     is_warped_out: bool,
     is_warping_in: bool,
@@ -289,37 +303,38 @@ struct Answers {
     is_power_plant_enhancer_active: bool,
     emp_remaining: i32,
     is_under_emp: bool,
-    #[cfg(feature = "phobos")]
     shield: Option<crate::sim::shield::ShieldState>,
     #[cfg(feature = "phobos")]
     phobos_attach_effects: crate::sim::attach_effect::AttachEffectList,
 }
 
 impl Answers {
-    fn of(entity: &GameEntity) -> Self {
+    fn of(
+        entity: &GameEntity,
+        unit_death_counter: crate::sim::animation::UnitDeathCounter,
+        stage: crate::sim::StageClass,
+    ) -> Self {
         Self {
             is_fully_deployed: entity.is_fully_deployed(),
             unit_deploying: entity.unit_deploying(),
+            deploy_anim: entity.deploy_anim(),
             current_turret_index: entity.current_turret_index(),
-            #[cfg(feature = "phobos")]
-            current_weapon_number: entity.current_weapon_number(),
             is_falling_down: entity.is_falling_down(),
             is_warped_out: entity.is_warped_out(),
             is_warping_in: entity.is_warping_in(),
-            construction_stage_value: entity.construction_stage_value(),
+            construction_stage_value: stage.value(),
             building_construction_control: entity.built_construction_control(),
             building_up: entity.building_up(),
             building_down: entity.building_down(),
             in_construction_bstate: entity.in_construction_bstate(),
-            infantry_sprite_pose: entity.infantry_sprite_pose(),
+            infantry_sprite_pose: entity.infantry_sprite_pose(stage),
             building_online: entity.building_online(),
             building_cloak_stage: entity.building_cloak_stage(),
             driver_killed: entity.driver_killed(),
             #[cfg(feature = "phobos")]
             is_power_plant_enhancer_active: entity.is_power_plant_enhancer_active(),
             emp_remaining: entity.emp_remaining(),
-            is_under_emp: entity.is_under_emp(),
-            #[cfg(feature = "phobos")]
+            is_under_emp: entity.is_under_emp(unit_death_counter),
             shield: entity.shield().cloned(),
             #[cfg(feature = "phobos")]
             phobos_attach_effects: entity.phobos_attach_effects().clone(),
@@ -527,6 +542,10 @@ impl StructureArt {
             ],
             current_body_frame: building_art::current_body_frame(
                 entity,
+                at.sim
+                    .entities()
+                    .construction_stage_value(entity.stable_id())
+                    .unwrap_or(0),
                 object,
                 rules,
                 at.sim.object_tech_level(object),
@@ -687,6 +706,10 @@ pub(crate) struct Seen {
     pub(crate) disguised_to_observer: bool,
     /// `GameEntity::disguise_hides_house_from` the local player.
     pub(crate) disguise_hides_house: bool,
+    /// Whether VERA's translucent fog conceals this object from the local
+    /// player, captured against live building foundations so rendering beside
+    /// a presentation copy never reads the detached entity store.
+    pub(crate) translucent_fog_concealed: bool,
 }
 
 impl Seen {
@@ -729,19 +752,39 @@ impl Seen {
                 sim.interner(),
             )
         };
+        let translucent_fog_concealed = !observer.owner_is_allied
+            && at.observer_id.is_some_and(|viewer| {
+                crate::app::presentation::instances::translucent_fog_conceals_hostile_entity(
+                    sim,
+                    viewer,
+                    entity,
+                    at.observer_fog_of_war,
+                )
+            });
         Self {
             observer,
             visual_character,
             disguised_to_observer: at.observer_id.is_some_and(disguised_to),
             disguise_hides_house: at.observer_id.is_some_and(hides_house),
+            translucent_fog_concealed,
         }
     }
 }
 
 impl ObjectRecord {
     fn capture(entity: &GameEntity, at: &Capture<'_>) -> Self {
-        let pose = RenderPose::read(entity, at.binary_frame, at.high_terrain);
-        let answers = Answers::of(entity);
+        let hot = at
+            .sim
+            .entities()
+            .hot_of(entity.stable_id())
+            .expect("captured entity is stored");
+        let pose = RenderPose::read(
+            entity,
+            hot.ion_blast_lift_pixels(),
+            at.binary_frame,
+            at.high_terrain,
+        );
+        let answers = Answers::of(entity, hot.unit_death_counter(), hot.stage());
         // `object_location` on the live map, which placing, the HUD and the
         // radar all read.
         let location =
@@ -761,20 +804,20 @@ impl ObjectRecord {
             owner: entity.owner(),
             is_voxel: entity.is_voxel(),
             on_bridge: entity.on_bridge(),
-            ion_blast_lift: entity.ion_blast_lift_pixels(),
+            ion_blast_lift: hot.ion_blast_lift_pixels(),
             position: entity.position,
             body_facing: entity.body_facing,
-            body_frame_counter: entity.body_frame_counter,
-            unit_firing_counter: entity.unit_firing_counter,
-            unit_death_counter: entity.unit_death_counter,
-            foot_occupation_enabled: entity.foot_occupation_enabled(),
+            body_frame_counter: hot.body_frame_counter(),
+            unit_firing_counter: hot.unit_firing_counter(),
+            unit_death_counter: hot.unit_death_counter(),
+            foot_occupation_enabled: hot.foot_occupation_enabled_flag(),
             on_carryall: entity.is_on_carryall(),
             parasite_infested: entity.parasite.is_infested(),
-            turret_anim_frame: entity.turret_anim_frame,
+            turret_anim_frame: hot.turret_anim_frame(),
             health: entity.health,
             veterancy: entity.veterancy,
             flashing: Flashing {
-                frames: entity.flashing.frames(),
+                frames: hot.flashing().frames(),
             },
             deactivated: Deactivated {
                 offline: entity.deactivated.is_offline(),
@@ -793,7 +836,7 @@ impl ObjectRecord {
             navigation: Navigation {
                 nav_com: entity.navigation.nav_com(),
             },
-            last_fire_frame: entity.last_fire_frame,
+            last_fire_frame: hot.last_fire_frame(),
             // The frame owns what it draws: the simulation moves on before
             // the frame reaches the screen. Only a Structure holds art.
             building_art: entity.building_art.clone(),
@@ -819,7 +862,7 @@ impl ObjectRecord {
                 docked: manager.count_docked_spawns(),
             }),
             invulnerability: entity.invulnerability,
-            airstrike_tint: entity.airstrike_tint,
+            airstrike_tint: hot.airstrike_tint(),
             temporal: Temporal {
                 warped: entity.temporal.is_warped(),
             },
@@ -912,13 +955,22 @@ impl ObjectRecord {
         self.answers.unit_deploying
     }
 
+    pub(crate) fn deploy_anim(&self) -> Option<crate::sim::anim_class::AnimId> {
+        self.answers.deploy_anim
+    }
+
     pub(crate) fn current_turret_index(&self) -> i32 {
         self.answers.current_turret_index
     }
 
-    #[cfg(feature = "phobos")]
     pub(crate) fn current_weapon_number(&self) -> i32 {
-        self.answers.current_weapon_number
+        self.module
+            .as_ref()
+            .map_or(0, |facts| facts.current_weapon_number)
+    }
+
+    pub(crate) fn cargo(&self) -> Option<&Cargo> {
+        self.module.as_ref().and_then(|facts| facts.cargo.as_ref())
     }
 
     pub(crate) fn is_falling_down(&self) -> bool {
@@ -983,7 +1035,6 @@ impl ObjectRecord {
         self.answers.is_under_emp
     }
 
-    #[cfg(feature = "phobos")]
     pub(crate) fn shield(&self) -> Option<&crate::sim::shield::ShieldState> {
         self.answers.shield.as_ref()
     }
@@ -1221,41 +1272,27 @@ impl Tether {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PassengerRole {
     inside_transport: bool,
-    #[cfg(feature = "phobos")]
-    cargo: Option<Cargo>,
 }
 
 impl PassengerRole {
     fn of(role: &crate::sim::passenger::PassengerRole) -> Self {
         Self {
             inside_transport: role.is_inside_transport(),
-            #[cfg(feature = "phobos")]
-            cargo: role.cargo().map(|cargo| Cargo {
-                count: cargo.count(),
-                total_size: cargo.total_size(),
-            }),
         }
     }
 
     pub(crate) fn is_inside_transport(&self) -> bool {
         self.inside_transport
     }
-
-    #[cfg(feature = "phobos")]
-    pub(crate) fn cargo(&self) -> Option<&Cargo> {
-        self.cargo.as_ref()
-    }
 }
 
 /// A transport's `PassengerCargo` as drawing reads it.
-#[cfg(feature = "phobos")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cargo {
     count: u32,
     total_size: i32,
 }
 
-#[cfg(feature = "phobos")]
 impl Cargo {
     pub(crate) fn count(&self) -> u32 {
         self.count
@@ -1533,12 +1570,15 @@ impl PresentationFrame {
         let sim = &runtime.simulation;
         let observer_id = sim.session().current_house();
         let observer = observer_id.map(|id| sim.interner().resolve(id));
+        let observer_fog_of_war =
+            observer_id.is_some_and(|viewer| sim.effective_fog_of_war(Some(viewer)));
         let at = Capture {
             runtime,
             sim,
             binary_frame: sim.session().binary_frame(),
             observer,
             observer_id,
+            observer_fog_of_war,
             sidebar_types,
             status_rows,
             local_looks,
@@ -1789,6 +1829,33 @@ impl ObjectRecord {
             None,
             crate::rules::ruleset::RuleSet::empty_for_test(),
         )
+    }
+
+    /// The record of a test-built `entity` alone in an empty world under
+    /// empty rules, with `stage_value` installed in the dense `StageClass`
+    /// column before presentation capture.
+    pub(crate) fn of_test_with_stage_value(entity: &GameEntity, stage_value: i32) -> Self {
+        let mut sim = Simulation::new();
+        *sim.interner_mut_for_test() = crate::sim::intern::test_interner();
+        let needed = entity.type_ref().index().max(entity.owner().index()) as usize + 1;
+        let interner = sim.interner_mut_for_test();
+        while interner.len() < needed {
+            let filler = interner.len();
+            interner.intern(&format!("TEST-FILLER-{filler}"));
+        }
+        sim.entities_mut_for_test().insert(entity.clone());
+        sim.entities_mut_for_test()
+            .set_native_stage_value_for_test(entity.stable_id(), stage_value);
+        PresentationFrame::of_test(&sim, &crate::rules::ruleset::RuleSet::empty_for_test())
+            .object(entity.stable_id())
+            .cloned()
+            .expect("the inserted entity has a record")
+    }
+
+    /// Inject a flash countdown into a test record without an `EntityStore`.
+    pub(crate) fn with_flashing_frames_for_test(mut self, frames: i32) -> Self {
+        self.flashing = Flashing { frames };
+        self
     }
 
     /// Inject the simulation module's tint into a test record, as a module

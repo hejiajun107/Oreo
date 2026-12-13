@@ -29,7 +29,9 @@
 //! - The shared Enter, pending-entry and destination owners handle depot and
 //!   refinery consumers; retained controls/histories compare their native
 //!   cadence, contact, cargo and cleanup boundaries in refinery_dock.json.
-//! - Weeder= types (`GiveWeed 0x004F9700`) are not represented; no stock type.
+//! - `Weeder=` unload fills the unloader House's `+0x314` weed store through
+//!   `GiveWeed 0x004F9700`; a fifth slot index is refused instead of writing
+//!   past the four-slot store.
 //! - Storage preserves native type identity and slot order, using whole
 //!   bales rather than native fractional float amounts. Payment reads each
 //!   slot's current signed32 type value and the native income/bonus floats.
@@ -189,6 +191,11 @@ pub(crate) fn mission_unload(
     // B 0x0073DF56: the hull must sit in the 8-bit East window
     // (raw 0x3F80..=0x407F); otherwise turn (unless the turret is mid-swing).
     let raw = entity.body_facing_current(now);
+    let turret_latched = sim
+        .substrate
+        .entities
+        .turret_rotation_latch(id)
+        .is_some_and(|latch| latch.is_set());
     if rules.ares_form() {
         // Ares 3.0 10014910 (hook 0x0073DF66): the hull must face the dock's
         // DockUnloadFacing exactly, and a mid-swing turret counts as facing it.
@@ -198,16 +205,14 @@ pub(crate) fn mission_unload(
             id,
             rules,
         );
-        if raw != facing && !entity.turret_rotation_latch.is_set() {
+        if raw != facing && !turret_latched {
             if let Some(entity) = sim.substrate.entities.get_mut(id) {
                 crate::sim::movement::drive_do_turn(entity, facing, now);
             }
             return 5;
         }
     } else if (((u32::from(raw) >> 7) + 1) & 0x1FE) != 0x80 {
-        if !entity.turret_rotation_latch.is_set()
-            && let Some(entity) = sim.substrate.entities.get_mut(id)
-        {
+        if !turret_latched && let Some(entity) = sim.substrate.entities.get_mut(id) {
             crate::sim::movement::drive_do_turn(entity, UNLOAD_FACING, now);
         }
         return 5;
@@ -215,9 +220,9 @@ pub(crate) fn mission_unload(
     // C 0x0073DFBD: the first pass arms the stage and the latch.
     let unloading = entity.miner().is_some_and(|miner| miner.unload_active);
     if !unloading {
-        if let Some(entity) = sim.substrate.entities.get_mut(id) {
-            entity.restart_native_stage(0, now as i32, 1);
-        }
+        sim.substrate
+            .entities
+            .restart_native_stage(id, 0, now as i32, 1);
         set_unload_latch(&mut sim.interner, &mut sim.substrate, rules, id, true);
         if let Some(building) = unload_building(
             &sim.substrate.occupancy,
@@ -391,8 +396,8 @@ fn unload_dumping(
     };
     let stage = substrate
         .entities
-        .get(id)
-        .map_or(0, |entity| entity.native_stage().value());
+        .stage(id)
+        .map_or(0, |stage| stage.value());
     // 0x0073E355..0x0073E374: `HarvesterDumpRate × 900 <= Value`. The
     // integer stage crosses at ceil(rate × 900) (`GeneralRules`).
     if stage >= i32::from(rules.general.harvester_dump_frames) {
@@ -436,11 +441,10 @@ fn unload_dumping(
                 building,
                 slot,
                 bales,
+                Some(id),
             );
-            if let Some(entity) = substrate.entities.get_mut(id) {
-                // `Unit+0xF8 = 0` (`0x0073E493`).
-                entity.set_native_stage_value(0);
-            }
+            // `Unit+0xF8 = 0` (`0x0073E493`).
+            substrate.entities.set_native_stage_value(id, 0);
             #[cfg(any(test, feature = "test-support"))]
             bale_events.push(BaleDepositEvent {
                 building_id: building,
@@ -993,14 +997,22 @@ pub(crate) fn drain_first_slot(
 /// slot's amount, then the purifier bonus
 /// `P × PurifierBonus × amount` when it is above zero, where P counts the
 /// owner's purifiers plus `AIVirtualPurifiers[difficulty]` for a computer
-/// house outside the campaign (`0x0073E3D5..0x0073E408`). A slave's deposit
-/// pays its master the same way (`0x00522D71..0x00522E36`). The unloader's
-/// `Weeder=` arm (`0x0073E474`) is not ported; no retail unit sets it.
+/// house outside the campaign (`0x0073E3D5..0x0073E408`) — or `[VeraAIBrain]
+/// VirtualPurifiers=` for a Brutal VERA commander (`effective_purifier_count`).
+/// A slave's deposit pays its master the same way (`0x00522D71..0x00522E36`).
+///
+/// A `Weeder=` unloader takes the other arm (`0x0073E474`): `GiveWeed` adds
+/// the removed amount to its own House's `+0x314` weed store, capped by
+/// `[General] WeedCapacity=`, with no cash or score. `unloader` names the
+/// Unit whose `Mission_Unload` type decides that arm and whose House receives
+/// the weeds; a slave's `Slave_UnloadAt_Storage` has no Weeder arm and passes
+/// `None`. Fixtures also pass `None`, which keeps the cash arm.
 ///
 /// In a game read the Ares way (`RuleSet::ares_form`) both payments are
 /// replaced with `TechnoExt::DepositTiberium` (`10044230`; hooks `0x73E4A2`
 /// and `0x522D75`, which zero the stock amounts so the stock calls pay
-/// nothing): [`Simulation::ares_deposit_tiberium`].
+/// nothing): [`Simulation::ares_deposit_tiberium`]. The Weeder arm sits before
+/// that hook, so it still fills the House store in an Ares game.
 pub(crate) fn pay_refinery_owner(
     entities: &EntityStore,
     interner: &StringInterner,
@@ -1010,11 +1022,32 @@ pub(crate) fn pay_refinery_owner(
     building: u64,
     slot: crate::rules::tiberium_type::TiberiumTypeId,
     bales: i32,
+    unloader: Option<u64>,
 ) {
     use crate::util::native_x87::MaskedX87Chop53 as X87;
     let Some(owner) = entities.get(building).map(|b| b.owner()) else {
         return;
     };
+    let weeder_owner = unloader
+        .and_then(|id| entities.get(id))
+        .filter(|entity| {
+            interner
+                .object_type(entity.type_ref(), rules)
+                .is_some_and(|object| object.weeder)
+        })
+        .map(|entity| entity.owner());
+    if let Some(weeder_owner) = weeder_owner {
+        if bales > 0 {
+            if let Some(house) = houses.get_mut(&weeder_owner) {
+                house.economy_mut().give_weed(
+                    bales,
+                    usize::from(slot.0),
+                    rules.general.weed_capacity,
+                );
+            }
+        }
+        return;
+    }
     let purifiers = super::miner_system::effective_purifier_count(
         entities, interner, session, &*houses, rules, owner,
     );
@@ -1078,5 +1111,81 @@ mod income_tests {
                 input["name"]
             );
         }
+    }
+}
+
+#[cfg(all(test, tests_sim_h_o))]
+mod weeder_tests {
+    use super::pay_refinery_owner;
+    use crate::rules::ruleset::RuleSet;
+    use crate::rules::tiberium_type::TiberiumTypeId;
+
+    /// `Weeder=` unload (`0x0073E474`): `GiveWeed` fills the unloader's
+    /// House `+0x314` store up to `[General] WeedCapacity=`, pays no cash,
+    /// and a full store loses the excess.
+    #[test]
+    fn weeder_unload_fills_the_unloader_house_store_without_paying_cash() {
+        let ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nWeedCapacity=56\n\
+             [VehicleTypes]\n0=WEEDER\n[WEEDER]\nStrength=100\nWeeder=yes\nStorage=200\n\
+             [BuildingTypes]\n0=WEEDBLD\n\
+             [WEEDBLD]\nStrength=100\nWeeder=yes\nStorage=200\nFoundation=2x2\n",
+        );
+        let rules = RuleSet::from_ini(&ini).expect("custom weeder rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x51EED);
+        let building = sim
+            .spawn_object("WEEDBLD", "Americans", 8, 8, 0, &rules)
+            .expect("weeder building placement");
+        let unloader = sim
+            .spawn_object("WEEDER", "Americans", 9, 8, 0, &rules)
+            .expect("weeder unit placement");
+        let owner = sim.interner().get("Americans").expect("arena house");
+        let money_before = sim.houses.get(&owner).unwrap().economy().available_money();
+
+        pay_refinery_owner(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.session,
+            &mut sim.houses,
+            &rules,
+            building,
+            TiberiumTypeId(0),
+            14,
+            Some(unloader),
+        );
+        assert_eq!(
+            sim.houses.get(&owner).unwrap().economy().available_money(),
+            money_before,
+            "weeds pay no cash"
+        );
+        assert_eq!(
+            sim.houses
+                .get(&owner)
+                .unwrap()
+                .economy()
+                .weed_storage_total(),
+            14
+        );
+
+        pay_refinery_owner(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.session,
+            &mut sim.houses,
+            &rules,
+            building,
+            TiberiumTypeId(1),
+            100,
+            Some(unloader),
+        );
+        assert_eq!(
+            sim.houses
+                .get(&owner)
+                .unwrap()
+                .economy()
+                .weed_storage_total(),
+            56,
+            "the native GiveWeed loop stops at WeedCapacity"
+        );
     }
 }

@@ -231,7 +231,7 @@ impl GameEntity {
     /// ShouldBeOnBridge 4DDC40 use the same gate.
     pub fn active_tube(&self) -> Option<&LowBridgeTubeMovementState> {
         self.low_bridge_tube_state
-            .as_ref()
+            .as_deref()
             .filter(|state| state.tube_id.0 <= i8::MAX as u16)
     }
 
@@ -451,7 +451,8 @@ pub(super) fn enter_walk_or_hover_tube(
     } else {
         queue.consume(1);
     }
-    actor.low_bridge_tube_state = LowBridgeTubeMovementState::entered(tube_id, target);
+    actor.low_bridge_tube_state =
+        LowBridgeTubeMovementState::entered(tube_id, target).map(Box::new);
     Ok(TubeEntry::Entered)
 }
 
@@ -560,7 +561,8 @@ pub(crate) fn track_tube_head(
         Some((tube_id, head, target)) => {
             locomotor.store_track_head(family, Some(head));
             actor.navigation.path_replay_mut().consume(1);
-            actor.low_bridge_tube_state = LowBridgeTubeMovementState::entered(tube_id, target);
+            actor.low_bridge_tube_state =
+                LowBridgeTubeMovementState::entered(tube_id, target).map(Box::new);
             locomotor.store_track_valid(family, true);
         }
         None => actor.navigation.path_replay_mut().clear_live_head(),
@@ -641,7 +643,7 @@ fn tick_active_tube_object(
 
     state.cursor = state.cursor.saturating_add(1);
     if let Some(entity) = entities.get_mut(entity_id) {
-        entity.low_bridge_tube_state = Some(state);
+        entity.low_bridge_tube_state = Some(Box::new(state));
     }
     ground_pose::foot_set_location(entities, entity_id, state.target, rules, interner);
     if usize::from(state.cursor) >= tube.path_len() {
@@ -659,7 +661,7 @@ fn tick_active_tube_object(
     let leftover = budget.wrapping_sub(distance);
     let next = advance_amount(old_target, state.target, leftover, next_raw, z_step);
     if let Some(entity) = entities.get_mut(entity_id) {
-        entity.low_bridge_tube_state = Some(state);
+        entity.low_bridge_tube_state = Some(Box::new(state));
     }
     ground_pose::foot_set_location(entities, entity_id, next, rules, interner);
     TubeTurn::Moved
@@ -955,8 +957,9 @@ impl Simulation {
             .entities
             .get(id)
             .ok_or("retired tube mover")?;
-        let state = actor
+        let state = *actor
             .low_bridge_tube_state
+            .as_deref()
             .ok_or("Unit tube exit without a tube")?;
         let tube = terrain
             .tube(state.tube_id)
@@ -1446,13 +1449,13 @@ mod tests {
         // The Walk entry's head: the exit Cell's centre at Z 0.
         walk.set_step_head(Some(DriveCoord::cell(2, 0, 0)));
         entity.locomotor = Some(walk);
-        entity.low_bridge_tube_state = Some(LowBridgeTubeMovementState {
+        entity.low_bridge_tube_state = Some(Box::new(LowBridgeTubeMovementState {
             tube_id: TubeId(0),
             cursor: 2,
             target: spot,
-        });
+        }));
         sim.substrate.entities.insert(entity);
-        *sim.map.resolved_terrain = Some(terrain);
+        sim.map.resolved_terrain = Some(terrain);
         (sim, rules)
     }
 
@@ -1709,7 +1712,7 @@ mod tests {
         locomotor.store_track_head(TrackFamily::Drive, Some(DriveCoord::cell(rx, 0, 0)));
         locomotor.store_track_valid(TrackFamily::Drive, true);
         sim.substrate.entities.insert(vehicle);
-        *sim.map.resolved_terrain = Some(terrain);
+        sim.map.resolved_terrain = Some(terrain);
         crate::sim::arena_fixture::supply_native_map(&mut sim);
         sim.add_entity_occupancy(1);
         assert!(
@@ -1766,8 +1769,8 @@ mod tests {
         );
         let vehicle = sim.substrate.entities.get(1).unwrap();
         assert_eq!(
-            vehicle.low_bridge_tube_state,
-            Some(LowBridgeTubeMovementState {
+            vehicle.low_bridge_tube_state.as_deref(),
+            Some(&LowBridgeTubeMovementState {
                 tube_id: TubeId(0),
                 cursor: 0,
                 target: DriveCoord::cell(1, 0, 0),
@@ -1789,7 +1792,7 @@ mod tests {
         assert!(!vehicle.lifecycle.cell_marked());
         assert!(!sim.substrate.occupancy.contains_entity(0, 0, 1));
         assert_eq!(vehicle_bits(&sim.substrate.raw_cell_occupation, 0), 0);
-        assert!(vehicle.foot_occupation_enabled.get());
+        assert!(sim.substrate.entities.foot_occupation_enabled(1));
         assert_eq!(vehicle.navigation.path_replay().remaining_directions(), [2]);
         assert_eq!(
             vehicle.navigation.path_replay().reference_cell(),
@@ -1824,7 +1827,10 @@ mod tests {
         sim.hover_move_to_path_step(1, &rules, &mut FrameEffects::default())
             .unwrap();
         let unit = sim.substrate.entities.get(1).unwrap();
-        let transit = unit.low_bridge_tube_state.expect("Hover entered the tube");
+        let transit = unit
+            .low_bridge_tube_state
+            .as_deref()
+            .expect("Hover entered the tube");
         assert_eq!(
             transit.target,
             DriveCoord {
@@ -1866,7 +1872,7 @@ mod tests {
             .unwrap()
         );
         let unit = sim.substrate.entities.get_mut(1).unwrap();
-        let first = unit.low_bridge_tube_state.unwrap().target;
+        let first = unit.low_bridge_tube_state.as_deref().unwrap().target;
         assert_eq!(first, DriveCoord::cell(1, 0, 0));
         unit.position.put_location(first);
         sim.tube_object_turn(1, &rules, None, &mut FrameEffects::default())
@@ -1877,6 +1883,7 @@ mod tests {
             .get(1)
             .unwrap()
             .low_bridge_tube_state
+            .as_deref()
             .unwrap();
         assert_eq!((state.cursor, state.target), (1, DriveCoord::cell(2, 0, 0)));
     }
@@ -1891,11 +1898,11 @@ mod tests {
         vehicle.navigation.set_path_replay_for_test(
             crate::sim::components::FootPathQueue::for_test(vec![8, 2], 1, Some((0, 0))),
         );
-        vehicle.low_bridge_tube_state = Some(LowBridgeTubeMovementState {
+        vehicle.low_bridge_tube_state = Some(Box::new(LowBridgeTubeMovementState {
             tube_id: TubeId(0),
             cursor: 2,
             target: DriveCoord::cell(2, 0, 0),
-        });
+        }));
         assert!(!vehicle.lifecycle.cell_marked());
         assert_eq!(vehicle_bits(&sim.substrate.raw_cell_occupation, 2), 0);
         (sim, rules)
@@ -1948,7 +1955,7 @@ mod tests {
         assert!(matches!(fire_from_target, FireError::Ok | FireError::Facing));
 
         sim.substrate.entities.get_mut(target).unwrap().low_bridge_tube_state =
-            LowBridgeTubeMovementState::entered(TubeId(0), DriveCoord::cell(22, 20, 0));
+            LowBridgeTubeMovementState::entered(TubeId(0), DriveCoord::cell(22, 20, 0)).map(Box::new);
         assert_eq!(fire(&sim, source, target), FireError::Illegal);
         assert_eq!(fire(&sim, target, source), FireError::Cant);
         for scanner in [source, target] {

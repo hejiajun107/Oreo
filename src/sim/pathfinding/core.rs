@@ -25,9 +25,20 @@ use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::util::direction::DIRECTION_DELTAS;
 use crate::util::native_x87::{
-    NativeF32Bits, NativeF64Bits, X87Chop53, X87Ordering, chop_sum_f32, sqrt_approx_square_bits,
+    NativeF32Bits, NativeF64Bits, X87Chop53, X87Ordering, chop_sum_f32,
+    sqrt_approx_square_bits_in, sqrt_approx_table_ref,
 };
 use std::cell::{Cell, RefCell};
+
+#[path = "bridge_route.rs"]
+mod bridge_route;
+#[path = "corner.rs"]
+mod corner;
+#[path = "corridor.rs"]
+mod corridor;
+#[path = "passage.rs"]
+mod passage;
+pub use passage::{Approach as FileApproachKind, FileApproach, Passage};
 
 /// Accepted native path descriptor (`gamemd.exe 42AA90` reads the parent descriptor's
 /// height into each outgoing-height slot). The selected cell/list is stamped
@@ -157,7 +168,7 @@ const PROGRESS_STRIDE: u32 = 1024;
 /// before each node's goal test (`0x00429D6D..0x00429D79`).
 pub(crate) const MAX_SEARCH_NODES: u32 = 0xFFF7;
 
-/// A route found after exactly this many expansions is refused (`CMP
+/// A stock route found after exactly this many expansions is refused (`CMP
 /// ECX,0x2710` at `0x0042A3E2`), whether at the goal or at the blocked-goal
 /// tail.
 const REFUSED_EXPANSION_COUNT: u32 = 10_000;
@@ -386,6 +397,7 @@ impl BlockerNeighborCounts {
         self.counts[idx] = self.counts[idx].wrapping_sub(1);
     }
 
+    #[inline]
     pub(crate) fn count_at(&self, x: u16, y: u16) -> u8 {
         if x >= self.width || y >= self.height {
             return 0;
@@ -418,6 +430,7 @@ pub(crate) struct RouteProgress {
 }
 
 impl HierarchyGate<'_> {
+    #[inline]
     fn allows(&self, x: u16, y: u16) -> bool {
         let zone = self.level0_zones.zone_at(x, y);
         self.marked_level0.contains(&zone) || self.blocker_neighbor_counts.count_at(x, y) != 0
@@ -435,6 +448,7 @@ impl HierarchyGate<'_> {
     /// goal's zone. Also native sign-extends the cell's zone word, so a zone
     /// id from `0x8000` never matches; the corridor test above reads it
     /// unsigned too, and retail maps stay far below that many zones.
+    #[inline]
     fn advance(&self, progress: &mut RouteProgress, cell: (u16, u16)) {
         let next = self.level0_route.get(progress.index + 1);
         if next == Some(&self.level0_zones.zone_at(cell.0, cell.1)) {
@@ -473,6 +487,7 @@ const CLOSED_RETRY_MARGIN: NativeF64Bits = NativeF64Bits::from_bits(0x3ff0_24dd_
 /// constructor's 1.0 (`0x0042A6EB`), with no other writer, so its `FMUL`
 /// changes nothing. Native controls: astar_structural_height.json
 /// `edge_costs`.
+#[inline]
 fn compass_edge_cost(cost: i32, direction: usize) -> f32 {
     chop_sum_f32(cost as f32, DIR_TIEBREAK[direction])
 }
@@ -481,13 +496,21 @@ fn compass_edge_cost(cost: i32, direction: usize) -> f32 {
 /// the parent's g (`0x0042A529..0x0042A530`) and f adds g to the heuristic
 /// (`0x0042A590..0x0042A59E`), each stored as binary32. Native controls:
 /// astar_structural_height.json `node_costs`.
-fn node_costs(parent_g: f32, edge: f32, cell: (u16, u16), goal: (u16, u16)) -> (f32, f32) {
+#[inline]
+fn node_costs(
+    parent_g: f32,
+    edge: f32,
+    cell: (u16, u16),
+    goal: (u16, u16),
+    sqrt_table: &[u32; 16_384],
+) -> (f32, f32) {
     let g = chop_sum_f32(edge, parent_g);
-    (g, chop_sum_f32(heuristic(cell, goal), g))
+    (g, chop_sum_f32(heuristic_in(cell, goal, sqrt_table), g))
 }
 
 /// The open list's order: `FCOMP` of two binary32 totals. Nothing else breaks
 /// a tie; equal totals keep their place in the heap.
+#[inline]
 fn cheaper(a: &AStarNode, b: &AStarNode) -> bool {
     a.f_cost < b.f_cost
 }
@@ -507,6 +530,7 @@ fn closed_candidate_retried(stored_g: f32, current_g: f32) -> bool {
 /// The node an expansion makes is held while it is the cheapest so far; a
 /// cheaper one takes its place and sends it to the open list
 /// (`0x0042A037..0x0042A0CB`, the held child at `[ESP+0x1C]`).
+#[inline]
 fn offer_child(held: &mut Option<AStarNode>, open: &mut OpenList, child: AStarNode) {
     match held {
         Some(best) if child.f_cost < best.f_cost => {
@@ -521,6 +545,7 @@ fn offer_child(held: &mut Option<AStarNode>, open: &mut OpenList, child: AStarNo
 
 /// The next node to expand (`0x0042A1B3..0x0042A3B5`): the held child, unless
 /// the open list's root costs no more, which then gives way to it.
+#[inline]
 fn next_node(held: Option<AStarNode>, open: &mut OpenList) -> Option<AStarNode> {
     match held {
         Some(best) => match open.first() {
@@ -685,6 +710,36 @@ fn neighbour_test(
     (inside & (!closed | is_goal), use_bridge)
 }
 
+/// [`expansion_neighbours`] when the grid has zero structural bridges:
+/// reads only `ground` (never touching `bridge` or `bridge_structural`).
+#[inline(always)]
+fn expansion_neighbours_flat(
+    grid: &PathGrid,
+    ground: &ClosedLayer,
+    cell: (u16, u16),
+    goal: (u16, u16),
+) -> u8 {
+    let width = i32::from(grid.width());
+    let height = i32::from(grid.height());
+    let cx = i32::from(cell.0);
+    let cy = i32::from(cell.1);
+    let gx = i32::from(goal.0);
+    let gy = i32::from(goal.1);
+    let base_idx = cy * width + cx;
+    let mut asked = 0u8;
+    for direction in 0..DIRECTION_DELTAS.len() {
+        let (dx, dy) = DIRECTION_DELTAS[direction];
+        let x = cx + dx;
+        let y = cy + dy;
+        let inside = (x >= 0) & (y >= 0) & (x < width) & (y < height);
+        let index = if inside { y * width + x } else { base_idx } as usize;
+        let closed = ground.contains(index);
+        let is_goal = (x == gx) & (y == gy);
+        asked |= u8::from(inside & (!closed | is_goal)) << direction;
+    }
+    asked
+}
+
 /// [`neighbour_test`] of every direction, as bits by direction
 /// ([`DIRECTION_DELTAS`]): the neighbours the expansion asks about, and those
 /// whose bridge closed list is selected.
@@ -774,12 +829,60 @@ pub struct TrainSearchPose {
 }
 
 pub trait SearchFootEntry {
+    /// How many directions the mover can consume before asking again.
+    /// Only movers opting into partial refinement may return a window.
+    fn corridor_window(&self) -> Option<u16> {
+        None
+    }
+
+    /// Tracked and wheeled drivers can use approach and lane preferences.
+    fn corridor_driver(&self) -> bool {
+        false
+    }
+
+    /// A paced group can agree on a small side step while leaving.
+    fn coordinated_departure(&self) -> bool {
+        false
+    }
+
+    /// Destination of a friendly driver on this layer. A stationary
+    /// driver without an order reports its own cell.
+    fn corridor_peer(&self, _pos: (u16, u16), _layer: MovementLayer) -> Option<(u16, u16)> {
+        None
+    }
+
+    /// Vehicle groups may widen the corridor early at a shared opening.
+    fn passage(&self, _grid: &PathGrid, _start: (u16, u16), _goal: (u16, u16)) -> Option<Passage> {
+        None
+    }
+
     /// A train's body facing and its signed Location.Z in height levels.
     fn train_pose(&self) -> Option<TrainSearchPose> {
         None
     }
 
     fn classify(&self, query: SearchEntryQuery) -> Result<u8, String>;
+
+    /// Fast-path classification for an interior compass edge on a regular
+    /// terrain where both `from` and `candidate` are pre-verified real cell
+    /// indices (avoiding per-edge coordinate-to-cell lookups and backstep
+    /// verification). Default delegates to [`Self::classify`].
+    fn classify_interior_step(
+        &self,
+        _from: crate::map::cell_index::NativeCellIdentity,
+        _candidate: crate::map::cell_index::NativeCellIdentity,
+        from_coord: (u16, u16),
+        candidate_coord: (u16, u16),
+        direction: i32,
+        path_height: i32,
+    ) -> Result<u8, String> {
+        self.classify(SearchEntryQuery {
+            from: Some(from_coord),
+            candidate: SearchEntryCandidate::CopiedCoord(candidate_coord),
+            direction,
+            path_height,
+        })
+    }
 
     /// Successful-search finishing reads Foot4DC760 and House threat state.
     /// Missing providers are explicit, never a silently assumed coefficient.
@@ -824,6 +927,90 @@ pub trait SearchFootEntry {
     /// and an urgency-2 one at its limit.
     fn keeps_searching(&self, _expanded: u32) -> bool {
         true
+    }
+}
+
+impl<T: SearchFootEntry + ?Sized> SearchFootEntry for &T {
+    #[inline]
+    fn corridor_window(&self) -> Option<u16> {
+        (**self).corridor_window()
+    }
+    #[inline]
+    fn corridor_driver(&self) -> bool {
+        (**self).corridor_driver()
+    }
+    #[inline]
+    fn coordinated_departure(&self) -> bool {
+        (**self).coordinated_departure()
+    }
+    #[inline]
+    fn corridor_peer(&self, pos: (u16, u16), layer: MovementLayer) -> Option<(u16, u16)> {
+        (**self).corridor_peer(pos, layer)
+    }
+    #[inline]
+    fn passage(&self, grid: &PathGrid, start: (u16, u16), goal: (u16, u16)) -> Option<Passage> {
+        (**self).passage(grid, start, goal)
+    }
+    #[inline]
+    fn train_pose(&self) -> Option<TrainSearchPose> {
+        (**self).train_pose()
+    }
+    #[inline]
+    fn classify(&self, query: SearchEntryQuery) -> Result<u8, String> {
+        (**self).classify(query)
+    }
+    #[inline]
+    fn classify_interior_step(
+        &self,
+        from: crate::map::cell_index::NativeCellIdentity,
+        candidate: crate::map::cell_index::NativeCellIdentity,
+        from_coord: (u16, u16),
+        candidate_coord: (u16, u16),
+        direction: i32,
+        path_height: i32,
+    ) -> Result<u8, String> {
+        (**self).classify_interior_step(
+            from,
+            candidate,
+            from_coord,
+            candidate_coord,
+            direction,
+            path_height,
+        )
+    }
+    #[inline]
+    fn finishing_threat_coefficient(
+        &self,
+    ) -> Result<crate::util::native_x87::NativeF64Bits, String> {
+        (**self).finishing_threat_coefficient()
+    }
+    #[inline]
+    fn finishing_house_threat(&self, coord: (i16, i16)) -> Result<i32, String> {
+        (**self).finishing_house_threat(coord)
+    }
+    #[inline]
+    fn hierarchy_house_threat(&self, padded_index: i32) -> Result<i32, String> {
+        (**self).hierarchy_house_threat(padded_index)
+    }
+    #[inline]
+    fn code2_chain_jams(&self, cell: (u16, u16), layer: MovementLayer) -> Result<bool, String> {
+        (**self).code2_chain_jams(cell, layer)
+    }
+    #[inline]
+    fn prepare_search_markers(&self) -> Result<Option<(u8, &SearchMarkerOverlay)>, String> {
+        (**self).prepare_search_markers()
+    }
+    #[inline]
+    fn prepared_search_markers(&self) -> Option<&SearchMarkerOverlay> {
+        (**self).prepared_search_markers()
+    }
+    #[inline]
+    fn is_passive_unit(&self) -> bool {
+        (**self).is_passive_unit()
+    }
+    #[inline]
+    fn keeps_searching(&self, expanded: u32) -> bool {
+        (**self).keeps_searching(expanded)
     }
 }
 
@@ -919,25 +1106,39 @@ pub fn astar_search(
     requested_goal: (u16, u16),
     options: &AStarOptions<'_>,
 ) -> Result<Vec<LayeredPathStep>, PathSearchFailure> {
-    astar_search_along_route(
+    astar_search_along_route_in::<_, false>(
         grid,
         requested_start,
         start_layer,
         requested_goal,
-        options,
+        options.foot_entry,
+        options.marker_overlay,
+        options.urgency,
+        options.hierarchy_gate,
+        options.resolved_terrain,
         None,
     )
 }
 
-/// [`astar_search`], also writing to `progress` how far the search got along
-/// the hierarchy gate's level-0 route, which the retry after a failed
-/// search reads.
-fn astar_search_along_route(
+/// [`astar_search`], monomorphized over the [`SearchFootEntry`] receiver so
+/// production A* calls `FootSearchEntry::classify_interior_step` without
+/// virtual dispatch, and writing to `progress` how far the search got along
+/// the hierarchy gate's level-0 route. The runtime rule selects a separate
+/// specialization so a stock search pays no per-neighbor widening checks.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors native A* pathfinder entry signature"
+)]
+pub(super) fn astar_search_along_route_in<E: SearchFootEntry + ?Sized, const WIDEN: bool>(
     grid: &PathGrid,
     requested_start: (u16, u16),
     start_layer: MovementLayer,
     requested_goal: (u16, u16),
-    options: &AStarOptions<'_>,
+    foot_entry: &E,
+    marker_overlay_opt: Option<&SearchMarkerOverlay>,
+    urgency_opt: u8,
+    hierarchy_gate: Option<HierarchyGate<'_>>,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
     mut progress: Option<&mut RouteProgress>,
 ) -> Result<Vec<LayeredPathStep>, PathSearchFailure> {
     // AStar_main_loop (0x00429AA1..0x00429AEB) refuses a null endpoint
@@ -946,7 +1147,7 @@ fn astar_search_along_route(
     // (0x00429C1F), while AStar_create_node (0x0042A54A) uses the raw goal
     // for its distance estimate.
     let resolve_endpoint = |coord: (u16, u16)| {
-        let (x, y) = match options.resolved_terrain {
+        let (x, y) = match resolved_terrain {
             Some(terrain) => {
                 let index = terrain.native_fixed_cell_index(coord.0 as i16, coord.1 as i16)?;
                 let (x, y) = terrain
@@ -972,9 +1173,7 @@ fn astar_search_along_route(
         if !cell.has_structural_bridge() {
             return None;
         }
-        options
-            .resolved_terrain?
-            .corrected_high_bridge_deck_level(coord)
+        resolved_terrain?.corrected_high_bridge_deck_level(coord)
     };
     let start_deck = corrected_deck(start, start_cell);
     let (mut start_height, goal_height) = initial_search_heights(
@@ -987,13 +1186,13 @@ fn astar_search_along_route(
     // compared with the OnBridge-adjusted start; a structural rail may add
     // four more levels even when the Foot's OnBridge byte was clear. A fixed
     // deck is the level that rail stands at.
-    let train = options.foot_entry.train_pose();
+    let train = foot_entry.train_pose();
     let train_on_rail = start_cell.has_structural_bridge()
         && train.is_some_and(|pose| pose.level.abs_diff(i32::from(start_height)) > 2);
     if train_on_rail {
         start_height = start_deck.unwrap_or(start_height + 4);
     }
-    if options.hierarchy_gate.is_some()
+    if hierarchy_gate.is_some()
         && let Some(progress) = progress.as_deref_mut()
     {
         *progress = RouteProgress {
@@ -1010,18 +1209,63 @@ fn astar_search_along_route(
 
     // 0x00429C1A prepares the markers after endpoint admission. The Foot
     // retains the transaction for corridor retries and path finishing.
-    let prepared = options
-        .foot_entry
+    let prepared = foot_entry
         .prepare_search_markers()
         .map_err(PathSearchFailure::CellEntryUnavailable)?;
     let (urgency, marker_overlay) = match prepared {
         Some((urgency, overlay)) => (urgency, Some(overlay)),
-        None => (options.urgency, options.marker_overlay),
+        None => (urgency_opt, marker_overlay_opt),
     };
     // --- Arrays ---
     let w = grid.width() as usize;
     let h = grid.height() as usize;
     let total_cells = w * h;
+    let sqrt_table = sqrt_approx_table_ref();
+    // The start stamp compares just the two levels (0x00429C3B). A fixed
+    // deck can sit at the ground's level, so there the layer decides.
+    let start_on_bridge = if start_deck.is_some() {
+        start_layer == MovementLayer::Bridge || train_on_rail
+    } else {
+        start_height > start_cell.signed_level()
+    };
+    let bend = if WIDEN && !start_on_bridge && foot_entry.corridor_driver() {
+        corner::Bend::find(grid, resolved_terrain, foot_entry, start, goal)
+    } else {
+        None
+    };
+    // A gap scan can see an alley on the far side of the very wall
+    // we need to round. Prefer a continuous lane along the visible face
+    // until the corner. Keep real openings and bridges in charge elsewhere.
+    let passage = if WIDEN && !bend.is_some_and(|bend| bend.open_turn()) {
+        foot_entry.passage(grid, start, goal)
+    } else {
+        None
+    };
+    let bend = bend.filter(|_| passage.is_none());
+    let shift = if WIDEN
+        && foot_entry.coordinated_departure()
+        && passage.is_none()
+        && bend.is_none()
+        && !start_on_bridge
+    {
+        corner::Shift::find(foot_entry, grid, resolved_terrain, start, goal)
+    } else {
+        None
+    };
+    let mut gate = hierarchy_gate.filter(|_| passage.is_none() && bend.is_none());
+    let favor_straight = WIDEN && corridor::distance(start, goal) > corridor::POSITIONING_RADIUS;
+    // Only inspect neighbouring orders if we encounter a moving
+    // blocker or a straight step outside the marked zones.
+    let mut traffic = None;
+    let mut local_traffic =
+        || *traffic.get_or_insert_with(|| corridor::traffic(foot_entry, grid, start, goal));
+    let mut refine = if WIDEN {
+        hierarchy_gate
+            .zip(foot_entry.corridor_window())
+            .and_then(|(gate, window)| corridor::Refinement::new(gate, start, goal, window))
+    } else {
+        None
+    };
 
     // The expansions made so far, `[ESP+0x28]`.
     let mut expanded: u32 = 0;
@@ -1034,13 +1278,6 @@ fn astar_search_along_route(
         } = *ws;
 
         let start_idx = start.1 as usize * w + start.0 as usize;
-        // The start stamp compares just the two levels (0x00429C3B). A fixed
-        // deck can sit at the ground's level, so there the layer decides.
-        let start_on_bridge = if start_deck.is_some() {
-            start_layer == MovementLayer::Bridge || train_on_rail
-        } else {
-            start_height > start_cell.signed_level()
-        };
         // Close-on-generation: gamemd stamps a (cell, layer) closed at the
         // moment a node is created for it and freezes its g there. The start
         // node is created before the loop, so it is stamped here, with g 0.
@@ -1085,27 +1322,57 @@ fn astar_search_along_route(
         // The start node is expanded first and never enters the open list
         // (created at `0x00429BE6`).
         let mut current = AStarNode {
-            f_cost: heuristic(start, requested_goal),
+            f_cost: if WIDEN {
+                corridor::priority(0.0, start, goal, None)
+            } else {
+                heuristic_in(start, requested_goal, sqrt_table)
+            },
             g_cost: 0.0,
             x: start.0,
             y: start.1,
             height: start_descriptor.height,
             on_bridge: start_on_bridge,
+            deferred: 0,
         };
         // `[ESP+0x13]` (`0x00429D2F..0x00429D4C`): the Foot is a Unit whose
         // type is `Passive=`.
-        let passive_unit = options.foot_entry.is_passive_unit();
-        // Every neighbour of an interior cell is allocated.
-        let interior_cells = options
-            .resolved_terrain
+        let passive_unit = foot_entry.is_passive_unit();
+        // Every neighbour of an interior cell is allocated, and `c_idx` /
+        // `n_idx` match `ResolvedTerrainGrid` indices when dimensions agree.
+        let interior_cells = resolved_terrain
+            .filter(|terrain| terrain.width() == grid.width() && terrain.height() == grid.height())
             .and_then(ResolvedTerrainGrid::interior_cells);
+        let has_tubes = resolved_terrain.is_some_and(|t| !t.tube_facts().is_empty());
+        let has_bridges = grid.has_structural_bridges();
+        let mut approaching_bridge = None;
+        let mut bridge_guide = resolved_terrain
+            .filter(|_| {
+                has_bridges && foot_entry.corridor_driver() && !goal_cell.has_structural_bridge()
+            })
+            .map(|terrain| bridge_route::Guide::new(grid, terrain, foot_entry, goal));
+        let reconstruct = |ground: &ClosedLayer, bridge: &ClosedLayer, tail: AStarNode| {
+            reconstruct_path_dual(
+                ground,
+                bridge,
+                start_idx,
+                start_on_bridge,
+                tail.y as usize * w + tail.x as usize,
+                tail.on_bridge,
+                w,
+            )
+        };
 
         // --- Main loop ---
         let tail = 'search: loop {
             let cx = current.x;
             let cy = current.y;
             let c_idx = cy as usize * w + cx as usize;
-            let cur_cell = grid.cell(cx, cy).unwrap_or(&DEFAULT_BLOCKED_CELL);
+            let (cur_cell, cur_deck) = if has_bridges {
+                let cell = grid.cell(cx, cy).unwrap_or(&DEFAULT_BLOCKED_CELL);
+                (cell, corrected_deck((cx, cy), cell))
+            } else {
+                (&DEFAULT_BLOCKED_CELL, None)
+            };
             // Use the push-time layer flag carried on the node, matching gamemd.exe:
             // the layer is decided once at push-time from predecessor.height vs this
             // cell, never re-derived from the node's own height at pop. Re-derivation
@@ -1115,10 +1382,8 @@ fn astar_search_along_route(
             // usize::MAX from the wrong came_from array.
             let on_bridge = current.on_bridge;
 
-            // No close-at-pop and no stale-duplicate skip: every (cell, layer)
-            // is stamped closed when its node is created, so the open set can
-            // never hold two nodes for the same (cell, layer).
-
+            // Even when an expansion is split, its two parts share one
+            // immutable descriptor. Both count against the work budget.
             if expanded >= MAX_SEARCH_NODES {
                 log::warn!(
                     "A* search exhausted {} nodes without finding path from ({},{}) to ({},{})",
@@ -1136,8 +1401,24 @@ fn astar_search_along_route(
             if (cx, cy) == goal && current.height == goal_height {
                 break 'search current;
             }
+            if WIDEN && let Some(plan) = refine.take_if(|plan| plan.reached(&current)) {
+                let path = reconstruct(ground, bridge, current);
+                if plan.advances(&path) {
+                    return Ok(path);
+                }
+            }
 
             let mut held = None;
+            let mut deferred = 0;
+            let previous = if favor_straight {
+                let layer = if on_bridge { &*bridge } else { &*ground };
+                layer
+                    .get(c_idx)
+                    .filter(|node| node.parent != u32::MAX)
+                    .map(|node| decode_from(node.parent).0)
+            } else {
+                None
+            };
 
             // --- Neighbor expansion ---
             // Every neighbour's closed test is made first, into one bit per
@@ -1147,35 +1428,48 @@ fn astar_search_along_route(
             // Nothing a neighbour below does changes another's test: the one
             // closed bit it sets is its own, and the planes and the current
             // height stay as they are.
-            let (mut asked, bridge_lists) = expansion_neighbours(
-                grid,
-                ground,
-                bridge,
-                (cx, cy),
-                current.height,
-                goal,
-                options.resolved_terrain,
-            );
-            let interior = interior_cells.is_some_and(|cells| cells.contains((cx, cy)));
-            let compass = std::iter::from_fn(|| {
-                if asked == 0 {
-                    return None;
-                }
-                let dir = asked.trailing_zeros() as usize;
-                asked &= asked - 1;
-                let (dx, dy) = DIRECTION_DELTAS[dir];
-                let coord = ((i32::from(cx) + dx) as u16, (i32::from(cy) + dy) as u16);
-                Some((dir, coord, bridge_lists >> dir & 1 != 0))
-            });
+            let (mut asked, bridge_lists) = if has_bridges {
+                expansion_neighbours(
+                    grid,
+                    ground,
+                    bridge,
+                    (cx, cy),
+                    current.height,
+                    goal,
+                    resolved_terrain,
+                )
+            } else {
+                (expansion_neighbours_flat(grid, ground, (cx, cy), goal), 0)
+            };
+            if WIDEN && current.deferred != 0 {
+                // Recheck the closed lists above. Another node may already
+                // have reached some of these cells since we queued them.
+                asked &= current.deferred;
+                gate = None;
+            }
+            let interior = interior_cells.is_some_and(|cells| cells.contains_index(c_idx));
             // 0x00429DCB..0x00429E52: after the compass directions, a Cell
             // with a tube supplies its exit's actual Cell from the map table.
-            // The ordinary layer, zone, closed-list and Foot admission follow.
-            let tube = options
-                .resolved_terrain
-                .and_then(|terrain| terrain.tube_at_cell(cx, cy))
-                .and_then(|tube| resolve_endpoint(tube.exit))
-                .map(|(coord, cell)| (8, coord, is_at_bridge_level(current.height, cell)));
-            for (dir_index, (nx, ny), neighbor_use_bridge) in compass.chain(tube) {
+            let mut tube = if has_tubes && (!WIDEN || current.deferred == 0) {
+                resolved_terrain
+                    .and_then(|terrain| terrain.tube_at_cell(cx, cy))
+                    .and_then(|tube| resolve_endpoint(tube.exit))
+                    .map(|(coord, cell)| (coord, is_at_bridge_level(current.height, cell)))
+            } else {
+                None
+            };
+            loop {
+                let (dir_index, (nx, ny), neighbor_use_bridge) = if asked != 0 {
+                    let dir = asked.trailing_zeros() as usize;
+                    asked &= asked - 1;
+                    let (dx, dy) = DIRECTION_DELTAS[dir];
+                    let coord = ((i32::from(cx) + dx) as u16, (i32::from(cy) + dy) as u16);
+                    (dir, coord, bridge_lists >> dir & 1 != 0)
+                } else if let Some((coord, use_bridge)) = tube.take() {
+                    (8, coord, use_bridge)
+                } else {
+                    break;
+                };
                 debug_assert!(
                     dir_index == 8
                         || neighbour_test(
@@ -1186,7 +1480,7 @@ fn astar_search_along_route(
                             dir_index,
                             current.height,
                             goal,
-                            options.resolved_terrain,
+                            resolved_terrain,
                         ) == (true, neighbor_use_bridge),
                     "an earlier neighbour changed the test of direction {dir_index}"
                 );
@@ -1205,55 +1499,41 @@ fn astar_search_along_route(
                     None
                 };
                 debug_assert!(
-                    !interior || search_cell_allocated(options.resolved_terrain, (nx, ny)),
+                    !interior || search_cell_allocated(resolved_terrain, (nx, ny)),
                     "an interior cell's neighbour ({nx},{ny}) is allocated"
                 );
-                if !interior && !search_cell_allocated(options.resolved_terrain, (nx, ny)) {
+                if !interior && !search_cell_allocated(resolved_terrain, (nx, ny)) {
                     continue;
                 }
-                let neighbor_cell = grid.cell(nx, ny).unwrap_or(&DEFAULT_BLOCKED_CELL);
-
-                // Compute what height the NEW node carries forward (separate computation)
-                let neighbor_height = compute_node_height(
-                    current.height,
-                    Some(cur_cell),
-                    neighbor_cell,
-                    [
-                        corrected_deck((cx, cy), cur_cell),
-                        corrected_deck((nx, ny), neighbor_cell),
-                    ],
-                );
 
                 // Original429E54..429EAF exempts structural deck candidates
                 // from the ordinary zone comparison. The signed-height/list
                 // predicate is executed in astar_structural_height.json.
                 // 0x00429E7F..0x00429EC1: a ground candidate passes when its
                 // zone is marked or Cell+0x122 is nonzero (`HierarchyGate`).
-                if let Some(gate) = options.hierarchy_gate
+                if let Some(gate) = gate
                     && !neighbor_use_bridge
                     && !gate.allows(nx, ny)
                 {
-                    continue;
+                    if !WIDEN {
+                        continue;
+                    }
+                    // Tube exits and the goal are always tested immediately.
+                    if dir_index < 8 && !is_goal {
+                        let direct = favor_straight
+                            && !on_bridge
+                            && corridor::direct_step((cx, cy), (nx, ny), goal)
+                            && start_layer == MovementLayer::Ground
+                            && !start_cell.has_structural_bridge()
+                            && !goal_cell.has_structural_bridge()
+                            && local_traffic() != corridor::Traffic::Other;
+                        if !direct {
+                            deferred |= 1 << dir_index;
+                            continue;
+                        }
+                    }
                 }
 
-                // A closed candidate (`0x00429EC7..0x00429F31`), by now only the
-                // goal or tube exit, is passed over unless its node's g is at least the
-                // current g plus 1.009. Then the class and edge cost are asked,
-                // but a closed cell never gets a second node
-                // (`0x00429FF3..0x0042A018`), so the goal is asked again only
-                // for the blocked-goal tail below. Residual: gamemd asks
-                // Foot+1AC (`0x00429F54`) and the edge cost (`0x00429F8A`, whose
-                // class-2 chain walk looks cells up) about every retried cell
-                // and keeps only a refused goal's class. Here only the goal is
-                // asked on compass edges, and only Foot+1AC. The discarded answers' only lasting
-                // effect is the shared Dummy cell's coordinate words, which a
-                // lookup of an off-map cell stamps. Trigger: a retried closed
-                // compass candidate whose Foot+1AC or chain walk reads an off-map cell.
-                // Effect: the Dummy keeps an older stamp. Frequency: only near
-                // map edges, the only place a lookup leaves the map. Downstream
-                // risk: only a later read of the Dummy's coordinates without its
-                // own lookup, as recorded for the batched searches
-                // (`movement::path_batch`).
                 if closed.is_some_and(|descriptor| {
                     !closed_candidate_retried(descriptor.g, current.g_cost)
                 }) {
@@ -1265,15 +1545,34 @@ fn astar_search_along_route(
                 // In particular, Capture/NavCom may admit a building that the
                 // static PathGrid closes. 429FEA tests THIS class before the
                 // blocked-goal tail42A17D.
-                let cost_class = options
-                    .foot_entry
-                    .classify(SearchEntryQuery {
-                        from: Some((cx, cy)),
-                        candidate: SearchEntryCandidate::CopiedCoord((nx, ny)),
-                        direction: dir_index as i32,
-                        path_height: i32::from(current.height),
-                    })
-                    .map_err(PathSearchFailure::CellEntryUnavailable)?;
+                let cost_class = if interior && dir_index < 8 {
+                    use crate::map::cell_index::NativeCellIdentity::Real;
+                    debug_assert_eq!(
+                        resolved_terrain
+                            .and_then(|t| t.native_fixed_cell_index(nx as i16, ny as i16)),
+                        Some(n_idx),
+                        "interior compass neighbor index matches regular grid"
+                    );
+                    foot_entry
+                        .classify_interior_step(
+                            Real(c_idx),
+                            Real(n_idx),
+                            (cx, cy),
+                            (nx, ny),
+                            dir_index as i32,
+                            i32::from(current.height),
+                        )
+                        .map_err(PathSearchFailure::CellEntryUnavailable)?
+                } else {
+                    foot_entry
+                        .classify(SearchEntryQuery {
+                            from: Some((cx, cy)),
+                            candidate: SearchEntryCandidate::CopiedCoord((nx, ny)),
+                            direction: dir_index as i32,
+                            path_height: i32::from(current.height),
+                        })
+                        .map_err(PathSearchFailure::CellEntryUnavailable)?
+                };
                 if cost_class >= 7 {
                     // Impassable-destination abort. When the goal cell is
                     // refused and the search has reached a cell adjacent to
@@ -1299,6 +1598,23 @@ fn astar_search_along_route(
                     continue;
                 }
 
+                // Compute what height the NEW node carries forward after the
+                // candidate passes corridor, closed, and entry admission.
+                // When the grid has no bridges, read the 1-byte `ground_levels`
+                // plane directly instead of touching 12-byte `PathCell`s.
+                let neighbor_height = if !has_bridges {
+                    grid.signed_ground_level_at_index(n_idx)
+                } else {
+                    let neighbor_cell = grid.cell(nx, ny).unwrap_or(&DEFAULT_BLOCKED_CELL);
+                    compute_node_height(
+                        current.height,
+                        Some(cur_cell),
+                        neighbor_cell,
+                        [cur_deck, corrected_deck((nx, ny), neighbor_cell)],
+                    )
+                };
+
+                let mut via = None;
                 let edge = if dir_index == 8 {
                     // 0x00429FA3..0x00429FE6: a tube costs the Chebyshev
                     // distance between its cells, with no compass modifiers.
@@ -1332,26 +1648,135 @@ fn astar_search_along_route(
                     // level byte `+0x11B` all feed the bridge/layer selection,
                     // never a cost. A ×4 on height change would have made every
                     // ramp step cost as much as four flat ones.
+                    let approach = passage.as_ref().filter(|_| !neighbor_use_bridge);
+                    // A formation advancing together on open ground
+                    // vacates each row in turn. Charging for the vehicles
+                    // ahead would split it on every new route window.
+                    let advancing = cost_class == 2
+                        && favor_straight
+                        && passage.is_none()
+                        && !on_bridge
+                        && !neighbor_use_bridge
+                        && corridor::distance((nx, ny), goal) < corridor::distance((cx, cy), goal);
+                    let in_step = advancing
+                        && (shift.is_some() || local_traffic() == corridor::Traffic::Formation);
+                    // A driver parking here or heading for our own slot
+                    // might never clear the way for us.
+                    let nearby_slot = || {
+                        foot_entry
+                            .corridor_peer((nx, ny), MovementLayer::Ground)
+                            .is_some_and(|p| {
+                                p != (nx, ny)
+                                    && p != goal
+                                    && corridor::distance(p, goal) <= corridor::POSITIONING_RADIUS
+                            })
+                    };
+                    // The next track can consume two steps before another
+                    // route choice. Only expect free space beyond them.
+                    let converging = advancing
+                        && !in_step
+                        && urgency == 2
+                        && corridor::distance(start, (nx, ny)) > 2
+                        && nearby_slot();
+                    let deck = (on_bridge || neighbor_use_bridge) && bridge_guide.is_some();
+                    let queued = cost_class == 2
+                        && (deck
+                            || in_step
+                            || converging
+                            || (bend.is_some()
+                                && foot_entry
+                                    .corridor_peer((nx, ny), MovementLayer::Ground)
+                                    .is_some_and(|dest| {
+                                        dest != (nx, ny) && corridor::distance(dest, goal) <= 12
+                                    }))
+                            || ((approach.is_some() || bend.is_some())
+                                && passage::wait_for_traffic(urgency, c_idx == start_idx))
+                            || (WIDEN
+                                && urgency != 0
+                                && refine.is_some()
+                                && corridor::distance(start, (nx, ny))
+                                    > corridor::POSITIONING_RADIUS));
                     let mut cost = CLASS_BASE[usize::from(cost_class)];
-
-                    // The class's code-2 multiplier; the receiver walks the chain
-                    // on the list the class was asked about.
-                    if cost_class == 2 {
+                    // File and deck approaches already account for traffic.
+                    // Elsewhere, charge one step for a moving blocker. Adding
+                    // its predicted path too can send a follower back out.
+                    if queued {
+                        if !in_step
+                            && !deck
+                            && bend.is_none()
+                            && !approach.is_some_and(|p| p.files().is_some())
+                        {
+                            cost += 1;
+                        }
+                    } else if cost_class == 2 {
                         let list = if neighbor_use_bridge {
                             MovementLayer::Bridge
                         } else {
                             MovementLayer::Ground
                         };
                         cost *= code2_multiplier(urgency, || {
-                            options.foot_entry.code2_chain_jams((nx, ny), list)
+                            foot_entry.code2_chain_jams((nx, ny), list)
                         })
                         .map_err(PathSearchFailure::CellEntryUnavailable)?;
                     }
 
-                    cost = apply_search_marker_cost(cost, marker_overlay, (nx, ny));
-                    compass_edge_cost(cost, dir_index)
+                    if !queued {
+                        cost = apply_search_marker_cost(cost, marker_overlay, (nx, ny));
+                        // The original files disperse as they enter a bridge.
+                        // A retry can then mistake a short queue for a closed
+                        // road and send the tail all the way to another span.
+                        // Charge up to a marked traffic jam for a moving peer.
+                        if WIDEN
+                            && has_bridges
+                            && cost_class == 2
+                            && urgency == 2
+                            && !start_on_bridge
+                            && !on_bridge
+                            && !neighbor_use_bridge
+                            && *approaching_bridge.get_or_insert_with(|| {
+                                foot_entry.corridor_driver()
+                                    && Passage::bridge_ahead(grid, start, goal, passage::RADIUS)
+                            })
+                            && nearby_slot()
+                        {
+                            cost = cost.min(CODE2_MULT_JAM * SEARCH_MARKER_COST_MULTIPLIER);
+                        }
+                    }
+                    let mut edge = compass_edge_cost(cost, dir_index);
+                    // Continuing straight has the same signed grid offset
+                    // on both sides of this cell. A turn costs a small
+                    // fraction of one step, so an open lane still wins.
+                    if previous.is_some_and(|prev| prev + n_idx != 2 * c_idx) {
+                        edge = chop_sum_f32(edge, corridor::TURN_COST);
+                    }
+                    if (on_bridge || neighbor_use_bridge)
+                        && let Some(guide) = &mut bridge_guide
+                    {
+                        edge += guide.cost((cx, cy), (nx, ny), on_bridge, neighbor_use_bridge);
+                    }
+                    if let Some(shift) = &shift {
+                        edge += shift.cost((nx, ny));
+                    }
+                    if let Some(bend) = &bend
+                        && !neighbor_use_bridge
+                    {
+                        let (turn_cost, estimate) = bend.cost((nx, ny), goal);
+                        via = estimate;
+                        edge += turn_cost as f32;
+                    }
+                    if let Some(passage) = approach {
+                        let (lane_cost, estimate) = passage.approach((nx, ny));
+                        via = estimate;
+                        edge += lane_cost as f32;
+                    }
+                    edge
                 };
-                let (g_cost, f_cost) = node_costs(current.g_cost, edge, (nx, ny), requested_goal);
+                let (g_cost, f_cost) = if WIDEN {
+                    let g = chop_sum_f32(edge, current.g_cost);
+                    (g, corridor::priority(g, (nx, ny), goal, via))
+                } else {
+                    node_costs(current.g_cost, edge, (nx, ny), requested_goal, sqrt_table)
+                };
 
                 // Node creation. gamemd stamps the selected layer's closed
                 // array and records g at this point and never revisits the
@@ -1381,19 +1806,19 @@ fn astar_search_along_route(
                         y: ny,
                         height: neighbor_height,
                         on_bridge: neighbor_use_bridge,
+                        deferred: 0,
                     },
                 );
-                if let (Some(gate), Some(progress)) =
-                    (options.hierarchy_gate, progress.as_deref_mut())
-                {
+                if let (Some(gate), Some(progress)) = (hierarchy_gate, progress.as_deref_mut()) {
                     gate.advance(progress, (nx, ny));
                 }
             }
 
+            if WIDEN && deferred != 0 {
+                open.push(corridor::boundary(current, deferred), cheaper);
+            }
             expanded += 1;
-            if expanded.is_multiple_of(PROGRESS_STRIDE)
-                && !options.foot_entry.keeps_searching(expanded)
-            {
+            if expanded.is_multiple_of(PROGRESS_STRIDE) && !foot_entry.keeps_searching(expanded) {
                 return Err(PathSearchFailure::Stopped);
             }
             current = next_node(held, open).ok_or(PathSearchFailure::CellSearchExhausted)?;
@@ -1401,20 +1826,10 @@ fn astar_search_along_route(
 
         // 0x0042A3F8 refuses a path with just the root descriptor. Distinct
         // input coordinates may point to the same map slot.
-        if expanded == REFUSED_EXPANSION_COUNT || expanded == 0 {
+        if (!WIDEN && expanded == REFUSED_EXPANSION_COUNT) || expanded == 0 {
             return Err(PathSearchFailure::CellSearchExhausted);
         }
-        // Use the tail node's push-time layer flag (same value came_from was
-        // keyed on).
-        Ok(reconstruct_path_dual(
-            ground,
-            bridge,
-            start_idx,
-            start_on_bridge,
-            tail.y as usize * w + tail.x as usize,
-            tail.on_bridge,
-            w,
-        ))
+        Ok(reconstruct(ground, bridge, tail))
     });
     SEARCH_STEPS.with(|steps| steps.set(steps.get() + u64::from(expanded)));
     found
@@ -1546,6 +1961,9 @@ pub struct PathGrid {
     /// fastest caches, reading the level only for a structural cell
     /// ([`Self::selects_bridge_list_at`]).
     bridge_structural: Vec<u64>,
+    /// Number of cells with `bridge_structural == true`; when 0, A* skips the
+    /// bridge closed layer and structural-bridge plane completely.
+    structural_bridge_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1694,8 +2112,12 @@ impl PathGrid {
     ) -> Self {
         let ground_levels = cells.iter().map(|cell| cell.ground_level).collect();
         let mut bridge_structural = vec![0u64; cells.len().div_ceil(64)];
+        let mut structural_bridge_count = 0u32;
         for (index, cell) in cells.iter().enumerate() {
-            bridge_structural[index / 64] |= u64::from(cell.bridge_structural) << (index % 64);
+            if cell.bridge_structural {
+                bridge_structural[index / 64] |= 1u64 << (index % 64);
+                structural_bridge_count += 1;
+            }
         }
         Self {
             cells,
@@ -1705,17 +2127,50 @@ impl PathGrid {
             ground_walkable_without_terrain_object,
             ground_levels,
             bridge_structural,
+            structural_bridge_count,
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_structural_bridges(&self) -> bool {
+        debug_assert_eq!(
+            self.structural_bridge_count != 0,
+            self.bridge_structural.iter().any(|&w| w != 0)
+        );
+        self.structural_bridge_count != 0
+    }
+
+    #[inline]
+    pub(crate) fn signed_ground_level_at_index(&self, index: usize) -> i16 {
+        let level = self
+            .ground_levels
+            .get(index)
+            .copied()
+            .map_or(0, |byte| byte as i8 as i16);
+        debug_assert_eq!(
+            level,
+            self.cells
+                .get(index)
+                .map_or(0, PathCell::signed_level),
+            "ground_levels plane matches PathCell"
+        );
+        level
     }
 
     /// Write the cell at `index` and the planes kept from it.
     fn store_cell(&mut self, index: usize, cell: PathCell) {
         self.ground_levels[index] = cell.ground_level;
         let bit = 1u64 << (index % 64);
+        let word = &mut self.bridge_structural[index / 64];
+        let was_structural = *word & bit != 0;
         if cell.bridge_structural {
-            self.bridge_structural[index / 64] |= bit;
-        } else {
-            self.bridge_structural[index / 64] &= !bit;
+            if !was_structural {
+                *word |= bit;
+                self.structural_bridge_count += 1;
+            }
+        } else if was_structural {
+            *word &= !bit;
+            self.structural_bridge_count -= 1;
         }
         self.cells[index] = cell;
     }
@@ -2141,6 +2596,9 @@ struct AStarNode {
     /// so storage and retrieval always agree (fixes bridgehead transition
     /// cells where pop-time re-derivation from own height would diverge).
     on_bridge: bool,
+    /// Untried compass directions of a corridor boundary expansion.
+    /// Zero for every fresh node. Fits the spare byte after the layer.
+    deferred: u8,
 }
 
 /// The heuristic `AStar_create_node` adds: `Sqrt_Approx` (`0x004CAC40`) of
@@ -2160,11 +2618,17 @@ struct AStarNode {
 /// them, so the root comes out of the integer alone:
 /// [`sqrt_approx_square_bits`](crate::util::native_x87::sqrt_approx_square_bits)
 /// skips the x87 load and store the helper used to pay for every node.
-fn heuristic(cell: (u16, u16), goal: (u16, u16)) -> f32 {
+#[inline]
+fn heuristic_in(cell: (u16, u16), goal: (u16, u16), sqrt_table: &[u32; 16_384]) -> f32 {
     let dx = i32::from(cell.0 as i16) - i32::from(goal.0 as i16);
     let dy = i32::from(cell.1 as i16) - i32::from(goal.1 as i16);
     let squares = dy.wrapping_mul(dy).wrapping_add(dx.wrapping_mul(dx));
-    f32::from_bits(sqrt_approx_square_bits(squares))
+    f32::from_bits(sqrt_approx_square_bits_in(squares, sqrt_table))
+}
+
+#[cfg(test)]
+fn heuristic(cell: (u16, u16), goal: (u16, u16)) -> f32 {
+    heuristic_in(cell, goal, sqrt_approx_table_ref())
 }
 
 fn apply_search_marker_cost(
@@ -2241,6 +2705,37 @@ pub fn find_path(grid: &PathGrid, start: (u16, u16), goal: (u16, u16)) -> Option
 /// A path's cells and the movement layer of each cell, index-aligned.
 pub type LayeredPath = (Vec<(u16, u16)>, Vec<MovementLayer>);
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn find_layered_path_marker_with<E: SearchFootEntry + ?Sized>(
+    grid: &PathGrid,
+    start: (u16, u16),
+    start_layer: MovementLayer,
+    goal: (u16, u16),
+    hierarchy: Option<(HierarchyGate<'_>, &mut RouteProgress)>,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    marker_overlay: Option<&SearchMarkerOverlay>,
+    urgency: u8,
+    foot_entry: &E,
+) -> Result<Vec<LayeredPathStep>, PathSearchFailure> {
+    if !matches!(start_layer, MovementLayer::Ground | MovementLayer::Bridge) {
+        return Err(PathSearchFailure::CellSearchExhausted);
+    }
+    let (hierarchy_gate, progress) = hierarchy.unzip();
+    astar_search_along_route_in::<_, false>(
+        grid,
+        start,
+        start_layer,
+        goal,
+        foot_entry,
+        marker_overlay,
+        urgency,
+        hierarchy_gate,
+        resolved_terrain,
+        progress,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn find_layered_path_marker(
     grid: &PathGrid,
     start: (u16, u16),
@@ -2251,23 +2746,16 @@ pub(crate) fn find_layered_path_marker(
     marker_overlay: Option<&SearchMarkerOverlay>,
     facts: MoverSearchFacts<'_>,
 ) -> Result<Vec<LayeredPathStep>, PathSearchFailure> {
-    if !matches!(start_layer, MovementLayer::Ground | MovementLayer::Bridge) {
-        return Err(PathSearchFailure::CellSearchExhausted);
-    }
-    let (hierarchy_gate, progress) = hierarchy.unzip();
-    astar_search_along_route(
+    find_layered_path_marker_with(
         grid,
         start,
         start_layer,
         goal,
-        &AStarOptions {
-            resolved_terrain,
-            hierarchy_gate,
-            marker_overlay,
-            urgency: facts.urgency,
-            ..AStarOptions::new(facts.foot_entry)
-        },
-        progress,
+        hierarchy,
+        resolved_terrain,
+        marker_overlay,
+        facts.urgency,
+        facts.foot_entry,
     )
 }
 
@@ -2275,6 +2763,10 @@ pub(crate) fn find_layered_path_marker(
 #[cfg(all(test, any(tests_sim_pathfinding, tests_sim_movement)))]
 #[path = "core_tests.rs"]
 mod core_tests;
+
+#[cfg(all(test, tests_sim_pathfinding))]
+#[path = "corridor_tests.rs"]
+mod corridor_tests;
 
 #[cfg(any(test, feature = "test-support"))]
 impl PathGrid {

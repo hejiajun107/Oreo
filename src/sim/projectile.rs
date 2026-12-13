@@ -996,7 +996,9 @@ pub fn projectile_special_detonation_action(
 pub struct ProjectilePayload {
     /// Only the building this shot was assigned can use its frozen launch
     /// point. Retargeting and target expiry revert to normal coordinates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Binary saves have no field names. Keep the option tag even for None,
+    // or the decoder consumes the first damage byte as the tag.
+    #[serde(default)]
     point_target: Option<u64>,
     /// Damage after firing-side modifiers, before target/warhead resolution.
     pub base_damage: i32,
@@ -1848,7 +1850,7 @@ impl ProjectileAdvanceResult {
 /// store, which notes it in a touch log.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProjectileStore {
-    projectiles: BTreeMap<u64, Projectile>,
+    projectiles: crate::util::dense_id_map::DenseIdMap<Projectile>,
     /// Original process vector89DE18: enrollment order, independently of
     /// Bullet storage/Logic order. Duplicate InitScalable calls append twice.
     scalable_members: Vec<u64>,
@@ -1999,6 +2001,20 @@ impl ProjectileStore {
         self.get(request.projectile_id).map_or(request, |bullet| {
             detonation(bullet, request.impact, request.reason)
         })
+    }
+
+    /// Store a flight a worker computed. The log's one reader reads only
+    /// [`Projectile::expiry_names`], so a flight that keeps them is not
+    /// logged.
+    pub(crate) fn commit_pure_flight(&mut self, id: u64, updated: Projectile) {
+        let stored = self.projectiles.len();
+        if let Some(slot) = self.projectiles.get_mut(&id) {
+            let renamed = slot.expiry_names() != updated.expiry_names();
+            *slot = updated;
+            if renamed {
+                self.touched.note(id, stored);
+            }
+        }
     }
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Projectile> {
@@ -2216,6 +2232,13 @@ impl ProjectileStore {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_awaiting_anim_for_test(&mut self, id: u64, awaiting: bool) {
+        if let Some(projectile) = self.get_mut(id) {
+            projectile.awaiting_anim = awaiting;
+        }
+    }
+
     /// Bullet `+0x114` as `BulletClass::Construct` leaves it.
     pub(crate) fn set_firer_house(&mut self, id: u64, house: Option<InternedId>) {
         if let Some(projectile) = self.get_mut(id) {
@@ -2398,18 +2421,7 @@ impl ProjectileStore {
     /// liveness. PointerExpired4685BE clears it at the Anim's retirement.
     pub(crate) fn begin_ai_visit(&mut self, id: u64) -> Option<ProjectileAiHead> {
         let projectile = self.get_mut(id)?;
-        let phase = if projectile.awaiting_anim {
-            if projectile.awaited_anim.is_some() {
-                ProjectileAiPhase::Waiting
-            } else {
-                projectile.awaiting_anim = false;
-                ProjectileAiPhase::AnimEnded
-            }
-        } else {
-            projectile.visual.advance();
-            ProjectileAiPhase::Flight(projectile.position)
-        };
-        Some(ProjectileAiHead { id, phase })
+        Some(projectile.begin_ai_visit_local())
     }
 
     /// Test adapter joining the shared AI head and continuation without the
@@ -2492,6 +2504,70 @@ impl ProjectileStore {
         &mut self,
         head: ProjectileAiHead,
         binary_frame: u32,
+        resolve_target_position: impl FnMut(
+            ProjectileTarget,
+            ProjectileTargetQuery,
+        ) -> Option<ProjectileCoord>,
+        terrain: Option<&ResolvedTerrainGrid>,
+        shared_cell_dummy: &SharedCellDummy,
+        rules_gravity: i32,
+        source_is_jumpjet: bool,
+        target_is_aircraft: bool,
+        safety_altitude: i32,
+        degenerates: bool,
+        collides_at: impl FnMut(
+            &Projectile,
+            ProjectileCoord,
+            ProjectileCollisionPhase,
+        ) -> Option<ProjectileCollisionResponse>,
+        nuke: Option<&NukeImpactContext<'_>>,
+        module_motion: Option<ModuleMotion>,
+    ) -> Option<ProjectileAdvanceResult> {
+        let projectile = self.get_mut(head.id)?;
+        Some(projectile.advance_after_head_local(
+            head,
+            binary_frame,
+            resolve_target_position,
+            terrain,
+            shared_cell_dummy,
+            rules_gravity,
+            source_is_jumpjet,
+            target_is_aircraft,
+            safety_altitude,
+            degenerates,
+            collides_at,
+            nuke,
+            module_motion,
+        ))
+    }
+}
+
+impl Projectile {
+    /// Per-projectile head of `BulletClass::AI` (`0x00466705..0x00466822`),
+    /// shared by serial [`ProjectileStore::begin_ai_visit`] and parallel Phase 4a
+    /// flight evaluation.
+    pub(crate) fn begin_ai_visit_local(&mut self) -> ProjectileAiHead {
+        let phase = if self.awaiting_anim {
+            if self.awaited_anim.is_some() {
+                ProjectileAiPhase::Waiting
+            } else {
+                self.awaiting_anim = false;
+                ProjectileAiPhase::AnimEnded
+            }
+        } else {
+            self.visual.advance();
+            ProjectileAiPhase::Flight(self.position)
+        };
+        ProjectileAiHead { id: self.id, phase }
+    }
+
+    /// Per-projectile flight kinematics, collision probe, and proximity fuse
+    /// step shared by serial [`ProjectileStore::advance_after_head`] and
+    /// parallel Phase 4a flight evaluation.
+    pub(crate) fn advance_after_head_local(
+        &mut self,
+        head: ProjectileAiHead,
+        binary_frame: u32,
         mut resolve_target_position: impl FnMut(
             ProjectileTarget,
             ProjectileTargetQuery,
@@ -2510,13 +2586,12 @@ impl ProjectileStore {
         ) -> Option<ProjectileCollisionResponse>,
         nuke: Option<&NukeImpactContext<'_>>,
         module_motion: Option<ModuleMotion>,
-    ) -> Option<ProjectileAdvanceResult> {
+    ) -> ProjectileAdvanceResult {
         let mut result = ProjectileAdvanceResult::default();
-
         let id = head.id;
-        let projectile = self.get_mut(id)?;
+        let projectile = self;
         match head.phase {
-            ProjectileAiPhase::Waiting => return Some(result),
+            ProjectileAiPhase::Waiting => return result,
             ProjectileAiPhase::AnimEnded => {
                 result.detonations.push(ladder_detonation(
                     projectile,
@@ -2524,7 +2599,7 @@ impl ProjectileStore {
                     ProjectileDetonationReason::AnimEnded,
                     &mut collides_at,
                 ));
-                return Some(result);
+                return result;
             }
             ProjectileAiPhase::Flight(_) => {}
         }
@@ -2562,7 +2637,7 @@ impl ProjectileStore {
                     None => match projectile.target_expiry {
                         TargetExpiryPolicy::Expire => {
                             result.expired.push(id);
-                            return Some(result);
+                            return result;
                         }
                         // `Arm=` is NOT consulted here. The detonation
                         // admission at `BulletClass::AI 0x00467C70` tests only
@@ -2575,7 +2650,7 @@ impl ProjectileStore {
                                 projectile.last_target_position,
                                 ProjectileDetonationReason::TargetExpired,
                             ));
-                            return Some(result);
+                            return result;
                         }
                     },
                 }
@@ -2589,7 +2664,7 @@ impl ProjectileStore {
                     projectile.position,
                     ProjectileDetonationReason::Fuse,
                 ));
-                return Some(result);
+                return result;
             }
             *fuse -= 1;
         }
@@ -2753,7 +2828,7 @@ impl ProjectileStore {
 
         if left_the_map {
             result.expired.push(id);
-            return Some(result);
+            return result;
         }
 
         // 467B9E commits the selected candidate before the shared probe.
@@ -2793,7 +2868,7 @@ impl ProjectileStore {
         {
             result.ares_firestormed = true;
             result.expired.push(id);
-            return Some(result);
+            return result;
         }
         let collision_impact = (!impact_flag)
             .then(|| {
@@ -2855,7 +2930,7 @@ impl ProjectileStore {
             }
             projectile.position = candidate;
             projectile.previous_cell = ((candidate.x / 256) as i16, (candidate.y / 256) as i16);
-            return Some(result);
+            return result;
         }
 
         {
@@ -2911,7 +2986,7 @@ impl ProjectileStore {
         {
             result.nuke_impacts.push(nuke_impact);
             if nuke_impact.waits {
-                return Some(result);
+                return result;
             }
         }
         // `0x00467FA2`: the AI hands its impact flag to the resolution
@@ -2922,7 +2997,7 @@ impl ProjectileStore {
             reason,
             &mut collides_at,
         ));
-        Some(result)
+        result
     }
 }
 
@@ -3682,8 +3757,8 @@ mod tests {
         sim.admit_projectile(stable_id, spawn(ProjectileTarget::Cell { rx: 1, ry: 0 }));
         // Native in-scenario load restarts Scenario RNG from Seed0. Normalize
         // both controls so this fixture isolates projectile persistence/hash.
-        *empty.scenario_rng = crate::sim::rng::SimRng::new(0);
-        *sim.scenario_rng = crate::sim::rng::SimRng::new(0);
+        empty.scenario_rng = crate::sim::rng::SimRng::new(0);
+        sim.scenario_rng = crate::sim::rng::SimRng::new(0);
         let expected_hash = sim.state_hash();
 
         assert_ne!(empty.state_hash(), expected_hash);
@@ -4051,6 +4126,56 @@ mod tests {
                 .to_bits()),
                 "{row}"
             );
+        }
+    }
+
+    /// A worker's flight is logged for the pointer-expiry index only when it
+    /// changes a name the index reads ([`Projectile::expiry_names`]): a
+    /// flight that only moves the bullet is stored and leaves the log alone.
+    #[test]
+    fn a_pure_flight_is_logged_only_when_it_changes_a_name() {
+        let mut store = ProjectileStore::default();
+        store.spawn(
+            100,
+            ProjectileSpawn {
+                native_unique_id: 0,
+                line_trail: None,
+                flat: false,
+                source_id: 1,
+                origin: ProjectileCoord::new(0, 0, 0),
+                target: ProjectileTarget::Cell { rx: 16, ry: 0 },
+                initial_target_position: ProjectileCoord::new(4096, 0, 0),
+                payload: ProjectilePayload::new(1, InternedId::from_index(0), None, false),
+                speed_leptons_per_frame: 64,
+                velocity: ProjectileVelocity::new(64, 0, 0),
+                trajectory: ProjectileTrajectory::Straight,
+                guidance: None,
+                visual: ProjectileVisualState::new(0, 0, 0),
+                arm_frames: 0,
+                fuse_frames: None,
+                ranged_fuse: false,
+                tracks_target: false,
+                target_expiry: TargetExpiryPolicy::Expire,
+                collision: ProjectileCollisionPolicy::NONE,
+            },
+        );
+        store.take_touched();
+        let mut flown = store.get(100).unwrap().clone();
+        flown.set_position_for_test(ProjectileCoord::new(64, 0, 0));
+        store.commit_pure_flight(100, flown.clone());
+        assert_eq!(store.get(100), Some(&flown));
+        assert_eq!(store.take_touched(), Touched::Ids(Vec::new()));
+        let renames: [fn(&mut Projectile); 3] = [
+            |bullet| bullet.set_target_for_test(ProjectileTarget::Entity(7)),
+            |bullet| bullet.set_source_id_for_test(2),
+            |bullet| bullet.awaited_anim = Some(9),
+        ];
+        for rename in renames {
+            let mut renamed = store.get(100).unwrap().clone();
+            rename(&mut renamed);
+            assert_ne!(renamed.expiry_names(), flown.expiry_names());
+            store.commit_pure_flight(100, renamed);
+            assert_eq!(store.take_touched(), Touched::Ids(vec![100]));
         }
     }
 }

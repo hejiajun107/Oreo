@@ -231,6 +231,35 @@ fn simulation_config_hash_covers_retained_references_and_range() {
             "DeployingAnim",
             unit_edit(|unit| unit.deploying_anim = Some("NAME".into())),
         ),
+        ("DeployDir", unit_edit(|unit| unit.deploy_dir = Some(1))),
+        (
+            "DeployingAnims",
+            unit_edit(|unit| unit.deploying_anims = vec!["NAME".into()]),
+        ),
+        (
+            "DeployingAnim.KeepUnitVisible",
+            unit_edit(|unit| unit.deploying_anim_keep_unit_visible = true),
+        ),
+        (
+            "DeployingAnim.ReverseForUndeploy",
+            unit_edit(|unit| unit.deploying_anim_reverse_for_undeploy = false),
+        ),
+        (
+            "DeployingAnim.UseUnitDrawer",
+            unit_edit(|unit| unit.deploying_anim_use_unit_drawer = false),
+        ),
+        (
+            "DeployingAnim.AllowAnyDirection",
+            unit_edit(|unit| unit.deploying_anim_allow_any_direction = true),
+        ),
+        (
+            "IsSimpleDeployer.ConsiderPathfinding",
+            unit_edit(|unit| unit.is_simple_deployer_consider_pathfinding = true),
+        ),
+        (
+            "IsSimpleDeployer.DisallowedLandTypes",
+            unit_edit(|unit| unit.is_simple_deployer_disallowed_land_types = Some(1)),
+        ),
         (
             "Enslaves",
             unit_edit(|unit| unit.enslaves = Some("NAME".into())),
@@ -246,6 +275,10 @@ fn simulation_config_hash_covers_retained_references_and_range() {
         (
             "DestroyAnim",
             unit_edit(|unit| unit.destroy_anims = vec!["NAME".into()]),
+        ),
+        (
+            "DestroyAnim.Random",
+            unit_edit(|unit| unit.phobos_destroy_anim_random = Some(false)),
         ),
         (
             "DeadBodies",
@@ -533,7 +566,6 @@ fn simulation_config_hash_covers_effective_projectile_launch_art_and_load() {
     }
 }
 
-#[cfg(feature = "phobos")]
 #[test]
 fn simulation_config_hash_covers_phobos_warhead_animation_rules() {
     let make = |keys: &str, general: &str| {
@@ -543,9 +575,9 @@ fn simulation_config_hash_covers_phobos_warhead_animation_rules() {
         )))
         .unwrap()
     };
-    let base = make("", "");
-    let mut per_warhead = make("AnimList.CreateAll=yes\n", "");
-    let mut global = make("", "Conventional.IgnoreUnits=yes\n");
+    let base = make("", "Phobos=yes");
+    let mut per_warhead = make("AnimList.CreateAll=yes\n", "Phobos=yes");
+    let mut global = make("", "Phobos=yes\nConventional.IgnoreUnits=yes\n");
     per_warhead.source_ini_hash = base.source_ini_hash;
     global.source_ini_hash = base.source_ini_hash;
     assert_ne!(
@@ -557,6 +589,101 @@ fn simulation_config_hash_covers_phobos_warhead_animation_rules() {
         base.simulation_config_hash(),
         global.simulation_config_hash(),
         "a [General] animation default changes the simulation config"
+    );
+
+    let off_base = make("", "Phobos=no");
+    let mut off_changed = make(
+        "AnimList.CreateAll=yes\n",
+        "Phobos=no\nConventional.IgnoreUnits=yes\n",
+    );
+    off_changed.source_ini_hash = off_base.source_ini_hash;
+    assert_eq!(
+        off_base.simulation_config_hash(),
+        off_changed.simulation_config_hash(),
+        "with Phobos=no warhead animation keys stay out of the stock digest"
+    );
+
+    let with_art = |general: &str, art: &str| {
+        let ini = IniFile::from_str(&format!(
+            "[General]\n{general}\n[Warheads]\n0=WH\n[WH]\nAnimList=A\n[Animations]\n0=A\n"
+        ));
+        let art_ini = IniFile::from_str(&format!("[A]\nRate=900\n{art}\n"));
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art_ini).unwrap();
+        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art_ini));
+        rules
+    };
+    assert_ne!(
+        with_art("Phobos=yes", "").simulation_config_hash(),
+        with_art("Phobos=yes", "MakeInfantryOwner=Invoker\n").simulation_config_hash(),
+        "MakeInfantryOwner changes the Phobos digest"
+    );
+    assert_eq!(
+        with_art("Phobos=no", "").simulation_config_hash(),
+        with_art("Phobos=no", "MakeInfantryOwner=Invoker\nCreateUnit=E1\n")
+            .simulation_config_hash(),
+        "with Phobos=no Phobos anim owner keys stay out of the stock digest"
+    );
+    assert_eq!(
+        with_art("Ares=yes\nPhobos=no", "").simulation_config_hash(),
+        with_art("Ares=yes\nPhobos=no", "MakeInfantryOwner=Invoker\n").simulation_config_hash(),
+        "an Ares default MakeInfantryOwner=Invoker does not perturb the non-Phobos digest"
+    );
+}
+
+#[test]
+fn simulation_config_hash_covers_phobos_make_infantry_owner() {
+    let make = |owner: &str| {
+        let ini = IniFile::from_str(
+            "[General]\nPhobos=yes\n[Warheads]\n0=WH\n[WH]\nAnimList=A\nAnimList.CreateAll=yes\n\
+             [Animations]\n0=A\n",
+        );
+        let art = IniFile::from_str(&format!("[A]\nMakeInfantry=0\nMakeInfantryOwner={owner}\n"));
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
+        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art));
+        rules
+    };
+    let base = make("Victim");
+    let mut changed = make("Invoker");
+    assert!(
+        changed.phobos(),
+        "the test's Phobos key turns the switch on"
+    );
+    let config = changed
+        .art()
+        .anim_runtime_config("A")
+        .expect("the test's animation has a runtime config");
+    assert_eq!(config.make_infantry, 0);
+    assert_eq!(
+        config.phobos_make_infantry_owner,
+        crate::rules::ares_warhead::HouseSelector::Invoker
+    );
+    changed.source_ini_hash = base.source_ini_hash;
+    assert_ne!(
+        base.simulation_config_hash(),
+        changed.simulation_config_hash(),
+        "a MakeInfantryOwner selector changes the simulation config"
+    );
+}
+
+#[test]
+fn simulation_config_hash_covers_phobos_create_unit_owner() {
+    let make = |keys: &str| {
+        let ini = IniFile::from_str(
+            "[General]\nPhobos=yes\n[Warheads]\n0=WH\n[WH]\nAnimList=A\nAnimList.CreateAll=yes\n\
+             [Animations]\n0=A\n",
+        );
+        let art = IniFile::from_str(&format!("[A]\nCreateUnit=MTNK\n{keys}"));
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
+        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art));
+        rules
+    };
+    let base = make("");
+    let mut changed = make("CreateUnit.Owner=Invoker\n");
+    changed.source_ini_hash = base.source_ini_hash;
+    assert_ne!(
+        base.simulation_config_hash(),
+        changed.simulation_config_hash(),
+        "a CreateUnit owner changes the simulation config"
     );
 }
 
@@ -731,5 +858,49 @@ fn file_inputs_hash_follows_what_the_simulation_reads_from_files() {
         (hash(&scorch_frame(60, 50)), "a small scorching frame"),
     ] {
         assert_eq!(drawn, base, "{what}");
+    }
+}
+
+#[test]
+fn simulation_config_hash_covers_shield_warheads_and_decloak() {
+    let make = |extra: &str| {
+        RuleSet::from_ini(&IniFile::from_str(&format!(
+            "[WarheadTypes]\n0=WH\n[WH]\nVerses=100%,100%,100%\n{extra}"
+        )))
+        .expect("shield hash rules")
+    };
+    let phobos = make("[General]\nPhobos=yes\n");
+    assert_ne!(
+        phobos.simulation_config_hash(),
+        make("[General]\nPhobos=yes\nShield.Penetrate=yes\n").simulation_config_hash(),
+        "a warhead shield override changes the simulation configuration"
+    );
+    assert_ne!(
+        phobos.simulation_config_hash(),
+        make("[General]\nPhobos=yes\nDecloakDamagedTargets=no\n").simulation_config_hash(),
+        "turning decloak off changes the simulation configuration"
+    );
+}
+
+#[test]
+fn simulation_config_hash_covers_health_bar_switches() {
+    let make = |extra: &str| {
+        RuleSet::from_ini(&IniFile::from_str(&format!(
+            "[General]\nPhobos=yes\n[VehicleTypes]\n0=TEST\n[TEST]\nStrength=100\n{extra}"
+        )))
+        .expect("health bar hash rules")
+    };
+    let plain = make("");
+    for key in [
+        "HealthBar.Permanent=yes\n",
+        "HealthBar.Hide=yes\n",
+        "HealthBar.HidePips=yes\n",
+        "HealthBar.Permanent.PipScale=yes\n",
+    ] {
+        assert_ne!(
+            plain.simulation_config_hash(),
+            make(key).simulation_config_hash(),
+            "{key}"
+        );
     }
 }

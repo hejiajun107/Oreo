@@ -37,27 +37,32 @@ fn enemy_sensed_prefilter(entity: &crate::sim::game_entity::GameEntity) -> bool 
     }
 }
 
+/// `IsCellInPlayfield(GetCoords, 1)` for the radar, through the pass's
+/// isolated query `cells`: the pass may read the live world, and an object
+/// off the map makes the lookup stamp the Dummy, which must stay the
+/// simulation's.
 fn radar_fresh_mode_one_membership(
     entity: &impl crate::render::snapshot::SnapshotObject,
     playfield_bounds: Option<crate::map::playfield::PlayfieldBounds>,
-    resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    cells: Option<&crate::map::resolved_terrain::NativeCellQuery<'_>>,
 ) -> bool {
     let Some(bounds) = playfield_bounds else {
         // Presentation-only/headless fixtures without an installed MapClass
         // authority preserve their historical admission behavior.
         return true;
     };
-    let Some(resolved_terrain) = resolved_terrain else {
+    let Some(cells) = cells else {
         // A configured LocalSize without its CellClass level/slope authority
         // cannot be replaced by a rectangular or geometry-only approximation.
         return false;
     };
     // ObjectClass virtual `GetCoords`.
     let [x, y] = entity.center_xy();
-    crate::sim::cell_rect::cell_is_in_playfield_leptons(
-        (x, y, 0),
+    crate::sim::cell_rect::cell_is_in_playfield_height_aware_in_query(
+        radar_packed_cell_from_leptons(x, y),
         Some(bounds),
-        Some(resolved_terrain),
+        Some(cells.terrain()),
+        Some(cells),
     )
 }
 
@@ -546,8 +551,7 @@ pub(super) fn build_radar_object_update(
     let conceal = !full_visibility && conceal_unseen && !allied_with_current_player;
     let effective_type_invisible =
         object.is_some_and(|object| object.invisible || object.invisible_in_game);
-    let fresh_in_playfield =
-        radar_fresh_mode_one_membership(entity, playfield_bounds, resolved_terrain);
+    let fresh_in_playfield = radar_fresh_mode_one_membership(entity, playfield_bounds, cells);
     let cloak_state = entity.cloak_state();
     let veteran_radar_invisible = object.is_some_and(|object| {
         has_weapon_ability(
@@ -578,6 +582,7 @@ pub(super) fn build_radar_object_update(
             building_cloak_stage: entity.building_cloak_stage(),
             fogged: fogged_over
                 || !full_visibility
+                    && !control.viewer_is_defeated(local_owner)
                     && local_owner
                         .is_some_and(|local| fog.is_object_fogged(local, entity.stable_id())),
             has_sensor,
@@ -705,11 +710,11 @@ mod tests {
         let mut entity =
             crate::sim::game_entity::GameEntity::test_default(1, "MTNK", "Soviet", 4, 5);
         assert!(enemy_sensed_prefilter(&entity));
-        entity.low_bridge_tube_state = Some(LowBridgeTubeMovementState::for_test(
+        entity.low_bridge_tube_state = Some(Box::new(LowBridgeTubeMovementState::for_test(
             TubeId(2),
             0,
             DriveCoord { x: 0, y: 0, z: 0 },
-        ));
+        )));
         assert!(!enemy_sensed_prefilter(&entity));
 
         entity.set_category_for_test(EntityCategory::Aircraft);
@@ -949,13 +954,14 @@ mod tests {
             off_108: 8,
         };
         let terrain = flat_terrain(32);
+        let cells = crate::map::resolved_terrain::NativeCellQuery::isolated(&terrain);
         let mut entity =
             crate::sim::game_entity::GameEntity::test_default(1, "DOT", "Enemy", 12, 10);
         entity.set_in_playfield(false);
         assert!(radar_fresh_mode_one_membership(
             &crate::app::presentation::frame::ObjectRecord::of_test(&entity),
             Some(bounds),
-            Some(&terrain),
+            Some(&cells),
         ));
         entity.set_in_playfield(true);
         entity.position.set_rx_for_test(2);
@@ -963,7 +969,7 @@ mod tests {
         assert!(!radar_fresh_mode_one_membership(
             &crate::app::presentation::frame::ObjectRecord::of_test(&entity),
             Some(bounds),
-            Some(&terrain),
+            Some(&cells),
         ));
         assert!(!radar_fresh_mode_one_membership(
             &crate::app::presentation::frame::ObjectRecord::of_test(&entity),

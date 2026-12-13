@@ -359,8 +359,8 @@ impl App {
         #[cfg(feature = "phobos")]
         {
             presentation.sw_sidebar_art = None;
-            presentation.placement_preview_art.borrow_mut().reset();
         }
+        presentation.placement_preview_art.borrow_mut().reset();
         if let Some(modules) = state.match_state.ui_modules.as_mut() {
             modules.forget_art();
         }

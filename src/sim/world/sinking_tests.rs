@@ -15,17 +15,29 @@ use crate::sim::world::sim_state_access::rng_state;
 use crate::util::fixed_math::SimFixed;
 
 fn fixture(relative_z: i32) -> (Simulation, RuleSet, u64) {
-    let mut rules = RuleSet::from_ini(&IniFile::from_str(
-        "[General]\nWake=WAKE1\n[VehicleTypes]\n0=TEST\n\
+    fixture_with(relative_z, "", "")
+}
+
+fn fixture_with(
+    relative_z: i32,
+    general_extra: &str,
+    type_extra: &str,
+) -> (Simulation, RuleSet, u64) {
+    let text = format!(
+        "[General]\nWake=WAKE1\n{general_extra}\n[VehicleTypes]\n0=TEST\n\
          [TEST]\nStrength=800\nNaval=yes\nWeight=4\nCrewed=no\n\
          Speed=4\nSpeedType=Float\nMovementZone=Water\n\
-         Locomotor={2BEA74E1-7CCA-11d3-BE14-00104B62A16C}\n",
-    ))
-    .unwrap();
+         Locomotor={{2BEA74E1-7CCA-11d3-BE14-00104B62A16C}}\n{type_extra}\n"
+    );
+    let mut rules = RuleSet::from_ini(&IniFile::from_str(&text)).unwrap();
     rules.replace_art_registry_for_test(crate::rules::art_data::ArtRegistry::from_ini(
-        &IniFile::from_str("[WAKE1]\nEnd=10\nRate=100\n"),
+        &IniFile::from_str(
+            "[WAKE1]\nEnd=10\nRate=100\n\
+             [SINKWAKE]\nEnd=10\nRate=100\n",
+        ),
     ));
     rules.bind_anim_frame_count_for_test("WAKE1", 10);
+    rules.bind_anim_frame_count_for_test("SINKWAKE", 10);
     let mut sim = Simulation::new();
     super::super::lifecycle_tests::install_common_raw_terrain(&mut sim, 128, 82, 2, None);
     let owner = sim.interner.intern("Americans");
@@ -66,6 +78,25 @@ fn fixture(relative_z: i32) -> (Simulation, RuleSet, u64) {
 }
 
 #[test]
+fn sinking_wake_uses_the_type_wake_sinking_animation() {
+    let (mut sim, rules, id) = fixture_with(0, "", "Wake.Sinking=SINKWAKE");
+    sim.session.set_binary_frame_for_test(4);
+    assert!(!sim.tick_ship_sinking(
+        id,
+        &rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    ));
+    assert!(
+        sim.substrate
+            .anims
+            .iter()
+            .any(|(_, anim)| sim.interner.resolve(anim.type_id()) == "SINKWAKE"),
+        "Wake.Sinking= must replace the general sinking wake"
+    );
+}
+
+#[test]
 fn native_sink_suffix_preserves_cadence_coordinates_and_complete_rng_states() {
     let corpus: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
         "tools/spatial_oracle/naval_sink_tick.json",
@@ -79,9 +110,9 @@ fn native_sink_suffix_preserves_cadence_coordinates_and_complete_rng_states() {
         sim.session
             .set_binary_frame_for_test(input["frame"].as_u64().unwrap() as u32);
         let seed = input["seed"].as_u64().unwrap_or(1);
-        *sim.main_rng = SimRng::new(seed);
-        *sim.scenario_rng = SimRng::new(seed);
-        *sim.mapgen_rng = SimRng::new(seed);
+        sim.main_rng = SimRng::new(seed);
+        sim.scenario_rng = SimRng::new(seed);
+        sim.mapgen_rng = SimRng::new(seed);
         sim.substrate.entities.get_mut(id).unwrap().sinking.active =
             input["sinking"].as_u64().unwrap_or(1) != 0;
         let terminal = sim.tick_ship_sinking(
@@ -161,7 +192,7 @@ fn sinking_state_is_hashed_and_survives_snapshot() {
     resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
     // Native load restarts Scenario from Seed0. Begin both compared futures
     // at that same cursor; this test does not assert saved Scenario retention.
-    *sim.scenario_rng = SimRng::new(0);
+    sim.scenario_rng = SimRng::new(0);
     let active_hash = sim.state_hash();
     Simulation::sinking_edge_sounds(
         &sim.interner,
@@ -191,7 +222,7 @@ fn sinking_state_is_hashed_and_survives_snapshot() {
         crate::sim::world::SnapshotProcessState::Live(&sim),
     );
     // Map-derived floor data is supplied by the ordinary map reload.
-    *loaded.map.resolved_terrain = (*sim.map.resolved_terrain).clone();
+    loaded.map.resolved_terrain = sim.map.resolved_terrain.clone();
     loaded.restore_after_snapshot_load().unwrap();
     resolve_type_handles(&mut loaded.interner, &mut loaded.rule_handles, &rules);
     assert_eq!(loaded.state_hash(), expected_hash);
@@ -330,13 +361,14 @@ fn native_sinking_sound_readers_and_reachable_edges_match() {
         let hull = sim.substrate.entities.get_mut(id).unwrap();
         hull.sinking.active = input["sinking"].as_u64().unwrap() != 0;
         hull.sinking.sound_edge_seen = input["seen"].as_u64().unwrap() != 0;
-        hull.move_sound = crate::sim::world::MoveSoundState::from_raw_for_test(
-            input["move_sound"].as_u64().unwrap_or(0) != 0,
-            0,
-        );
-        *sim.main_rng = SimRng::new(1);
-        *sim.scenario_rng = SimRng::new(1);
-        *sim.mapgen_rng = SimRng::new(1);
+        *sim.substrate.entities.move_sound_mut_for_test(id).unwrap() =
+            crate::sim::world::MoveSoundState::from_raw_for_test(
+                input["move_sound"].as_u64().unwrap_or(0) != 0,
+                0,
+            );
+        sim.main_rng = SimRng::new(1);
+        sim.scenario_rng = SimRng::new(1);
+        sim.mapgen_rng = SimRng::new(1);
         sim.sound_events.clear_for_test();
         Simulation::sinking_edge_sounds(
             &sim.interner,
@@ -428,10 +460,11 @@ fn load_preserves_sinking_edge_and_resets_shared_foot_sound_bytes() {
         sim.session.set_map_name_for_test("SINK.MAP".to_owned());
         let hull = sim.substrate.entities.get_mut(id).unwrap();
         hull.sinking.sound_edge_seen = seen;
-        hull.move_sound = crate::sim::world::MoveSoundState::from_raw_for_test(
-            input["saved_move_sound"].as_i64().unwrap() != 0,
-            i32::try_from(input["saved_move_countdown"].as_i64().unwrap()).unwrap(),
-        );
+        *sim.substrate.entities.move_sound_mut_for_test(id).unwrap() =
+            crate::sim::world::MoveSoundState::from_raw_for_test(
+                input["saved_move_sound"].as_i64().unwrap() != 0,
+                i32::try_from(input["saved_move_countdown"].as_i64().unwrap()).unwrap(),
+            );
         let bytes = GameSnapshot::save_validated(&sim, 17, 18, "sound edge", 0);
         let mut loaded = GameSnapshot::load_validated(&bytes, 17, 18, "SINK.MAP")
             .unwrap()
@@ -450,12 +483,10 @@ fn load_preserves_sinking_edge_and_resets_shared_foot_sound_bytes() {
         let hull = loaded.substrate.entities.get(id).unwrap();
         assert_eq!(hull.sinking.is_active(), row["after_noinit"][0] == 1);
         assert_eq!(hull.sinking.sound_edge_seen, row["after_noinit"][1] == 1);
+        let sound = loaded.substrate.entities.move_sound(id).unwrap();
+        assert_eq!(sound.is_active(), row["after_tail"]["move_sound"] == 1);
         assert_eq!(
-            hull.move_sound.is_active(),
-            row["after_tail"]["move_sound"] == 1
-        );
-        assert_eq!(
-            i64::from(hull.move_sound.countdown()),
+            i64::from(sound.countdown()),
             row["after_tail"]["move_countdown"].as_i64().unwrap()
         );
         let rng = rng_state(&loaded.scenario_rng, &loaded.main_rng, &loaded.mapgen_rng);
@@ -625,6 +656,13 @@ fn retained_ship_skips_process_but_keeps_its_head_and_runs_sinking_ai() {
     );
     assert_eq!(position_world_coord(&hull.position).z, 203);
     assert_eq!((hull.position.rx(), hull.position.ry()), (113, 59));
-    assert_eq!(hull.body_frame_counter.get(), 0);
+    assert_eq!(
+        sim.substrate
+            .entities
+            .body_frame_counter(hull.stable_id())
+            .unwrap()
+            .get(),
+        0
+    );
     assert!(hull.sinking.sound_edge_seen());
 }

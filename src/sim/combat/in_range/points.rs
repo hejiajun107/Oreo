@@ -117,7 +117,8 @@ pub(crate) fn for_shot(
     let offsets = offsets(target, rules, interner)?;
     if let Some(terrain) = terrain {
         let cells = NativeCellQuery::canonical(terrain);
-        let src = fire_source_for_target(actor, target, weapon, &cells, (rules, interner))?;
+        let mut memo = RangeMemo::default();
+        let src = fire_source_for_target(actor, target, weapon, &cells, (rules, interner), &mut memo)?;
         return evaluate_range(
             actor,
             src,
@@ -128,6 +129,7 @@ pub(crate) fn for_shot(
             &cells,
             los,
             Some(entities),
+            &mut memo,
         )
         .1;
     }

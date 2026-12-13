@@ -32,6 +32,7 @@ pub(crate) use receiver::apply_ares_attach_effect_detonation;
 pub(crate) use receiver::destroy_ares_attach_effects;
 pub(crate) use receiver::limbo_ares_attach_effects;
 pub(crate) use receiver::reset_self_attach_effect_for_type_change;
+pub(crate) use receiver::temporal_hide_ares_attach_effect_anims;
 pub(crate) use receiver::update_ares_attach_effects;
 pub(crate) use receiver::validate_attached_stats_after_restore;
 use std::hash::{Hash, Hasher};
@@ -121,6 +122,18 @@ pub(super) struct AttachEffects {
     temporal_animations_hidden: bool,
     self_effect: SelfEffectState,
     rof_multiplier: NativeF64Bits,
+}
+
+impl AttachEffects {
+    /// Whether this entity holds neither active Ares attach effects nor a
+    /// pending self-effect whose type declares one, so `update_ares_attach_effects`
+    /// is a no-op.
+    #[inline]
+    pub(crate) fn is_idle(&self, object: &crate::rules::object_type::ObjectType) -> bool {
+        self.entries.is_empty()
+            && !(matches!(self.self_effect, SelfEffectState::Pending(_))
+                && object.self_attach_effect().is_some())
+    }
 }
 
 impl Default for AttachEffects {
@@ -1459,67 +1472,86 @@ mod receiver {
         }
     }
 
-    impl Simulation {
-        /// TemporalClass_UpdateA (1004BB60) removes flagged animations and
-        /// schedules the ordinary visibility pass to recreate them after release.
-        pub(crate) fn temporal_hide_ares_attach_effect_anims(
-            &mut self,
-            target: u64,
-            rules: &RuleSet,
-        ) {
-            let Some(victim) = self.substrate.entities.get(target) else {
-                return;
-            };
-            let attachments = &victim.seldom.ares.attach_effects;
-            if attachments.animations_hidden {
-                return;
+    /// TemporalClass_UpdateA (1004BB60) removes flagged animations and
+    /// schedules the ordinary visibility pass to recreate them after release.
+    pub(crate) fn temporal_hide_ares_attach_effect_anims(
+        object_placement_scope_depth: u32,
+        substrate: &mut ObjectSubstrate,
+        interner: &mut crate::sim::intern::StringInterner,
+        building_upgrade_art_names: &BuildingUpgradeArtNames,
+        terrain_objects: &mut TerrainObjectStore,
+        ore_growth_config: &OreGrowthConfig,
+        ore_growth_state: &mut OreGrowthState,
+        session: &ScenarioSession,
+        rng: &mut SimRng,
+        native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
+        fog: &mut FogState,
+        lifecycle_test_events: &mut LifecycleTestEvents,
+        sounds: &mut FrameChannel<SimSoundEvent>,
+        projectiles: &mut ProjectileStore,
+        waves: &mut WaveStore,
+        expiry_listeners: &mut ExpiryListeners,
+        resolved_terrain: &mut Option<ResolvedTerrainGrid>,
+        shared_cell_dummy: &SharedCellDummy,
+        overlay_grid: &mut Option<OverlayGrid>,
+        smudge_grid_slot: &mut Option<SmudgeGrid>,
+        dirty_cells: &mut DirtyCells,
+        power_states: &PowerStates,
+        alpha_shapes: &mut AlphaShapes,
+        target: u64,
+        rules: &RuleSet,
+    ) {
+        let Some(victim) = substrate.entities.get(target) else {
+            return;
+        };
+        let attachments = &victim.seldom.ares.attach_effects;
+        if attachments.animations_hidden {
+            return;
+        }
+        let len = attachments.entries.len();
+        let mut retired_anim = false;
+        for index in 0..len {
+            let hides_under_temporal = substrate
+                .entities
+                .get(target)
+                .and_then(|victim| victim.seldom.ares.attach_effects.entries.get(index))
+                .filter(|entry| entry.animation.is_some())
+                .and_then(|entry| entry.origin.settings(rules, interner))
+                .is_some_and(|settings| settings.temporal_hides_anim());
+            if hides_under_temporal {
+                retired_anim = true;
+                retire_attached_effect_anim(
+                    object_placement_scope_depth,
+                    substrate,
+                    interner,
+                    building_upgrade_art_names,
+                    terrain_objects,
+                    ore_growth_config,
+                    ore_growth_state,
+                    session,
+                    rng,
+                    native_unique_ids_slot,
+                    fog,
+                    lifecycle_test_events,
+                    sounds,
+                    projectiles,
+                    waves,
+                    expiry_listeners,
+                    resolved_terrain,
+                    shared_cell_dummy,
+                    overlay_grid,
+                    smudge_grid_slot,
+                    dirty_cells,
+                    power_states,
+                    alpha_shapes,
+                    target,
+                    index,
+                    rules,
+                );
             }
-            let len = attachments.entries.len();
-            let mut retired_anim = false;
-            for index in 0..len {
-                let hides_under_temporal = self
-                    .substrate
-                    .entities
-                    .get(target)
-                    .and_then(|victim| victim.seldom.ares.attach_effects.entries.get(index))
-                    .filter(|entry| entry.animation.is_some())
-                    .and_then(|entry| entry.origin.settings(rules, &self.interner))
-                    .is_some_and(|settings| settings.temporal_hides_anim());
-                if hides_under_temporal {
-                    retired_anim = true;
-                    retire_attached_effect_anim(
-                        self.object_placement_scope_depth(),
-                        &mut self.substrate,
-                        &mut self.interner,
-                        &self.building_upgrade_art_names,
-                        &mut self.terrain_objects,
-                        &self.ore_growth_config,
-                        &mut self.ore_growth_state,
-                        &self.session,
-                        &mut self.scenario_rng,
-                        &mut self.native_unique_ids,
-                        &mut self.fog,
-                        &mut self.lifecycle_test_events,
-                        &mut self.sound_events,
-                        &mut self.projectiles,
-                        &mut self.waves,
-                        &mut self.expiry_listeners,
-                        &mut self.map.resolved_terrain,
-                        &self.map.shared_cell_dummy,
-                        &mut self.map.overlay_grid,
-                        &mut self.map.smudge_grid,
-                        &mut self.dirty_cells,
-                        &self.power_states,
-                        &mut self.alpha_shapes,
-                        target,
-                        index,
-                        rules,
-                    );
-                }
-            }
-            if retired_anim && let Some(victim) = self.substrate.entities.get_mut(target) {
-                victim.seldom.ares.attach_effects.temporal_animations_hidden = true;
-            }
+        }
+        if retired_anim && let Some(victim) = substrate.entities.get_mut(target) {
+            victim.seldom.ares.attach_effects.temporal_animations_hidden = true;
         }
     }
 

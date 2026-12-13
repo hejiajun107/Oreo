@@ -39,7 +39,6 @@ use crate::sim::ext_modules::ModuleEvent;
 use crate::sim::house_diplomacy::HouseAlliances;
 use crate::sim::house_threat::spatial_threat_after_owner_change;
 use crate::sim::house_threat::spatial_threat_before_owner_change;
-#[cfg(feature = "phobos")]
 use crate::sim::house_tracking::phobos_tracking_change_owner;
 use crate::sim::intern::StringInterner;
 use crate::sim::movement::assign_null_destination;
@@ -78,10 +77,13 @@ impl Simulation {
 
 /// `HouseClass::IsControlledByHuman @ 0x0050B730` for `owner`'s house;
 /// false for an owner without one.
+#[inline]
 pub fn owner_is_human(session: &ScenarioSession, houses: &Houses, owner: InternedId) -> bool {
-    houses
-        .get(&owner)
-        .is_some_and(|house| house.is_controlled_by_human(session.rule_policy()))
+    let policy = session.rule_policy();
+    houses.any_human_controlled(policy)
+        && houses
+            .get(&owner)
+            .is_some_and(|house| house.is_controlled_by_human(policy))
 }
 
 /// `BuildingClass::OnConstructionComplete`'s self-heal grant
@@ -647,6 +649,18 @@ pub(crate) fn house_by_trigger_selector(
 }
 
 impl Simulation {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn house_added_to_game(&mut self, stable_id: u64, rules: &RuleSet) {
+        house_added_to_game(
+            &mut self.substrate.entities,
+            &self.interner,
+            &mut self.houses,
+            &mut self.power_states,
+            stable_id,
+            rules,
+        );
+    }
+
     pub(crate) fn change_owner_with_rules(
         &mut self,
         stable_id: u64,
@@ -1185,7 +1199,9 @@ impl Simulation {
         if let Some(house) = self.houses.get_mut(&new_owner) {
             house.economy_mut().add_score(cost);
         }
-        #[cfg(feature = "phobos")]
+        // `TechnoClass_Captured_UpdateTracking @ 0x7015C9`'s AutoDeath block
+        // (`Ext/House/Hooks.cpp:231-259`), before the tracking transfer.
+        self.check_auto_death_owner_change(stable_id, new_owner, rules);
         phobos_tracking_change_owner(
             &self.substrate.entities,
             &self.substrate.phobos_limbo_control,
@@ -1321,7 +1337,7 @@ impl Simulation {
             new_owner,
             rules,
         );
-        *self.ownership_changed_since_output = true;
+        self.ownership_changed_since_output = true;
         spatial_threat_after_owner_change(
             &mut self.substrate.entities,
             &self.interner,

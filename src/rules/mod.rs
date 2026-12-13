@@ -136,6 +136,13 @@ pub mod npatch_switch;
 pub mod invulnerability_rules;
 pub mod phobos_parallel_ai_queues;
 pub mod phobos_switch;
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_custom_wake_tests.rs"]
+mod phobos_custom_wake_tests;
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "phobos_wet_secondary_fire_tests.rs"]
+mod phobos_wet_secondary_fire_tests;
+
 #[cfg(all(test, tests_rules_o_z, feature = "phobos"))]
 #[path = "phobos_infantry_deploy_tests.rs"]
 mod phobos_infantry_deploy_tests;
@@ -148,7 +155,6 @@ pub mod phobos_airburst;
 pub mod phobos_fly_wobble;
 #[cfg(feature = "phobos")]
 pub mod phobos_pause_menu;
-#[cfg(feature = "phobos")]
 pub mod phobos_placement_preview;
 #[cfg(feature = "phobos")]
 pub mod phobos_crit;
@@ -158,9 +164,10 @@ pub mod phobos_power_plant_enhancer;
 pub mod phobos_selection_flash;
 #[cfg(feature = "phobos")]
 pub mod phobos_sw_sidebar;
-#[cfg(feature = "phobos")]
 pub mod phobos_warhead_anim;
 pub mod phobos_radiation;
+pub mod phobos_passenger_deletion;
+pub mod phobos_auto_death;
 pub mod phobos_shields;
 /// False in every build: `phobos` is no Cargo feature, so the unported Phobos
 /// code still behind `cfg(feature = "phobos")` is compiled by no build. Whether

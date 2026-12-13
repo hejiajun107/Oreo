@@ -213,6 +213,7 @@ impl RuleSet {
     }
 
     /// The immutable Overlay projection from this same processed Rules owner.
+    #[inline]
     pub fn overlay_registry(&self) -> &crate::rules::overlay_types::OverlayTypeRegistry {
         &self.overlay_registry
     }
@@ -228,26 +229,22 @@ impl RuleSet {
 
 impl RuleSet {
     /// Phobos `[InsigniaTypes]` catalog.
-    #[cfg(feature = "phobos")]
     pub fn insignia_types(&self) -> &crate::rules::insignia_type::InsigniaTypeCatalog {
         &self.insignia_types
     }
 
     /// Phobos `[General]`/`[AudioVisual]` insignia settings.
-    #[cfg(feature = "phobos")]
     pub fn phobos_draw_globals(&self) -> &crate::rules::insignia_type::PhobosDrawGlobals {
         &self.phobos_draw_globals
     }
 
     /// Phobos `[ShieldTypes]` entry by name (case-insensitive, first spelling
     /// retained). No entry in a build without the capability.
-    #[cfg(feature = "phobos")]
     pub fn shield_type(&self, name: &str) -> Option<&crate::rules::phobos_shields::ShieldType> {
         self.shield_types.entry(name)
     }
 
     /// Phobos shield globals (`[CombatDamage]`/`[AudioVisual]`).
-    #[cfg(feature = "phobos")]
     pub fn shield_globals(&self) -> &crate::rules::phobos_shields::ShieldGlobals {
         &self.shield_globals
     }
@@ -267,7 +264,6 @@ impl RuleSet {
     }
 
     /// Phobos `[DigitalDisplayTypes]` catalog.
-    #[cfg(feature = "phobos")]
     pub fn digital_display_types(
         &self,
     ) -> &crate::rules::digital_display::DigitalDisplayTypeCatalog {
@@ -294,7 +290,6 @@ impl RuleSet {
     }
 
     /// Phobos DigitalDisplay globals (`[AudioVisual]`).
-    #[cfg(feature = "phobos")]
     pub fn digital_display_globals(&self) -> &crate::rules::digital_display::DigitalDisplayGlobals {
         &self.digital_display_globals
     }
@@ -303,7 +298,6 @@ impl RuleSet {
     /// `DigitalDisplayTypes=` wins; unknown names are skipped; otherwise the
     /// category's `[AudioVisual]` default list applies. Yields catalog
     /// indices in list order without allocating.
-    #[cfg(feature = "phobos")]
     pub fn digital_display_indices<'a>(
         &'a self,
         object: &'a crate::rules::object_type::ObjectType,
@@ -333,7 +327,6 @@ impl RuleSet {
     }
 
     /// Phobos placement preview globals (`[AudioVisual]`).
-    #[cfg(feature = "phobos")]
     pub fn placement_preview_globals(
         &self,
     ) -> &crate::rules::phobos_placement_preview::PlacementPreviewGlobals {

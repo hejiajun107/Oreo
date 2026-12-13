@@ -386,13 +386,11 @@ pub struct WarheadType {
     /// when this is true. `None` falls back to
     /// [`crate::rules::ruleset::RuleSet::decloak_damaged_targets_for`]'s
     /// `[General] DecloakDamagedTargets` value.
-    #[cfg(feature = "phobos")]
     decloak_damaged_targets: Option<bool>,
     /// Phobos warhead shield overrides (`Shield.Penetrate`,
     /// `Shield.AffectTypes`, `Shield.Penetrate.Types`, absorb/pass and
     /// received-damage bounds). Phobos `WarheadTypeExt` reads them after the
     /// stock keys; a build without the capability carries only the defaults.
-    #[cfg(feature = "phobos")]
     pub shield: crate::rules::phobos_shields::ShieldWarheadRules,
     /// Phobos `WarheadTypeExt`'s `Crit.*` block, read in `LoadFromINI` order.
     #[cfg(feature = "phobos")]
@@ -426,7 +424,7 @@ pub struct WarheadType {
     pub apply_per_target_effects_on_detonate: Option<bool>,
     /// Phobos animation-list enhancement settings (`AnimList.*`,
     /// `SplashList.*`, `CreateAnimsOnZeroDamage`, `Conventional.IgnoreUnits`).
-    #[cfg(feature = "phobos")]
+    /// Read in every build; applied only while the Phobos switch is on.
     pub phobos_anim: crate::rules::phobos_warhead_anim::PhobosWarheadAnimRules,
 }
 
@@ -625,6 +623,7 @@ impl WarheadType {
 
     /// A warhead read the Ares way holds the retained Ares verses; a stock
     /// read leaves them `None` and uses the original WH+A0 array.
+    #[inline]
     pub fn interaction(&self, armor: ArmorId) -> ArmorInteraction {
         match &self.ares_verses {
             Some(verses) => verses.interaction(armor),
@@ -638,6 +637,7 @@ impl WarheadType {
     /// installed Ares75DDCC hook skips its native derivation and clears it;
     /// effective extension entries must never reintroduce that shortcut, so
     /// a warhead read the Ares way (it holds Ares verses) never uses it.
+    #[inline]
     pub fn uses_medium_wood_target_mask(&self) -> bool {
         self.ares_verses.is_none() && self.verses_f64[4] == 0.0 && self.verses_f64[6] == 0.0
     }
@@ -659,7 +659,6 @@ impl WarheadType {
 
     /// Phobos `DecloakDamagedTargets`: `Some` is the authored per-warhead
     /// value; `None` falls back to the `[General]` global.
-    #[cfg(feature = "phobos")]
     pub fn decloak_damaged_targets(&self) -> Option<bool> {
         self.decloak_damaged_targets
     }
@@ -803,10 +802,9 @@ impl WarheadType {
             }),
             #[cfg(feature = "phobos")]
             allow_damage_on_self: section.read_phobos_nullable_bool("AllowDamageOnSelf", None),
-            #[cfg(feature = "phobos")]
-            decloak_damaged_targets: section
-                .read_phobos_nullable_bool("DecloakDamagedTargets", None),
-            #[cfg(feature = "phobos")]
+            decloak_damaged_targets: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("DecloakDamagedTargets", None)
+            }),
             shield: crate::rules::phobos_shields::ShieldWarheadRules::from_section(section),
             #[cfg(feature = "phobos")]
             crit: crate::rules::phobos_crit::CritRules::from_section(section),
@@ -821,7 +819,6 @@ impl WarheadType {
             #[cfg(feature = "phobos")]
             apply_per_target_effects_on_detonate: section
                 .read_phobos_nullable_bool("ApplyPerTargetEffectsOnDetonate", None),
-            #[cfg(feature = "phobos")]
             phobos_anim: crate::rules::phobos_warhead_anim::PhobosWarheadAnimRules::from_section(
                 section,
             ),

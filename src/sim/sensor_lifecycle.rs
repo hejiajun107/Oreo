@@ -1667,14 +1667,11 @@ mod tests {
             .spawn_object_limbo_at_height("NAPSIS", "Soviet", 40, 40, 0, 0, &rules)
             .unwrap();
         let owner = sim.substrate.entities.get(id).unwrap().owner();
-        sim.substrate
-            .entities
-            .get_mut(id)
-            .unwrap()
-            .install_building_up(
-                crate::sim::building_construction::BuildingUp::completing_in_ticks(1, 0),
-                0,
-            );
+        sim.substrate.entities.install_building_up_for_test(
+            id,
+            crate::sim::building_construction::BuildingUp::completing_in_ticks(1, 0),
+            0,
+        );
         assert!(
             sim.reveal_constructed_object_at_height(
                 id,

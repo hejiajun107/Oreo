@@ -792,6 +792,21 @@ against this list.
   `interface_picture::find`, the cameo pictures, `TilePicture::load`, a
   model's sidecars).
 
+### Experimental SHP-style GLB rendering
+
+Set `OREO_MODEL_STYLE=shp` before starting the client. This process-wide
+preset keeps the GLB atlas at one texel per game pixel even on zoom. It
+lights model units with a fixed isometric key, then uses local depth and
+normal differences to darken seams when resolving the 2x supersampled
+atlas. The ordinary shadow path, team mask, unlit indices and world
+lighting still apply. If scratch space is unavailable, the base lighting
+and native resolution remain, without the extra seam pass.
+
+The preset only affects how models are drawn. It needs no reference SHP
+or palette file at runtime. Restart without the environment variable for
+the default GLB renderer. To compare, keep the model, camera, heading,
+owner colour and map light unchanged across runs.
+
 ## Verification
 
 ### Off: nothing declared (retail data), identical to `main`

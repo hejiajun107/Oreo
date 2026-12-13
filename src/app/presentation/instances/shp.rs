@@ -326,9 +326,11 @@ pub(crate) enum ShpDraw<'a> {
     /// The Unit a Carryall carries, which `AircraftClass::Draw_It` draws
     /// before the Carryall's own shadow and body (`0x0041461D..0x00414653`)
     /// at the Carryall's body point `carrier`: its pieces join the Carryall's
-    /// ([`super::units::unit_visitor`]).
+    /// ([`super::units::unit_visitor`]). It is lit at `light_at`, where a
+    /// smoothed Carryall is drawn (`None`: at its own points).
     Carried {
         carrier: [f32; 2],
+        light_at: Option<crate::sim::components::DriveCoord>,
         pieces: &'a mut Vec<ObjectPieceInstance>,
     },
 }
@@ -428,9 +430,11 @@ pub(crate) fn shp_visitor<'a>(
     let mut building_pieces = Vec::new();
     move |mut draw: ShpDraw<'_>, entity: &crate::app::presentation::frame::ObjectRecord| {
         let stable_id = entity.stable_id();
-        let carrier = match &draw {
-            ShpDraw::Carried { carrier, .. } => Some(*carrier),
-            ShpDraw::Member(_) => None,
+        let (carrier, carried_light_at) = match &draw {
+            ShpDraw::Carried {
+                carrier, light_at, ..
+            } => (Some(*carrier), *light_at),
+            ShpDraw::Member(_) => (None, None),
         };
         // Only a Unit is lifted (`Simulation::carryall_tote_target`).
         if carrier.is_some() && entity.category() != EntityCategory::Unit {
@@ -521,7 +525,18 @@ pub(crate) fn shp_visitor<'a>(
                 && DrawState::draws_disguise(entity, sim.session().binary_frame(), observer)
         });
         let type_name = if entity.category() == EntityCategory::Unit {
-            if entity.unit_deploying() {
+            // Phobos `UnitClass_Draw_It_KeepUnitVisible` (hook 0x73CF46):
+            // `DeployingAnim.KeepUnitVisible=yes` keeps the body drawn while
+            // the deployment animation plays; a deploying unit without an
+            // animation is always visible.
+            let keep_visible = rules.is_some_and(|rules| {
+                rules.phobos()
+                    && sim
+                        .interner()
+                        .object_type(entity.type_ref(), rules)
+                        .is_some_and(|object| object.deploying_anim_keep_unit_visible)
+            });
+            if entity.unit_deploying() && !keep_visible && entity.deploy_anim().is_some() {
                 return;
             }
             super::units::drawn_model_id(
@@ -605,7 +620,7 @@ pub(crate) fn shp_visitor<'a>(
                 entity,
                 local_owner_id,
                 sim.fog(),
-                ignore_visibility,
+                ignore_visibility || sim.viewer_is_defeated(local_owner_id),
                 sim.session().binary_frame(),
                 remap_row,
                 observer,
@@ -934,8 +949,20 @@ pub(crate) fn shp_visitor<'a>(
             }
         };
         let depth: f32 = base_depth;
-        let extra_light = crate::app::presentation::lighting::body_extra_light(
+        // A smoothed shape reads its light where it is drawn
+        // (`lighting::body_extra_light_at`), a carried one where its smoothed
+        // Carryall is: it has the Carryall's Location (AircraftClass::AI,
+        // SetLocation vt+0x1B4 at `0x004151AA`).
+        let drawn = placement
+            .as_ref()
+            .map(|placement| {
+                let [x, y, z] = placement.coord;
+                crate::sim::components::DriveCoord { x, y, z }
+            })
+            .or(carried_light_at);
+        let extra_light = crate::app::presentation::lighting::body_extra_light_at(
             entity,
+            drawn,
             &runtime.resources.rules,
             sim,
             cells.as_ref(),
@@ -945,8 +972,9 @@ pub(crate) fn shp_visitor<'a>(
         // does not change it: the active locomotor's head/null-current
         // projection (or Tube exit) owns this read. A Phobos Jumpjet
         // Infantry takes GetLevelIntensity's physical GetMapCoords Cell
-        // instead. Physical position still owns shroud, depth and the extra's
-        // side/ground/height queries.
+        // instead. Physical position still owns shroud, depth and the
+        // extra's side/ground/height queries; on a smoothed frame depth and
+        // those queries read the drawn point.
         let light_cell = match (entity.category(), entity.scene.radar.navigation_cell_words) {
             (EntityCategory::Infantry, Some((x, y)))
                 if !crate::app::presentation::lighting::phobos_jumpjet_level_light(
@@ -956,7 +984,7 @@ pub(crate) fn shp_visitor<'a>(
             {
                 (x as u16, y as u16)
             }
-            _ => (pos.rx(), pos.ry()),
+            _ => crate::app::presentation::lighting::body_light_cell((pos.rx(), pos.ry()), drawn),
         };
         let tint = shp_body_tint(input.lighting, light_cell, entity.category(), extra_light);
         // Asked only where it is used: a building's body takes its own
@@ -2106,24 +2134,31 @@ fn emit_building_turret_vxl(
         (&turret_key, turret_image, offsets[0]),
         (&barrel_key, barrel_image, offsets[1]),
     ) {
-        let Some((entry, source)) = super::units::cached_part_entry(
+        let Some(super::units::VoxelPartDraw {
+            entry,
+            source,
+            bit_blit,
+        }) = super::units::cached_part_entry(
             voxel_images,
             unit_atlas,
             depth_tested_images,
             drawer,
             image,
             key,
-        ) else {
+        )
+        else {
             continue;
         };
-        // 43DA80 submits the building draw point plus TurretAnimX/Y. A cache
-        // miss (706ED0) blits the 754510 crop at that point plus the rect
-        // origin (`0x007071CB..0x007071E2`); a hit (707480) draws what 6C89E0
-        // cached from the same origin and rows (`0x006C8A16..0x006C8A3C`,
-        // `0x007076A2..0x007076CE`). The atlas entry is that crop and origin.
         let tx = building_sx + anim_x as f32 + entry.offset_x + ox;
         let ty = building_sy + anim_y as f32 + entry.offset_y + oy;
-        // Building43DA80 -> Techno Draw0x2800: test Z, never write it.
+        let zshape_origin = entry
+            .native_draw_bounds
+            .map_or([0.0, 0.0], |[_, y, _, h]| {
+                [
+                    ((building_sy + anim_y as f32 + oy + 0.5).floor() as i32 + y) as f32,
+                    h as f32,
+                ]
+            });
         let policy = BlitPolicy::z_read(SpriteEncoding::Voxel);
         pieces.push(PlannedBuildingPieceInstance {
             kind: BuildingPieceKind::PoweredOrActiveOverlay,
@@ -2137,7 +2172,6 @@ fn emit_building_turret_vxl(
                 uv_size: entry.uv_size,
                 depth: building_depth,
                 tint,
-                // A voxel frame is a compressed one.
                 palette_light: palette_light.with_colour_word(if policy.ors_colour_word(true) {
                     colour_word
                 } else {
@@ -2145,10 +2179,13 @@ fn emit_building_turret_vxl(
                 }),
                 alpha: 1.0,
                 draw_state,
-                // VXL blit: gradient entry2, TurretAnimZAdjust as the class
-                // term, lift cancelled, no DrawSHP -2.
                 z_adjust: lifted_z_adjust(lift_px, anim_z_adjust),
-                z_gradient: pack_z_gradient(ZGradient::Vertical, false),
+                z_gradient: if bit_blit {
+                    crate::render::native_z::pack_voxel_z_gradient(ZGradient::Vertical, false)
+                } else {
+                    pack_z_gradient(ZGradient::Vertical, false)
+                },
+                zshape_origin,
                 ..Default::default()
             },
         });
@@ -3385,8 +3422,7 @@ mod tests {
             EntityCategory::Unit,
         );
         entity.body_facing = crate::sim::movement::FacingClass::new(0x4000, 0);
-        entity.set_native_stage_value(7);
-        let record = ObjectRecord::of_test(&entity);
+        let record = ObjectRecord::of_test_with_stage_value(&entity, 7);
         let art = IniFile::from_str("[LIMPET]\nVoxel=no\nFacings=8\n");
         let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
             &IniFile::from_str(

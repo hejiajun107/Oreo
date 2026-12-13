@@ -23,12 +23,12 @@ const VK_DELETE: u16 = 0x2e;
 /// Thread Stats Ctrl+Alt+G, Lock
 /// Cursor to Window Ctrl+Alt+L, Full Screen Alt+Enter, String Keys Ctrl+Alt+K,
 /// Edit Layout Ctrl+Alt+E, Super Weapon Building Timers Ctrl+Alt+T, Formation
-/// Line F, Formation Lock O, Ferry J, Guard Zone Ctrl+G,
+/// Line F, Formation Lock O, Move Together comma, Ferry J, Guard Zone Ctrl+G,
 /// Rotate Primary I, HD art Page Up, Relation Colours Alt+A and Team Colours
 /// Alt+T.
 /// Retail `KEYBOARDMD.INI` binds none of these keys but F, which is its
 /// Follow; [`HotkeyBindings::move_follow_off_formation_key`] moves that.
-const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 15] = [
+const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 16] = [
     (HotkeyCommand::PerformanceStats, CTRL_BIT | ALT_BIT | 0x46),
     (HotkeyCommand::ThreadStats, CTRL_BIT | ALT_BIT | 0x47),
     (HotkeyCommand::LockCursor, CTRL_BIT | ALT_BIT | 0x4c),
@@ -37,6 +37,7 @@ const VERA_DEFAULT_KEYS: [(HotkeyCommand, u16); 15] = [
     (HotkeyCommand::SuperweaponTimers, CTRL_BIT | ALT_BIT | 0x54),
     (HotkeyCommand::FormationLine, FORMATION_LINE_KEY),
     (HotkeyCommand::FormationLock, 0x4f),
+    (HotkeyCommand::MoveTogether, 0xbc),
     (HotkeyCommand::Ferry, 0x4a),
     (HotkeyCommand::GuardZone, CTRL_BIT | 0x47),
     (HotkeyCommand::RotatePrimary, 0x49),
@@ -131,6 +132,8 @@ pub(crate) enum HotkeyCommand {
     /// (`input::formation_lock`). In the `vera20k` keyboard category with
     /// the O default.
     FormationLock,
+    /// Hold while ordering a move to pace this group together.
+    MoveTogether,
     /// In a match: arm the ferry order's drop click for the selected
     /// transports (`input::ferry`). It comes with a default key like the
     /// five above.
@@ -549,6 +552,12 @@ impl HotkeyBindings {
             .copied()
         {
             return HotkeyResolution::Command(command);
+        }
+        // A block drag already holds Shift. Respect an explicit chord first.
+        if modifier_bits(modifiers) == SHIFT_BIT
+            && self.by_key.get(&virtual_key) == Some(&HotkeyCommand::MoveTogether)
+        {
+            return HotkeyResolution::Command(HotkeyCommand::MoveTogether);
         }
         // ProcessCommand55E079 opens Options only after both binding lookups
         // fail, including when A3 reload533D20 has removed the startup binding.
@@ -977,6 +986,44 @@ fn command_from_name(name: &str) -> Option<HotkeyCommand> {
 #[cfg(all(test, tests_app_input_d_z))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_together_has_a_separate_remappable_key() {
+        let key = HotkeyCommand::MoveTogether;
+        let defaults = HotkeyBindings::from_ini_bytes(None);
+        assert_eq!(defaults.command_at(0xbc), Some(key));
+        assert_eq!(
+            defaults.command_at(0x4f),
+            Some(HotkeyCommand::FormationLock)
+        );
+        let own = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nMoveTogether=190\n"));
+        assert_eq!(own.first_key(key), Some(190));
+        assert_ne!(own.command_at(0xbc), Some(key));
+        let off = HotkeyBindings::from_ini_bytes(Some(b"[Hotkey]\nMoveTogether=0\n"));
+        assert_eq!(off.first_key(key), None);
+    }
+
+    #[test]
+    fn move_together_accepts_block_drag_shift_unless_the_chord_is_bound() {
+        let mut keys = HotkeyBindings::from_ini_bytes(None);
+        let resolve = |keys: &HotkeyBindings| {
+            keys.resolve_event(
+                &character(","),
+                KeyLocation::Standard,
+                ModifiersState::SHIFT,
+            )
+        };
+        assert_eq!(
+            resolve(&keys),
+            HotkeyResolution::Command(HotkeyCommand::MoveTogether)
+        );
+        keys.assign(HotkeyCommand::StopObject, 0xbc | SHIFT_BIT)
+            .unwrap();
+        assert_eq!(
+            resolve(&keys),
+            HotkeyResolution::Command(HotkeyCommand::StopObject)
+        );
+    }
 
     fn native_keyboard_fixture() -> &'static serde_json::Value {
         crate::test_fixture::json("tools/storage_oracle/keyboard_bindings.json")

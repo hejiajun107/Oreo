@@ -11,12 +11,15 @@ import sys
 import tempfile
 
 
-def build(target, cargo_dir, profile_flag, package, binary):
+def build(target, cargo_dir, profile_flag):
+    package = binary = 'vera20k'
     # Encoded flags keep an absolute PGO path with spaces one rustc argument.
     # Cargo gives them precedence over target rustflags, including the static
     # Windows CRT that release.yml sets. Carry those flags into both passes.
     rustflags_key = 'CARGO_TARGET_' + target.upper().replace('-', '_') + '_RUSTFLAGS'
     flags = os.environ.get(rustflags_key, '').split() + [profile_flag]
+    if profile_flag.startswith("-Cprofile-generate="):
+        flags.append("--cfg=vera20k_pgo_train")
     command = ['cargo', 'build', '--locked', '--profile', 'shipping', '--target', target,
                '--target-dir', str(cargo_dir), '--no-default-features', '-p', package,
                '--bin', binary]
@@ -53,12 +56,8 @@ def main():
         bins = cargo_dir / target / 'shipping'
         game = bins / ('vera20k' + suffix)
         generate = f'-Cprofile-generate={raw}'
-        # Serialize the two fat-LTO links on the hosted runner. The game's
-        # package and feature selection is identical for generation and use.
-        build(target, cargo_dir, generate, 'vera20k', 'vera20k')
-        build(target, cargo_dir, generate, 'vera20k-core', 'sim-bench')
-        training = [sys.executable, '-m', 'tools.pgo_train', '--game', str(game),
-                    '--sim-bench', str(bins / ('sim-bench' + suffix))]
+        build(target, cargo_dir, generate)
+        training = [sys.executable, '-m', 'tools.pgo_train', '--game', str(game)]
         subprocess.run(training, check=True,
                        env={**os.environ, 'LLVM_PROFILE_FILE': str(raw / '%m-%p.profraw')})
 
@@ -72,7 +71,7 @@ def main():
         # Drop the instrumented binaries and rlibs before the final fat-LTO
         # pass to make room on hosted runners. Cargo can reuse the host tools.
         shutil.rmtree(cargo_dir / target)
-        build(target, cargo_dir, f'-Cprofile-use={merged}', 'vera20k', 'vera20k')
+        build(target, cargo_dir, f'-Cprofile-use={merged}')
         out = Path('dist/pgo-optimized')
         out.mkdir(parents=True, exist_ok=True)
         shipped = out / game.name

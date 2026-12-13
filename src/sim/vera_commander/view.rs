@@ -169,47 +169,126 @@ pub(crate) struct Seen {
 /// Current sight for a computer house, which has no client shroud plane.
 #[derive(Default)]
 pub(super) struct Sight {
-    sources: BTreeMap<(u16, u16), Vec<((u16, u16), i32)>>,
+    sources: Sources,
     satellite: bool,
     hostile_gaps: Vec<crate::sim::vision::GapGeneratorSource>,
 }
 
 impl Sight {
     pub(super) fn add_source(&mut self, cell: (u16, u16), radius: i32) {
-        self.sources
-            .entry((cell.0 / 16, cell.1 / 16))
-            .or_default()
-            .push((cell, radius));
+        self.sources.add(cell, radius);
+    }
+
+    pub(super) fn in_hostile_gap(&self, cell: (u16, u16)) -> bool {
+        self.hostile_gaps
+            .iter()
+            .any(|gap| gap.covers(i32::from(cell.0), i32::from(cell.1)))
     }
 
     pub(super) fn sees(&self, cell: (u16, u16)) -> bool {
-        if self.satellite
-            && !self
-                .hostile_gaps
-                .iter()
-                .any(|gap| gap.covers(i32::from(cell.0), i32::from(cell.1)))
-        {
-            return true;
+        (self.satellite && !self.in_hostile_gap(cell)) || self.sources.reach(cell)
+    }
+}
+
+/// Cells of the map that see as far as their radius, in buckets of
+/// [`Sources::BUCKET`] cells a side. A cell asks only the sources in its
+/// own bucket and the eight around it, so a source of a radius up to the
+/// bucket's side is never missed.
+///
+/// An inline 32x32-bucket bitmask (`active_buckets`, covering maps up to
+/// 512x512 cells) rejects out-of-sight cells in two instructions without
+/// touching the bucket vectors.
+struct Sources {
+    /// The sources in each bucket, in the order they came: `rows[by][bx]`,
+    /// each row as long as its furthest bucket with one.
+    rows: Vec<Vec<Vec<((u16, u16), i32)>>>,
+    /// Bit `(ny * 32 + nx)` is set whenever a source exists within 1 bucket of
+    /// `(nx, ny)` (for `nx < 32 && ny < 32`).
+    active_buckets: [u64; 16],
+    /// Set if any source landed with `bx >= 31 || by >= 31` (maps larger than
+    /// 496x496 cells), disabling the bitmask shortcut.
+    mask_overflow: bool,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            active_buckets: [0; 16],
+            mask_overflow: false,
         }
-        let (bx, by) = (i32::from(cell.0 / 16), i32::from(cell.1 / 16));
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let (x, y) = (bx + dx, by + dy);
-                if x < 0 || y < 0 {
-                    continue;
-                }
-                let Some(list) = self.sources.get(&(x as u16, y as u16)) else {
-                    continue;
-                };
-                if list
-                    .iter()
-                    .any(|&(source, sight)| distance_sq(source, cell) <= sight * sight)
-                {
-                    return true;
+    }
+}
+
+impl Sources {
+    const BUCKET: u16 = 16;
+    const MASK_SIDE: usize = 32;
+
+    fn add(&mut self, cell: (u16, u16), radius: i32) {
+        if radius < 0 {
+            return;
+        }
+        let (bx, by) = (
+            usize::from(cell.0 / Self::BUCKET),
+            usize::from(cell.1 / Self::BUCKET),
+        );
+        if self.rows.len() <= by {
+            self.rows.resize_with(by + 1, Vec::new);
+        }
+        let row = &mut self.rows[by];
+        if row.len() <= bx {
+            row.resize_with(bx + 1, Vec::new);
+        }
+        let bucket = &mut row[bx];
+        // Deduplicate sources sharing an exact cell (e.g. stacked units or
+        // garrisoned structures), keeping the widest sight radius.
+        if let Some(existing) = bucket.iter_mut().find(|(c, _)| *c == cell) {
+            if radius > existing.1 {
+                existing.1 = radius;
+            }
+            return;
+        }
+        bucket.push((cell, radius));
+        if bx + 1 >= Self::MASK_SIDE || by + 1 >= Self::MASK_SIDE {
+            self.mask_overflow = true;
+        } else {
+            for ny in by.saturating_sub(1)..=(by + 1) {
+                for nx in bx.saturating_sub(1)..=(bx + 1) {
+                    let bit = ny * Self::MASK_SIDE + nx;
+                    self.active_buckets[bit / 64] |= 1u64 << (bit % 64);
                 }
             }
         }
-        false
+    }
+
+    /// Whether a source in `cell`'s bucket or one beside it has `cell`
+    /// within its radius.
+    #[inline]
+    fn reach(&self, cell: (u16, u16)) -> bool {
+        let (bx, by) = (
+            usize::from(cell.0 / Self::BUCKET),
+            usize::from(cell.1 / Self::BUCKET),
+        );
+        if !self.mask_overflow {
+            if bx >= Self::MASK_SIDE || by >= Self::MASK_SIDE {
+                return false;
+            }
+            let bit = by * Self::MASK_SIDE + bx;
+            if self.active_buckets[bit / 64] & (1u64 << (bit % 64)) == 0 {
+                return false;
+            }
+        }
+        self.rows
+            .iter()
+            .take(by + 2)
+            .skip(by.saturating_sub(1))
+            .any(|row| {
+                row.iter()
+                    .take(bx + 2)
+                    .skip(bx.saturating_sub(1))
+                    .flatten()
+                    .any(|&(source, radius)| distance_sq(source, cell) <= radius * radius)
+            })
     }
 }
 
@@ -249,8 +328,8 @@ impl View {
         owner: InternedId,
         garrisons: bool,
     ) -> Option<Self> {
-        let interner = &*sim.interner;
-        let houses = &*sim.houses;
+        let interner = &sim.interner;
+        let houses = &sim.houses;
         let house = houses.get(&owner)?;
         let enemies: Vec<InternedId> = houses
             .iter()
@@ -285,13 +364,28 @@ impl View {
         } else {
             None
         };
-        for entity in sim.substrate.entities.values() {
-            if !entity.is_alive() || entity.in_limbo() {
-                continue;
-            }
-            let Some(profile) = profiles.get(entity.type_ref()) else {
-                continue;
-            };
+        // Read visibility in slot order. Keep gap sources even when the
+        // viewer cannot see the structure, and leave bridge and height
+        // queries on the caller. Small stores run inline.
+        let session = &sim.session;
+        let fog = &sim.fog;
+        let alliances = &sim.house_alliances;
+        let candidates = sim.substrate.entities.par_filter_map_of_owners(
+            |_| true,
+            |_, entity| {
+                if !entity.is_alive() || entity.in_limbo() {
+                    return None;
+                }
+                let profile = profiles.get(entity.type_ref())?;
+                let visible = entity.owner() == owner
+                    || (crate::sim::world::object_visible_on_known_cell(
+                        interner, session, fog, alliances, entity, rules, owner,
+                    ) && !entity.is_disguised_to(owner, Some(fog), Some(alliances), interner));
+                (visible || (satellite && entity.category() == EntityCategory::Structure))
+                    .then_some((entity, profile, visible))
+            },
+        );
+        for (entity, profile, visible) in candidates {
             let cell = (entity.position.rx(), entity.position.ry());
             let hp = entity.health.current();
             // Who fires out of a building it occupies, by type.
@@ -374,20 +468,7 @@ impl View {
                 {
                     hostile_gaps.push(gap);
                 }
-                if !crate::sim::world::object_visible_on_known_cell(
-                    interner,
-                    &sim.session,
-                    &sim.fog,
-                    &sim.house_alliances,
-                    entity,
-                    rules,
-                    owner,
-                ) || entity.is_disguised_to(
-                    owner,
-                    Some(&sim.fog),
-                    Some(&sim.house_alliances),
-                    interner,
-                ) {
+                if !visible {
                     continue;
                 }
                 if profile.capturable_tech
@@ -582,6 +663,10 @@ impl View {
             ..
         } = memory;
         let cost = |type_id: InternedId| i64::from(profiles.get(type_id).map_or(0, |p| p.cost));
+        // Oreo checks remembered deaths per commander, not in a global
+        // death callback. Index the commander's witnesses once on the first
+        // miss, retaining the original five-cell cap and no satellite sight.
+        let mut witnesses = None;
         objects.retain(|&id, object| {
             if !enemies.contains(&object.owner) {
                 if object.building {
@@ -594,10 +679,16 @@ impl View {
             }
             // Its cell well in sight and it not seen there: a building is
             // gone. Keep a missing mobile unit as a last sighting.
-            let in_sight = own.iter().any(|source| {
-                let reach = profiles.get(source.type_id).map_or(1, |p| p.sight).min(5);
-                distance_sq(source.cell, object.cell) <= reach * reach
-            });
+            let in_sight = witnesses
+                .get_or_insert_with(|| {
+                    let mut sources = Sources::default();
+                    for source in own {
+                        let reach = profiles.get(source.type_id).map_or(1, |p| p.sight).min(5);
+                        sources.add(source.cell, reach);
+                    }
+                    sources
+                })
+                .reach(object.cell);
             if object.building {
                 if in_sight {
                     forgotten.push((object.type_id, object.cell));

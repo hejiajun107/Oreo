@@ -1800,7 +1800,7 @@ pub fn add_garrison_occupant(
 
 /// Gunner caller dispatch to UnitClass +4D4 (746420). Temporal ownership
 /// moves first; its mode7 step precedes the final passenger IFVMode selector.
-fn receive_gunner(
+pub(crate) fn receive_gunner(
     interner: &StringInterner,
     session: &ScenarioSession,
     scenario_rng: &mut SimRng,
@@ -2567,9 +2567,7 @@ ConditionYellow=50%
             assert!(
                 sim.substrate
                     .entities
-                    .get(stable_id)
-                    .unwrap()
-                    .cached_spatial_threat()
+                    .cached_spatial_threat(stable_id)
                     .is_some(),
                 "admitted fixture Unlimbo publishes Techno+508"
             );
@@ -2627,9 +2625,7 @@ ConditionYellow=50%
             assert!(
                 sim.substrate
                     .entities
-                    .get(stable_id)
-                    .unwrap()
-                    .cached_spatial_threat()
+                    .cached_spatial_threat(stable_id)
                     .is_some(),
                 "admitted fixture Unlimbo publishes Techno+508"
             );

@@ -229,6 +229,12 @@ impl InfantryPips {
 pub(crate) struct InfantryArt {
     crawls: bool,
     discharge_frames: [i32; 4],
+    /// Phobos `InfantryTypeExt::SecondaryFireSequenceLandOnly`: the ART key
+    /// `InfantryTypeClass::ReadINI` reads from the same Image section, kept as
+    /// the nullable it is so an absent key defers to `[General]` and a later
+    /// pass without it keeps what an earlier pass read.
+    #[serde(default)]
+    secondary_fire_sequence_land_only: Option<bool>,
 }
 
 impl Default for InfantryArt {
@@ -236,6 +242,7 @@ impl Default for InfantryArt {
         Self {
             crawls: true,
             discharge_frames: [0; 4],
+            secondary_fire_sequence_land_only: None,
         }
     }
 }
@@ -245,6 +252,12 @@ impl InfantryArt {
     pub(crate) fn read_pass(&mut self, section: &IniSection) {
         self.crawls = section.read_bool("Crawls", self.crawls);
         crate::rules::art_data::read_infantry_discharge_frames(section, &mut self.discharge_frames);
+        self.secondary_fire_sequence_land_only = crate::rules::phobos_switch::phobos_read(|| {
+            section.read_phobos_nullable_bool(
+                "SecondaryFireSequenceLandOnly",
+                self.secondary_fire_sequence_land_only,
+            )
+        });
     }
 }
 
@@ -444,7 +457,6 @@ impl Default for BuildingHiddenOccupancyProfile {
 /// animation and its frame count. `Anims=` drops a token the `AnimType` array
 /// does not hold, so a longer `Tiberiums=` list shifts onto the wrong entry —
 /// Phobos' own alignment, preserved here.
-#[cfg(feature = "phobos")]
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhobosOreGathering {
     /// `OreGathering.Anims=`: the resolved `AnimType` section names.
@@ -581,6 +593,11 @@ pub struct ObjectType {
     /// takes `Random__Next() % count` from it, exactly as it does for
     /// `Explosion=` — one draw each, explosion first.
     pub destroy_anims: Vec<String>,
+    /// Phobos `DestroyAnim.Random=` (`Nullable<bool>`,
+    /// `Ext/TechnoType/Body.cpp:878`): the TechnoType override for the
+    /// `[General]` random pick; `None` follows
+    /// `PhobosGlobals::destroy_anim_random`.
+    pub phobos_destroy_anim_random: Option<bool>,
     /// `Trainable=` (TechnoType `+0xC8E`) — whether this object can gain
     /// veterancy from its kills.
     ///
@@ -658,13 +675,41 @@ pub struct ObjectType {
     /// Phobos `TechnoTypeExt::ShieldType` (`ShieldType=`): the bound
     /// `[ShieldTypes]` entry, or `None` for an absent/`none` key. Retained as
     /// the authored name; the Rules catalog resolves it at use.
-    #[cfg(feature = "phobos")]
     shield_type: Option<String>,
     /// Phobos `TechnoTypeExt::DigitalDisplayTypes` (`DigitalDisplayTypes=`):
     /// authored `[DigitalDisplayTypes]` names in list order. Empty means the
     /// techno uses its category's `[AudioVisual]` default list.
-    #[cfg(feature = "phobos")]
     digital_display_types: Vec<String>,
+    /// Phobos `TechnoTypeExt::MakesWake` (`MakesWake=`): `None` follows the
+    /// `[AudioVisual]` switch for the active locomotor.
+    makes_wake: Option<bool>,
+    /// Phobos `TechnoTypeExt::Wake` (`Wake=`): `None` follows
+    /// `[General] Wake`.
+    wake: Option<String>,
+    /// Phobos `TechnoTypeExt::Wake_Grapple` (`Wake.Grapple=`): `None`
+    /// follows `[General] Wake.Grapple`, then this type's `Wake`.
+    wake_grapple: Option<String>,
+    /// Phobos `TechnoTypeExt::Wake_Sinking` (`Wake.Sinking=`): `None`
+    /// follows `[General] Wake.Sinking`, then this type's `Wake`.
+    wake_sinking: Option<String>,
+    /// Phobos `PassengerDeletion.*` (`Ext/TechnoType/Body.cpp:1389-1399`);
+    /// `None` when the merged section configures no positive rate.
+    phobos_passenger_deletion:
+        Option<crate::rules::phobos_passenger_deletion::PassengerDeletionSettings>,
+    /// Phobos `AutoDeath.*` (`Ext/TechnoType/Body.cpp:817-836`); `Behavior=`
+    /// absent disables the mechanism.
+    phobos_auto_death: crate::rules::phobos_auto_death::AutoDeathTypeSettings,
+    /// Phobos `TechnoTypeExt::HealthBar_Permanent` (`HealthBar.Permanent=`):
+    /// keep this type's health bar/display admission on while idle.
+    health_bar_permanent: bool,
+    /// Phobos `HealthBar.Hide=`: draw no health bar, pips or shield bar.
+    health_bar_hide: bool,
+    /// Phobos `HealthBar.HidePips=`: hide a building's health pips, keeping
+    /// the bracket, shield bar and pip scale.
+    health_bar_hide_pips: bool,
+    /// Phobos `HealthBar.Permanent.PipScale=`: keep the pip scale and group
+    /// number on a permanent bar while idle.
+    health_bar_permanent_pip_scale: bool,
     /// Phobos `AttachEffect.AttachTypes`: authored `[AttachEffectTypes]`
     /// names, in list order.
     #[cfg(feature = "phobos")]
@@ -683,11 +728,9 @@ pub struct ObjectType {
     #[cfg(feature = "phobos")]
     attach_effect_recreation_delays: Vec<i32>,
     /// Phobos `TechnoTypeExt::DigitalDisplay_Disable`.
-    #[cfg(feature = "phobos")]
     digital_display_disable: bool,
     /// Phobos `TechnoTypeExt::DigitalDisplay_Health_FakeAtDisguise`; `None`
     /// inherits `[AudioVisual] DigitalDisplay.Health.FakeAtDisguise`.
-    #[cfg(feature = "phobos")]
     digital_display_health_fake_at_disguise: Option<bool>,
     /// Phobos `TechnoTypeExt::OpenTopped_UseTransportRangeModifiers`
     /// (`OpenTopped.UseTransportRangeModifiers=`); `None` inherits
@@ -698,27 +741,20 @@ pub struct ObjectType {
     /// Phobos `BuildingTypeExt::PlacementPreview` (`PlacementPreview=`),
     /// default true. The preview also needs the rules global and the client
     /// switch.
-    #[cfg(feature = "phobos")]
     placement_preview: bool,
     /// `PlacementPreview.Shape=` (a `TheaterSpecificSHP` name). `None` uses
     /// the buildup's last frame or the body's first frame.
-    #[cfg(feature = "phobos")]
     placement_preview_shape: Option<String>,
     /// `PlacementPreview.ShapeFrame=`, `None` keeps the image's default frame.
-    #[cfg(feature = "phobos")]
     placement_preview_shape_frame: Option<i32>,
     /// `PlacementPreview.Offset=` in leptons, default `0,-15,1`.
-    #[cfg(feature = "phobos")]
     placement_preview_offset: [i32; 3],
     /// `PlacementPreview.Remap=`, default true.
-    #[cfg(feature = "phobos")]
     placement_preview_remap: bool,
     /// `PlacementPreview.Palette=`, used when `Remap=no`; unset uses the
     /// theater unit palette.
-    #[cfg(feature = "phobos")]
     placement_preview_palette: Option<String>,
     /// `PlacementPreview.Translucency=`, unset inherits the rules global.
-    #[cfg(feature = "phobos")]
     placement_preview_translucency: Option<crate::rules::phobos_placement_preview::Translucency>,
     /// Canonical Speed percent,0..100 (0 is immobile). TechnoType
     /// ReadINI71464A retains the prior value for -1 across rules passes.
@@ -930,16 +966,14 @@ pub struct ObjectType {
     /// Phobos `TechnoTypeExt` insignia block (`Insignia*`, `InsigniaType*`,
     /// `Insignia.ShowEnemy`), accumulated over every reached Rules pass by
     /// the ordered TechnoType reader.
-    #[cfg(feature = "phobos")]
     pub phobos_insignia: crate::rules::insignia_type::PhobosInsignia,
     /// Ares `TechnoTypeExt` insignia keys (`Insignia*`, `InsigniaFrame*`,
     /// `Insignia.ShowEnemy`), accumulated like the Phobos block above.
     pub ares_insignia: crate::rules::insignia_type::AresInsignia,
     /// Phobos `Passengers.BySize` (`Valueable<bool>`, default yes): the
     /// passenger-count key `DrawInsignia` indexes `Insignia.PassengersN`
-    /// with. Quick boarding shares the runtime `Passengers.BySize` value
-    /// with Ares instead of depending on this legacy feature's field.
-    #[cfg(feature = "phobos")]
+    /// with. Its other consumer, the NoQueueUpToEnter admission rewrite, is
+    /// not ported.
     pub phobos_passengers_by_size: bool,
     /// Phobos `TechnoTypeExt` Iron Curtain / Force Shield overrides
     /// (`IronCurtain.*`, `ForceShield.*`).
@@ -1414,7 +1448,6 @@ pub struct ObjectType {
     additional_super_weapons: Vec<String>,
     /// Phobos `UnitTypeExt`'s three `OreGathering.*` lists, retained per
     /// VehicleType and read by the harvester's gather overlay.
-    #[cfg(feature = "phobos")]
     ore_gathering: PhobosOreGathering,
     /// `NukeSilo=` (BuildingType `+0x16BA`, ReadBool at `0x00460A45`,
     /// constructor clear at `0x0045E127`): `SuperClass::Launch @ 0x006CC390`
@@ -1544,6 +1577,26 @@ pub struct ObjectType {
     /// UnloadingClass. Empty/missing retains the prior pointer. AnimType
     /// FindOrAllocate428B80 owns registration, before the InitialAmmo read.
     pub deploying_anim: Option<String>,
+    /// Phobos `[VehicleType] DeployingAnims=`: directional deployment
+    /// animations in place of the single `DeployingAnim=`. A present key
+    /// replaces the whole list.
+    pub deploying_anims: Vec<String>,
+    /// Phobos `[VehicleType] DeployingAnim.KeepUnitVisible=`; default no.
+    pub deploying_anim_keep_unit_visible: bool,
+    /// Phobos `[VehicleType] DeployingAnim.ReverseForUndeploy=`; default yes.
+    pub deploying_anim_reverse_for_undeploy: bool,
+    /// Phobos `[VehicleType] DeployingAnim.UseUnitDrawer=`; default yes.
+    pub deploying_anim_use_unit_drawer: bool,
+    /// Phobos `[VehicleType] DeployingAnim.AllowAnyDirection=`: the deploying
+    /// animation imposes no facing restriction on ground units.
+    pub deploying_anim_allow_any_direction: bool,
+    /// Phobos `[VehicleType] DeployDir=` (`0..7`, or `-1` to disable the
+    /// restriction). `None` keeps the per-type default rule.
+    pub deploy_dir: Option<i32>,
+    /// Phobos `[VehicleType] IsSimpleDeployer.ConsiderPathfinding=`.
+    pub is_simple_deployer_consider_pathfinding: bool,
+    /// Phobos `IsSimpleDeployer.DisallowedLandTypes=`: bit `1 << LandType`.
+    pub is_simple_deployer_disallowed_land_types: Option<u16>,
     /// Shared TechnoType+684 count limit; -1 is unlimited. Aircraft use
     /// their release/dock owners; Unit Reload and Building refill read it live.
     pub ammo: i32,
@@ -1585,10 +1638,11 @@ pub struct ObjectType {
     /// a *parent* it shortens the per-launch delay from 20 to 9 frames. No stock
     /// YR parent sets it, so the 9-frame branch is unreachable in stock play.
     pub missile_spawn: bool,
-    /// `NoSpawnAlt=yes` — swap to the `<TYPE>WO` art while the pool is empty.
-    /// Holds that art's name, built once from the section name; `None` for
-    /// `NoSpawnAlt=no`.
-    no_spawn_alt_model: Option<String>,
+    /// `NoSpawnAlt=yes` — swap to the `<Image>WO` art while the pool is empty.
+    /// The name is not stored here: the `WO` model is named from the type's
+    /// voxel image (`voxel_frame_catalog::no_spawn_alt_variant_id`), and
+    /// `Image=` is read after this constructor (`object_image::read_input`).
+    no_spawn_alt: bool,
 
     // -- Slave Miner / economy fields --
     /// Infantry type enslaved/spawned by this unit (Enslaves= in rules.ini, YR only).
@@ -1619,9 +1673,12 @@ pub struct ObjectType {
     /// `Crawls=` from ARTMD (InfantryTypeClass `+0xEBD`), the last reached
     /// pass's read ([`InfantryArt`]). Gates Down and the prone speed.
     pub crawls: bool,
+    /// Phobos `InfantryTypeExt::SecondaryFireSequenceLandOnly`: the ART key of
+    /// the Image section ([`InfantryArt`]). Unset defers to the `[General]`
+    /// value, which defaults true.
+    pub(crate) secondary_fire_sequence_land_only: Option<bool>,
     /// Phobos `InfantryTypeExt::ProneSpeed`: the prone movement multiplier for
     /// this type. Unset defers to the `[General]` value `Crawls=` selects.
-    #[cfg(feature = "phobos")]
     pub(crate) prone_speed: Option<f64>,
     /// InfantryType+E40 signed primary standing frame, art.ini `FireUp=`.
     /// ART ReadInt5246D6 retains this field independently; constructor0.
@@ -2203,6 +2260,37 @@ pub struct ObjectType {
     /// ReadInt714179..714198 uses the retained field as its default.
     pip_wrap: i32,
 
+    /// Phobos `TechnoTypeExt::AmmoPipFrame=` — PIPS2 frame for a filled
+    /// ammo slot (default 13).
+    ammo_pip_frame: i32,
+    /// Phobos `TechnoTypeExt::EmptyAmmoPipFrame=` — PIPS2 frame for an
+    /// empty ammo slot; negative draws no empty slots (default -1).
+    empty_ammo_pip_frame: i32,
+    /// Phobos `TechnoTypeExt::AmmoPipWrapStartFrame=` — the first wrapped
+    /// ammo frame (default 14).
+    ammo_pip_wrap_start_frame: i32,
+    /// Phobos `TechnoTypeExt::AmmoPipSize=` — a per-slot `(X, Y)` step
+    /// override for ammo pips; `None` uses `[AudioVisual] Pips.Ammo.*Size`.
+    ammo_pip_size: Option<[i32; 2]>,
+    /// Phobos `TechnoTypeExt::AmmoPipOffset=` — the ammo row's `(X, Y)`
+    /// shift from its native anchor (default `0,0`).
+    ammo_pip_offset: [i32; 2],
+    /// Phobos `TechnoTypeExt::ShowSpawnsPips=` — whether the spawn row draws
+    /// independently of PipScale (default true).
+    show_spawns_pips: bool,
+    /// Phobos `TechnoTypeExt::SpawnsPipFrame=` — PIPS frame for a filled
+    /// spawn slot (default 1).
+    spawns_pip_frame: i32,
+    /// Phobos `TechnoTypeExt::EmptySpawnsPipFrame=` — PIPS frame for an
+    /// empty spawn slot (default 0).
+    empty_spawns_pip_frame: i32,
+    /// Phobos `TechnoTypeExt::SpawnsPipSize=` — per-slot step override for
+    /// the spawn row; `None` uses `[AudioVisual] Pips.Generic.*Size`.
+    spawns_pip_size: Option<[i32; 2]>,
+    /// Phobos `TechnoTypeExt::SpawnsPipOffset=` — the spawn row's `(X, Y)`
+    /// shift from its native anchor (default `0,0`).
+    spawns_pip_offset: [i32; 2],
+
     /// Whether this building absorbs infantry (Yuri Bio Reactor).
     /// Parsed from `InfantryAbsorb=yes` in rules.ini.
     pub infantry_absorb: bool,
@@ -2546,6 +2634,13 @@ pub struct ObjectType {
     /// frame (`UpdateAnimation @ 0x00450CBD`). Derived from the installed ART:
     /// `RuleSet` projects it whenever it installs one; no ART answers false.
     silo_damage: bool,
+
+    /// Phobos ART `Refinery.UseNormalActiveAnim=`: a refinery opens with the
+    /// ordinary active-anim slots and keeps them as storage changes, instead
+    /// of the storage-tier slot the original picks (`0x445FE4`, `0x450DAA`).
+    /// Derived from the installed ART like [`Self::silo_damage`]; the caller
+    /// gates it on `RuleSet::phobos()`.
+    refinery_use_normal_active_anim: bool,
 
     /// Last nonempty Palette request from the reached TechnoType ReadINI
     /// passes. This is binding metadata, not proof that its asset loaded:

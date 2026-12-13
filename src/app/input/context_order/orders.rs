@@ -592,6 +592,37 @@ fn emit_entity_order_voice(
     match_state.match_audio.sound_events.push(event);
 }
 
+/// Keep the actor and destination selected by each ordinary receiver.
+/// A group number identifies the click. No vehicle has to stay in front.
+pub(super) fn coordinate_moves(
+    input: &mut crate::app::input::state::MatchInputState,
+    orders: &mut [CommandEnvelope],
+    feedback: &[CommandEnvelope],
+    eligible: impl Fn(u64) -> bool,
+) -> bool {
+    use crate::sim::command::MoveTogetherRecord;
+    let mut members = feedback.iter().filter(
+        |order| matches!(order.payload, Command::Move { entity_id, .. } if eligible(entity_id)),
+    );
+    if members.nth(1).is_none() {
+        return false;
+    }
+    let group = input.next_move_group();
+    // Same-click moves must stay contiguous for destination spreading.
+    // The simulation admits only eligible members to pacing.
+    let mut changed = false;
+    for (order, known) in orders.iter_mut().zip(feedback) {
+        if matches!(known.payload, Command::Move { .. })
+            && let Command::SynchronizedRecord { record } = &mut order.payload
+            && let Some(next) = MoveTogetherRecord::from_move(record, group)
+        {
+            *record = next;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Commit a resolved context dispatch: one voice line, the queue, then its timer.
 ///
 /// Every exit from order resolution goes through here so the single-speaker rule
@@ -667,7 +698,7 @@ pub(super) fn finish_order(
     } else {
         // The local acknowledgement reads the resolved input order before
         // encoding. Only the native record enters the gameplay queue.
-        let (encoded, feedback): (Vec<_>, Vec<_>) =
+        let (mut encoded, feedback): (Vec<_>, Vec<_>) =
             if let Some(sim) = match_state.sim_runtime.runtime().map(|rt| &rt.simulation) {
                 queued
                     .into_iter()
@@ -682,6 +713,17 @@ pub(super) fn finish_order(
             } else {
                 (queued.clone(), queued)
             };
+        let together = match_state.input.move_together_held()
+            && sim.is_some_and(|sim| {
+                use crate::rules::locomotor_type::LocomotorKind;
+                coordinate_moves(&mut match_state.input, &mut encoded, &feedback, |id| {
+                    sim.entities().get(id).is_some_and(|actor| {
+                        actor.locomotor.as_ref().is_some_and(|l| {
+                            matches!(l.active_kind(), LocomotorKind::Drive | LocomotorKind::Walk)
+                        })
+                    })
+                })
+            });
         let mut accepted = true;
         if !encoded.is_empty() {
             if let Some(sim) = match_state
@@ -698,6 +740,12 @@ pub(super) fn finish_order(
                     &mut match_state.input,
                     &feedback,
                 );
+                if together {
+                    super::super::messages::post_move_together(
+                        platform, renderer, diag, frontend, match_state, rules_source,
+                        shell_rules, strings, sounds, settings,
+                    );
+                }
                 if let Some(speaker_id) = speaker_id {
                     emit_resolved_order_voice(match_state, speaker_id, &feedback);
                 }

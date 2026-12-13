@@ -33,6 +33,13 @@ pub struct TrackProgress {
 }
 
 impl TrackProgress {
+    /// The movement loop advances once before consuming the joining point.
+    pub(super) fn install_chain_entry(&mut self, turn_index: i32, entry_index: u16) {
+        self.turn_index = turn_index;
+        self.cursor = i32::from(entry_index) - 1;
+        self.reversed = false;
+    }
+
     /// A fixture's progress.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) const fn for_test(

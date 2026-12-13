@@ -550,7 +550,6 @@ impl ProcessedRulesLayers {
     }
 
     /// Phobos insignia state after every reached TechnoType ReadINI pass.
-    #[cfg(feature = "phobos")]
     pub(crate) fn techno_insignia_states(
         &self,
     ) -> impl Iterator<
@@ -879,7 +878,6 @@ impl ProcessedRulesLayers {
     }
 
     /// Phobos `UnitTypeExt`'s `OreGathering.*` vectors, one per VehicleType.
-    #[cfg(feature = "phobos")]
     pub(crate) fn ore_gathering_states(
         &self,
     ) -> impl Iterator<Item = (&str, &crate::rules::object_type::PhobosOreGathering)> {

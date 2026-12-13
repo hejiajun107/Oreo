@@ -8,8 +8,9 @@
 mod authored_health;
 mod construction;
 mod wall_unlimbo;
+pub use construction::TypeFacts;
 pub(in crate::sim) use construction::TypeProjectionWrite;
-pub(crate) use construction::{CrushableFacts, MoverFacts, TypeFacts};
+pub(crate) use construction::{CrushableFacts, MoverFacts};
 
 use crate::sim::house_tracking::HouseTracking;
 use crate::sim::world::FrameEffects;
@@ -46,9 +47,7 @@ use crate::sim::game_entity::copy_ares_emp_to_undeployed;
 use crate::sim::game_entity::{GameEntity, GeneratedTechnoInit, TechnoConstructorInit};
 use crate::sim::house_diplomacy::HouseAlliances;
 use crate::sim::house_diplomacy::computer_paranoid;
-#[cfg(feature = "phobos")]
 use crate::sim::house_tracking::begin_phobos_map_objects;
-#[cfg(feature = "phobos")]
 use crate::sim::house_tracking::finish_phobos_map_objects;
 use crate::sim::houses::Houses;
 use crate::sim::intern::StringInterner;
@@ -507,8 +506,11 @@ impl Simulation {
         // PostMapInit68691C clears that context for starting-unit callbacks,
         // which use the separate runtime spawn path. This projection retains
         // the same admission context through all constructor/Unlimbo callbacks.
-        #[cfg(feature = "phobos")]
-        begin_phobos_map_objects(&mut self.substrate.phobos_limbo_control, &mut self.houses);
+        begin_phobos_map_objects(
+            &mut self.substrate.phobos_limbo_control,
+            &mut self.houses,
+            rules.phobos(),
+        );
         let bracket = self.object_placement_scope.open();
         let result = 'placement: {
             let mut count: u32 = 0;
@@ -937,11 +939,11 @@ impl Simulation {
             Ok(count)
         };
         self.object_placement_scope.close(bracket);
-        #[cfg(feature = "phobos")]
         finish_phobos_map_objects(
             &self.substrate.entities,
             &mut self.substrate.phobos_limbo_control,
             &mut self.houses,
+            rules.phobos(),
         );
         result
     }
@@ -1259,7 +1261,7 @@ impl Simulation {
             &mut self.substrate.entities,
             &self.interner,
             self.object_placement_scope.depth(),
-            *self.buildup_bypass,
+            self.buildup_bypass,
             &self.houses,
             self.map.resolved_terrain.as_ref(),
             self.session.binary_frame(),
@@ -1304,9 +1306,7 @@ pub(crate) fn building_enter_idle_mode(
         (BuildingBodyMode::Idle, MissionType::Guard)
     };
     let now = binary_frame;
-    if let Some(entity) = entities.get_mut(stable_id) {
-        entity.begin_building_body(body, now as i32);
-    }
+    entities.begin_building_body(stable_id, body, now as i32);
     let mission = crate::sim::mission::MissionId::from_known(mission);
     let _ = mission_queue_exact(
         occupancy,
@@ -1721,7 +1721,7 @@ fn spawn_resolved_object_limbo_at_height_with_init(
         return Ok(None);
     };
 
-    let stable_id = Simulation::create_limbo(substrate, houses, ge);
+    let stable_id = Simulation::create_limbo(substrate, houses, ge, Some(obj));
     commit_constructor_owned_techno_children(
         substrate,
         interner,
@@ -2131,8 +2131,7 @@ impl Simulation {
         Some(result)
     }
 
-    /// Infantry51DFF0 places its requested floor coordinate before the common
-    /// Object5F4F1B class query. Rejection retains the constructor-held pose
+    /// Infantry51DFF0 places its requested floor coordinate before the common    /// Object5F4F1B class query. Rejection retains the constructor-held pose
     /// and facing; a successful Techno snaps facing before its idle callback.
     fn reveal_constructed_object(
         &mut self,
@@ -2694,6 +2693,7 @@ impl Simulation {
         substrate: &mut ObjectSubstrate,
         houses: &mut Houses,
         mut ge: GameEntity,
+        obj: Option<&ObjectType>,
     ) -> u64 {
         let stable_id = ge.stable_id();
 
@@ -2712,7 +2712,14 @@ impl Simulation {
         ge.seldom.in_logic_vector.mark(false);
         ge.seldom.kill_record.reset_constructed();
 
-        substrate.entities.insert(ge);
+        let mut hot = crate::sim::entity_store::HotRow::constructed(
+            ge.construction_frame_hint(),
+            ge.health.current(),
+        );
+        if let Some(object) = obj {
+            hot.stamp_mover_facts(MoverFacts::stamp(object));
+        }
+        substrate.entities.insert_with_hot(ge, hot);
         substrate.import_capture_manager_cache(stable_id);
         substrate.import_spawn_manager_cache(stable_id);
         substrate.import_slave_manager_cache(stable_id);
@@ -2791,8 +2798,9 @@ impl Simulation {
         substrate: &mut ObjectSubstrate,
         houses: &mut Houses,
         ge: GameEntity,
+        obj: Option<&ObjectType>,
     ) -> u64 {
-        Self::store_spawned_limbo(substrate, houses, ge)
+        Self::store_spawned_limbo(substrate, houses, ge, obj)
     }
 
     /// Store a new object, then place it through active
@@ -2803,7 +2811,7 @@ impl Simulation {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn unlimbo(&mut self, ge: GameEntity) -> (u64, RevealOutcome) {
         let position = ge.position;
-        let stable_id = Self::store_spawned_limbo(&mut self.substrate, &mut self.houses, ge);
+        let stable_id = Self::store_spawned_limbo(&mut self.substrate, &mut self.houses, ge, None);
         let outcome = self.try_reveal_entity(
             stable_id,
             RevealRequest {
@@ -2864,7 +2872,8 @@ fn store_with_constructor_managers(
     frame_effects: &mut FrameEffects<'_>,
 ) -> (u64, RevealPosition) {
     let position = ge.position;
-    let stable_id = Simulation::store_spawned_limbo(substrate, houses, ge);
+    let obj = entity_object_type(interner, &ge, rules);
+    let stable_id = Simulation::store_spawned_limbo(substrate, houses, ge, obj);
     commit_constructor_owned_techno_children(
         substrate,
         interner,
@@ -3046,9 +3055,9 @@ impl Simulation {
                 // building that is already idle, whose Begin_Mode only queued
                 // it. Trigger: every map building and convenience spawn.
                 // Effect on the body: none (same mode, same frame).
-                if let Some(entity) = self.substrate.entities.get_mut(stable_id) {
-                    entity.initialize_building_idle_body(self.session.binary_frame() as i32);
-                }
+                self.substrate
+                    .entities
+                    .initialize_building_idle_body(stable_id, self.session.binary_frame() as i32);
                 // BuildingUnlimbo440D25..440D6C lights a campaign building or
                 // discovers it for Player, and 440E5C..440E76 discovers it for
                 // an AI owner: the Unlimbo above already ran both through the
@@ -3662,6 +3671,9 @@ impl Simulation {
             &self.interner,
             &self.houses,
             self.map.resolved_terrain.as_ref(),
+            Some(&self.substrate.raw_cell_occupation),
+            self.map.zone_grid.as_ref(),
+            self.map.overlay_grid.as_ref(),
             self.session.binary_frame(),
             stable_id,
             rules,
@@ -4083,7 +4095,7 @@ impl Simulation {
         // Conversion and construction admission precede Unlimbo's completed-
         // slot initialization. Otherwise full-health animations consume IDs/RNG
         // here and ActuallyPlaced suppresses the real completion callback.
-        converted_health.apply(&mut destination);
+        converted_health.apply_before_store(&mut destination);
         if let Some(source) = self.substrate.entities.get(stable_id) {
             crate::sim::limpet::carry(source, &mut destination);
         }
@@ -4265,7 +4277,7 @@ impl Simulation {
             new_sid,
             rules,
         );
-        *self.mission_spawned_entities = true;
+        self.mission_spawned_entities = true;
         if recalc_context.is_some() {
             // The new Building's committed north-west anchor is the native
             // `+0x9C/+0xA0` source. This bounded write order is load-bearing:
@@ -4636,8 +4648,8 @@ impl Simulation {
             new_sid,
             rules,
         );
+        converted_health.apply_in_store(&mut self.substrate.entities, new_sid);
         if let Some(unit) = self.substrate.entities.get_mut(new_sid) {
-            converted_health.apply(unit);
             // RESIDUAL: native Selects the new unit (vt+0x14C, `0x0044A137`)
             // with the voice latch cleared (`0x0044A123`); this raw flag
             // skips its discovery/IsHumanPlayer gate, ObjectClass::Select and

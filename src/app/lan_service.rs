@@ -1009,7 +1009,14 @@ impl LanService {
                 continue;
             };
             let lease = record.lease.get_or_insert_with(|| {
-                super::match_runtime::session::WallBucketTimer::start(now, SETUP_PEER_LEASE)
+                // Direct peers are listed before they have loaded their renderer.
+                // The first authenticated heartbeat switches back to the room lease.
+                let duration = if self.preadmitted {
+                    super::match_runtime::session::LAN_STARTUP_BUCKETS
+                } else {
+                    SETUP_PEER_LEASE
+                };
+                super::match_runtime::session::WallBucketTimer::start(now, duration)
             });
             if lease.remaining(now) == 0 {
                 return Some((source, endpoint));

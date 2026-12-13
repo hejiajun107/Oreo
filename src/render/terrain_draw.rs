@@ -5,7 +5,9 @@
 //! destination.
 //! Live tactical Depth32Float remains the only Z authority. wgpu 27 requires
 //! full-size depth copies, so scissored MRT passes snapshot conservative rects
-//! into integer color and float depth scratch while live Z is not attached.
+//! into integer color and depth scratch while live Z is not attached. The depth
+//! scratch is R32Uint holding the float's bits: OpenGL compatibility mode
+//! offers no float colour target, and the bits round-trip exactly.
 //! Terrain edits use dependency waves, in which an edit replays the earlier
 //! edits it overlaps per pixel where it can do so exactly. Read-only Bullet
 //! edits, and read-write intervals that would need more waves, draw in command
@@ -30,15 +32,20 @@ mod packed;
 mod submission;
 #[path = "terrain_surface_lines.rs"]
 mod surface_lines;
+#[path = "terrain_translucent.rs"]
+mod translucent;
 pub(crate) use batching::TerrainBatchStats;
 use batching::{TerrainBatches, TerrainCommand, WINDOW};
 pub(crate) use ion_blasts::IonBlastDraw;
+#[cfg(any(test, feature = "perf"))]
+pub(crate) use packed::PackedFrameStats;
 pub(crate) use packed::{
     PackedComposite, PackedCompositePiece, PackedSpriteKind, packed_joins_waves,
 };
 use submission::PassSubmission;
 pub(crate) use submission::SHARED_MEMORY_PASSES_PER_SUBMISSION;
 pub(crate) use surface_lines::SurfaceLineBatch;
+pub(crate) use translucent::{TranslucentShpCommand, translucent_shp_eligible};
 
 // WebGL2's reduction: high16 bits select the final admitted body; low16 retain
 // its native word.
@@ -236,6 +243,9 @@ pub(crate) struct TerrainDrawRenderer {
     surface_lines: surface_lines::SurfaceLineGpu,
     ion_blasts: ion_blasts::IonBlastGpu,
     packed: packed::PackedSpriteGpu,
+    translucent: translucent::TranslucentShpGpu,
+    #[cfg(any(test, feature = "perf"))]
+    packed_stats: PackedFrameStats,
 }
 
 impl TerrainDrawRenderer {
@@ -284,7 +294,7 @@ impl TerrainDrawRenderer {
             label: Some("Terrain immutable piece snapshot"),
             entries: &[
                 entry(0, wgpu::TextureSampleType::Uint),
-                entry(1, wgpu::TextureSampleType::Float { filterable: false }),
+                entry(1, wgpu::TextureSampleType::Uint),
             ],
         });
         let webgl = super::gpu::webgl_fallback(device);
@@ -307,7 +317,7 @@ impl TerrainDrawRenderer {
         };
         let snapshot_targets = [
             target(wgpu::TextureFormat::R32Uint),
-            target(wgpu::TextureFormat::R32Float),
+            target(wgpu::TextureFormat::R32Uint),
             target(wgpu::TextureFormat::R32Uint),
             target(wgpu::TextureFormat::R8Unorm),
         ];
@@ -321,9 +331,9 @@ impl TerrainDrawRenderer {
         // The packed stencil words and candidates stay as its draws left them.
         let packed_snapshot_targets = [
             kept(wgpu::TextureFormat::R32Uint),
-            kept(wgpu::TextureFormat::R32Float),
+            kept(wgpu::TextureFormat::R32Uint),
             target(wgpu::TextureFormat::R32Uint),
-            target(wgpu::TextureFormat::R32Float),
+            target(wgpu::TextureFormat::R32Uint),
         ];
         let snapshot_pipeline = |fragment, layout: &wgpu::PipelineLayout, targets| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -714,6 +724,15 @@ impl TerrainDrawRenderer {
             ),
             ion_blasts: ion_blasts::IonBlastGpu::new(device, format, &snapshot_layout),
             packed: packed::PackedSpriteGpu::new(device, queue, format, batch),
+            translucent: translucent::TranslucentShpGpu::new(
+                device,
+                queue,
+                format,
+                batch,
+                &snapshot_layout,
+            ),
+            #[cfg(any(test, feature = "perf"))]
+            packed_stats: PackedFrameStats::default(),
             source_layout,
             snapshot_layout,
             targets: None,
@@ -785,6 +804,12 @@ impl TerrainDrawRenderer {
         self.submission.closed_passes()
     }
 
+    /// Tactical packed composite counters accumulated since the last `prepare`.
+    #[cfg(any(test, feature = "perf"))]
+    pub(crate) fn packed_frame_stats(&self) -> PackedFrameStats {
+        self.packed_stats
+    }
+
     /// Called after composition resize and after the optional upscale depth
     /// swap. Bindings track both concrete source handles, not only dimensions.
     pub(crate) fn prepare(
@@ -796,6 +821,11 @@ impl TerrainDrawRenderer {
     ) {
         self.submission.reset_frame();
         self.packed.begin_frame();
+        self.translucent.begin_frame();
+        #[cfg(any(test, feature = "perf"))]
+        {
+            self.packed_stats = PackedFrameStats::default();
+        }
         self.edit_records.begin_frame();
         self.camera = camera;
         if self
@@ -863,7 +893,7 @@ impl TerrainDrawRenderer {
                 .create_view(&Default::default())
         };
         let words = scratch(wgpu::TextureFormat::R32Uint);
-        let scratch_depth = scratch(wgpu::TextureFormat::R32Float);
+        let scratch_depth = scratch(wgpu::TextureFormat::R32Uint);
         let binding = |binding, view| wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
@@ -1607,6 +1637,9 @@ impl TerrainDrawRenderer {
             .expect("terrain prepare precedes drawing");
         match &tail.0 {
             Tail::Packed(resolve) => self.record_packed_resolve(pass, resolve),
+            Tail::Translucent(resolve) => {
+                self.record_translucent_resolve(pass, resolve, batch, atlas);
+            }
             Tail::Edits(commands, windows) => {
                 pass.set_bind_group(0, batch.camera_bind_group(), &[]);
                 pass.set_bind_group(2, &targets.snapshot, &[]);
@@ -1693,6 +1726,9 @@ impl TerrainDrawRenderer {
     ) -> usize {
         let label = match &tail.0 {
             Tail::Packed(resolve) => return self.resolve_packed(encoder, color, depth, resolve),
+            Tail::Translucent(resolve) => {
+                return self.resolve_translucent(encoder, color, depth, resolve, batch, atlas);
+            }
             Tail::Edits(..) => "Terrain native wave edits",
             Tail::Shadows(_) => "Terrain depth-tested shadow halves",
             Tail::ReadOnly(_) => "Read-only final ordered destination words",
@@ -1783,6 +1819,8 @@ pub(crate) struct LiveTail(Tail);
 enum Tail {
     /// A packed transaction's resolve.
     Packed(packed::PackedResolve),
+    /// One translucent SHP replay wave's live draws, after its snapshot.
+    Translucent(translucent::TranslucentResolve),
     /// One read-write wave's edits, after their snapshot, with the binding
     /// and offset of each window's records.
     Edits(Vec<TerrainCommand>, Vec<(wgpu::BindGroup, u32)>),
@@ -1830,8 +1868,8 @@ fn snapshot_source(webgl: bool) -> String {
                 "var live_depth: texture_2d<f32>;",
             ),
             (
-                "output.depth = textureLoad(live_depth, p, 0);",
-                "output.depth = textureLoad(live_depth, p, 0).r;",
+                "output.depth = bitcast<u32>(textureLoad(live_depth, p, 0));",
+                "output.depth = bitcast<u32>(textureLoad(live_depth, p, 0).r);",
             ),
         ],
     )
@@ -1840,7 +1878,7 @@ fn snapshot_source(webgl: bool) -> String {
 /// WebGL2 read-only reset: the covered pixels' last body and shadow count.
 const WEBGL_READ_ONLY_SNAPSHOT: &str = "struct FallbackReadOnlySnapshot {
     @location(0) word: u32,
-    @location(1) depth: f32,
+    @location(1) depth: u32,
     @location(2) body: u32,
     @location(3) shadows: vec4f,
 };
@@ -1912,10 +1950,12 @@ fn piece_scissor(
     tactical: [u32; 4],
 ) -> Option<[u32; 4]> {
     // Include the same half-screen-pixel zoom padding as the SHP vertex path.
-    // Zoomed in (`docs/en/zoom-one-pass.md`), the blitters snap each vertex to a
-    // world pixel, `floor(pos - camera_pos + 0.5) * zoom`, up to half a world
-    // pixel (`zoom / 2` target pixels) outside the unsnapped edge.
-    let pad = if (camera.zoom - 1.0).abs() >= 0.001 {
+    // Zoomed (`camera.zoom != 1.0`, `docs/en/zoom-one-pass.md`), the blitters
+    // snap each vertex to a world pixel plus `ZOOM_BLOCK_SHIFT`, up to half a
+    // world pixel (`zoom / 2` target pixels) outside the unsnapped edge. Match
+    // `world_block_corner`'s exact `!= 1.0` switch so zooms near 1.0 never
+    // escape the conservative footprint.
+    let pad = if camera.zoom != 1.0 {
         0.5 * camera.zoom.max(1.0)
     } else {
         0.0
@@ -1982,6 +2022,10 @@ mod webgl_shader_tests {
             ),
             ("read-only resolve", super::resolve_source()),
             ("packed composite", super::packed::packed_source()),
+            (
+                "translucent SHP",
+                pad_camera_structs(&super::translucent::shader_source()),
+            ),
             (
                 "packed SHP",
                 pad_camera_structs(&super::packed::raster_source(

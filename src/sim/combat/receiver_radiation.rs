@@ -6,11 +6,9 @@
 use super::*;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::sim::entity_store::EntityStore;
-#[cfg(not(feature = "phobos"))]
 use crate::sim::radiation::RadiationState;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::voxel_anim::VoxelAnimStore;
-#[cfg(not(feature = "phobos"))]
 use crate::sim::world::gated::ReceiverFixture;
 
 /// FootClass::AI `0x004DA554..0x004DA635`: after the whole Techno AI and
@@ -58,14 +56,16 @@ pub(crate) fn apply_foot_radiation(
             .object_type(entity.type_ref(), rules)
             .and_then(|object| object.promotion_abilities())
             .is_some_and(|abilities| abilities.rad_immune(entity.veterancy.raw()));
+    let immune_to_radiation = world
+        .substrate
+        .entities
+        .mover_facts(stable_id)
+        .is_some_and(|facts| facts.immune_to_radiation());
     if !matches!(
         entity.category(),
         EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
     ) || !entity.lifecycle.object_alive()
-        || entity.module_immune(
-            Radiation,
-            rad_immune || entity.mover_facts.immune_to_radiation(),
-        )
+        || entity.module_immune(Radiation, rad_immune || immune_to_radiation)
         || crate::sim::movement::air_movement::is_high_flying(
             entity,
             world.map.resolved_terrain.as_ref(),
@@ -613,4 +613,61 @@ pub(crate) fn radiation_reaches_foot(
             Some(crate::sim::cell_rect::CellRef::Real(cell))
                 if cell_radiation_level(radiation, rules, cell) > 0
         )
+}
+
+/// Oreo has no per-site building radiation query. Keep the serial visit
+/// whenever Phobos could need one, and skip it on maps without radiation.
+#[inline]
+pub(crate) fn radiation_reaches_building(
+    _: &EntityStore,
+    _: &StringInterner,
+    receiver_fixture: &ReceiverFixture,
+    radiation: &RadiationState,
+    _: u32,
+    rules: &RuleSet,
+    _: u64,
+) -> bool {
+    rules.phobos() && radiation_enabled(receiver_fixture) && !radiation.is_empty()
+}
+
+/// Fast global O(1) precheck for [`foot_radiation_could_apply`]: returns `false`
+/// when radiation is disabled, off-cadence, or absent from the map, so callers
+/// can skip loading individual entity records.
+#[inline]
+pub(crate) fn foot_radiation_globally_possible(
+    receiver_fixture: &ReceiverFixture,
+    radiation: &RadiationState,
+    binary_frame: u32,
+    rules: &RuleSet,
+) -> bool {
+    radiation_enabled(receiver_fixture)
+        && radiation_delay_admits(binary_frame, rules)
+        && !radiation.is_empty()
+}
+
+pub(crate) fn foot_radiation_could_apply(
+    entities: &EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    terrain_objects: &TerrainObjectStore,
+    receiver_fixture: &ReceiverFixture,
+    terrain: Option<&ResolvedTerrainGrid>,
+    radiation: &RadiationState,
+    binary_frame: u32,
+    rules: &RuleSet,
+    stable_id: u64,
+) -> bool {
+    if !foot_radiation_globally_possible(receiver_fixture, radiation, binary_frame, rules) {
+        return false;
+    }
+    radiation_reaches_foot(
+        entities,
+        voxel_anims,
+        terrain_objects,
+        receiver_fixture,
+        terrain,
+        radiation,
+        binary_frame,
+        rules,
+        stable_id,
+    )
 }

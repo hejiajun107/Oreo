@@ -821,6 +821,7 @@ struct NetworkLoadWait {
     timeout: crate::sim::timer::CdTimer,
     resend: crate::sim::timer::CdTimer,
     last_fraction: f64,
+    progress_timeout: i32,
     #[cfg(any(
         test,
         all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown")
@@ -839,6 +840,7 @@ enum NetworkLoadPoll {
 impl NetworkLoadWait {
     fn new(now: i32, fraction: f64) -> Self {
         Self {
+            progress_timeout: 7200,
             timeout: crate::sim::timer::CdTimer::started(now, 3600),
             resend: crate::sim::timer::CdTimer::started(now, 300),
             last_fraction: fraction,
@@ -849,6 +851,16 @@ impl NetworkLoadWait {
             start_pending: false,
         }
     }
+
+    fn lan(now: i32, fraction: f64) -> Self {
+        let duration = crate::app::match_runtime::session::LAN_STARTUP_BUCKETS as i32;
+        Self {
+            timeout: crate::sim::timer::CdTimer::started(now, duration),
+            progress_timeout: duration,
+            ..Self::new(now, fraction)
+        }
+    }
+
     fn poll(&mut self, now: i32, fraction: f64) -> NetworkLoadPoll {
         #[cfg(any(
             test,
@@ -865,7 +877,7 @@ impl NetworkLoadWait {
             return NetworkLoadPoll::Complete;
         }
         if fraction != self.last_fraction {
-            self.timeout.start(now, 7200);
+            self.timeout.start(now, self.progress_timeout);
             self.last_fraction = fraction;
         }
         if self.resend.expired(now) {
@@ -1563,14 +1575,22 @@ pub(crate) fn begin_loading(state: &mut AppState, request: LoadingRequest) {
     let now_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
     reset_loading_presentation(&mut state.renderer, &mut state.loading);
     // A finished match keeps its presentation at the shell, and its entity
-    // atlases are its largest GPU allocations (SHP pages up to the texture
-    // limit). Nothing draws them once loading begins and the install replaces
-    // them, so free them before this load builds its own.
+    // atlases and ground atlases (with their HD art twins) are its largest
+    // GPU allocations (SHP pages up to the texture limit). Nothing draws them
+    // once loading begins and the install replaces them, so free them before
+    // this load builds its own.
     let outgoing = &mut state.match_state.match_presentation;
     outgoing.atlas_growth.cancel();
     outgoing.sprite_atlas = None;
     outgoing.zshape_skips.get_mut().forget_frames();
     outgoing.unit_atlas = None;
+    outgoing.tile_atlas = None;
+    outgoing.overlay_atlas = None;
+    outgoing.bridge_atlas = None;
+    // Release any bind groups the kept terrain layer holds on those outgoing
+    // atlases and their HD twins so GPU memory actually frees before the new
+    // match allocates its own.
+    state.renderer.terrain_picture.clear();
     state.loading.begin(
         &mut state.match_state.startup,
         &mut state.process_assets,
@@ -2150,8 +2170,14 @@ fn pump_loading(state: &mut AppState, show_progress: bool) -> anyhow::Result<Loa
             {
                 let native = native.expect("network load retains its source progress rows");
                 let now = (crate::app::match_runtime::frame_pacer::wall_clock_ms() >> 4) as i32;
-                let wait =
-                    NetworkLoadWait::new(now, native.progress_row.total_fraction(&native.progress));
+                let fraction = native.progress_row.total_fraction(&native.progress);
+                let wait = if state.match_state.session_mode()
+                    == crate::app::match_runtime::session::SessionMode::Lan
+                {
+                    NetworkLoadWait::lan(now, fraction)
+                } else {
+                    NetworkLoadWait::new(now, fraction)
+                };
                 //The terminal callback above already published the effective
                 //percentage. Wait684370 owns subsequent100/200 resends.
                 return poll_network_load_wait(

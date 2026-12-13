@@ -493,6 +493,11 @@ impl SimHost {
     /// Capture the frame of the home runtime, and with `world` its Display
     /// members and the copy of the world drawing reads beside it.
     fn capture_frame(&mut self, world: bool) {
+        // Oreo captures inside lend, immediately before transferring the runtime.
+        // Isolate these presentation lookups on this thread as well as the draw.
+        let _capture = self.runtime.as_ref().map(|runtime| {
+            runtime.simulation.effective_shared_cell_dummy().detach()
+        });
         let _ = self.frame();
         if world
             && self.presentation.is_none()

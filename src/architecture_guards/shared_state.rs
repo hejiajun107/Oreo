@@ -24,6 +24,7 @@ const POOL_ENTRIES: &[&str] = &[
     "par_select",
     "par_map",
     "par_filter_map",
+    "par_filter_map_of_owners",
     "rayon",
     "thread",
 ];
@@ -44,6 +45,27 @@ fn pool_entry_count(code: &str) -> usize {
 /// load on a Dummy no task holds, and a task holds only `&` borrows of the
 /// world (`for_each_mut` hands out its own items).
 const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
+    (
+        "app/presentation/display_members.rs",
+        2,
+        "never stamps the Dummy: each run's Display members are filed from the \
+         frame's records and stored coordinates, an anim's owner through \
+         `object_get_coords`, which reads cells by index",
+    ),
+    (
+        "app/presentation/frame.rs",
+        5,
+        "the object records read through the capture's isolated query \
+         (`Capture::cells`); the planning graph and psychic warnings look up \
+         inside `detached`; the Display order and anim coordinates read stored \
+         coordinates, and an old frame is dropped on the pool",
+    ),
+    (
+        "app/presentation/sidebar_render.rs",
+        1,
+        "never stamps the Dummy: the objects' loop-sound coordinates are stored \
+         positions and `object_get_coords`, which reads cells by index",
+    ),
     (
         "assets/mix_archive.rs",
         1,
@@ -68,16 +90,36 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
          stamp the Dummy enter the pool",
     ),
     (
+        "sim/anim_class/parallel_anim.rs",
+        1,
+        "never looks a cell up: Phase 4b pure Anim evaluation reads only AnimStore, \
+         PendingDeleteQueue, and AnimTypeRuntimeConfig, deferring cell/world anims",
+    ),
+    (
         "sim/combat/greatest_threat.rs",
         1,
         "detached: `flat_scores` scores each candidate inside `detached_stamps` and \
          scores the list again one by one when any candidate stamped",
     ),
     (
+        "sim/combat/parallel_bullets.rs",
+        1,
+        "detached: Phase 4a projectile flight and collision probing wraps every task \
+         in `detached_stamps` and defers any bullet that stamped or targeted DummyCell",
+    ),
+    (
+        "sim/combat/parallel_fire.rs",
+        1,
+        "detached: fused Phase 2 post-movement cadence/sound and Phase 3 firing/facing/\
+         action/sleep evaluation wraps every task in `detached`/`detached_stamps` and \
+         defers any task that stamped",
+    ),
+    (
         "sim/entity_store.rs",
-        7,
-        "defines `par_select`, `par_map` and `par_filter_map`, whose closures are \
-         their callers' (pinned here); its own debug check reads held Anims only",
+        9,
+        "defines `par_select`, `par_map`, `par_filter_map` and \
+         `par_filter_map_of_owners`, whose closures are their callers' (pinned \
+         here); its own debug check reads held Anims only",
     ),
     (
         "sim/house_threat.rs",
@@ -92,6 +134,18 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
     ),
     ("sim/mod.rs", 1, "declares the `parallel` module"),
     (
+        "sim/movement/foot_approach.rs",
+        1,
+        "detached: parallel `ApproachBatch` ring-search precompute wraps every task \
+         in `detached_stamps` and drops any task that stamped",
+    ),
+    (
+        "sim/movement/parallel_pass.rs",
+        1,
+        "detached: movement compute wraps every task in `detached_stamps` and defers \
+         any task that stamped",
+    ),
+    (
         "sim/movement/path_batch.rs",
         1,
         "detached: each batched search runs inside `detached`; outside it a task \
@@ -100,8 +154,8 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "sim/parallel.rs",
-        13,
-        "the pool builder configures worker stacks and names; tasks run at their pinned callers",
+        17,
+        "pool setup and dense index dispatch access no map cells; worker closures run at their pinned callers",
     ),
     (
         "sim/pathfinding/zone_build.rs",
@@ -131,6 +185,19 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
         "never looks a cell up: digests of the items its callers hash",
     ),
     (
+        "sim/team_script_vm/parallel_team.rs",
+        2,
+        "detached: team center precomputation wraps every task in `detached_stamps` \
+         and drops any team that stamped; recruit candidate indexing never looks a cell up",
+    ),
+    (
+        "sim/vera_commander/view.rs",
+        1,
+        "never looks a cell up: the parallel non-owner visibility scan reads \
+         each entity's owner, position, profile, fog, and alliances without \
+         calling `NativeCellQuery`",
+    ),
+    (
         "sim/vision/planes.rs",
         1,
         "never looks a cell up: a plane's waiting writes are interior ones, \
@@ -153,6 +220,12 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
          searches or by themselves. Each scan runs inside `detached_stamps`, one \
          that stamped is dropped for its turn, and the due check before it reads \
          the object (`techno_ai::scan_batch`)",
+    ),
+    (
+        "sim/world/parallel_ai.rs",
+        1,
+        "detached: Phase 1 pre-movement sleep/steady evaluation wraps every task in \
+         `detached_stamps` and defers any task that stamped",
     ),
     (
         "sim/world/sim_construction.rs",
@@ -180,11 +253,17 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
         "never looks a cell up: the fog and entity digests and the retained-Dummy \
          scans, which resolve cells with `native_fixed_cell_index`",
     ),
+    (
+        "util/logging.rs",
+        1,
+        "never looks a cell up: the log-writer thread writes formatted lines and \
+         rolls the log file over",
+    ),
 ];
 
 #[test]
 fn pool_entries_say_how_their_tasks_treat_the_cell_dummy() {
-    let roots = [ENGINE, &["render/radar/"]].concat();
+    let roots = [ENGINE, &["render/radar/", "app/presentation/"]].concat();
     let found: BTreeMap<&str, usize> = production_files_in(&roots)
         .into_iter()
         .map(|(file, production)| (file, pool_entry_count(production)))
@@ -198,6 +277,64 @@ fn pool_entries_say_how_their_tasks_treat_the_cell_dummy() {
          never write the Dummy's other words; see the `SharedCellDummy` doc in \
          src/map/resolved_terrain/native_cell.rs. Pin the file with its entry count \
          and the reason its tasks keep that rule.",
+    );
+}
+
+/// The game draw reads the live world whenever no world copy stands
+/// (`SimHost::presentation`), and a lookup that misses stamps the Dummy,
+/// which is simulation state: a peer that draws a frame and one that does
+/// not would part. `render_game` holds the process's Dummy detached from its
+/// first statement, so whatever the draw looks up on its thread stays
+/// private to it.
+#[test]
+fn the_game_draw_holds_the_process_dummy_detached() {
+    const DETACH: &str = "let _drawing = state.process_assets.shared_cell_dummy.detach();";
+    let files = production_files_in(&["app/presentation/render/mod.rs"]);
+    let (_, text) = files.first().expect("the game draw's file");
+    let draw = &text[text.find("pub(crate) fn render_game(").expect("render_game")..];
+    let opens = draw
+        .find(") -> Result<GameRenderOutput> {")
+        .expect("its body");
+    let body = &draw[opens..];
+    let first = body
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("//"))
+        .expect("a statement");
+    assert_eq!(
+        first, DETACH,
+        "render_game must open with the process Dummy's detached run; see the \
+         `SharedCellDummy` doc in src/map/resolved_terrain/native_cell.rs"
+    );
+}
+
+/// The questions asked of the live world just before a tick is lent (the
+/// placement preview, the cursor's kept answers, the frame for the draws
+/// beside the tick) hold the process's Dummy detached as the draw does, and
+/// let it go before the world leaves.
+#[test]
+fn the_questions_before_a_lend_hold_the_process_dummy_detached() {
+    const DETACH: &str = "let asking = state.process_assets.shared_cell_dummy.detach();";
+    let files = production_files_in(&["app/match_runtime/sim_tick.rs"]);
+    let (_, text) = files.first().expect("the tick driver");
+    let opens = text.find(DETACH).expect("the questions' detached run");
+    let closes = opens + text[opens..].find("drop(asking);").expect("its end");
+    let asked = &text[opens..closes];
+    for question in [
+        "update_building_placement_preview(",
+        "answer_kept_questions(",
+        "capture_owner_sources(",
+    ] {
+        assert!(asked.contains(question), "{question} is asked detached");
+    }
+    assert!(
+        !asked.contains(".sim_runtime.lend("),
+        "the world leaves after the run ends"
+    );
+    assert!(
+        text[closes..].contains(".sim_runtime.lend("),
+        "the world is lent after the run"
     );
 }
 
@@ -368,7 +505,7 @@ const SHARED_STATE_PINS: &[(&str, usize, &str)] = &[
     (
         "sim/movement/foot_path.rs",
         3,
-        "one search's own-cell mark and last real cell: A* and path finishing \
+        "one search's own-cell mark, approach and last real cell: A* and path finishing \
          hold the entry's marker overlay by `&` across every class question, \
          so the entry is shared, never lent `&mut`",
     ),
@@ -386,7 +523,7 @@ const SHARED_STATE_PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "sim/pathfinding/zone_hierarchy.rs",
-        7,
+        6,
         "the precheck memo path-batch workers share, whose answers are exact whatever \
          order fills it, and this thread's precheck scratch",
     ),
@@ -405,9 +542,29 @@ const SHARED_STATE_PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "sim/world/entry_facts.rs",
-        8,
-        "a path batch's facts table, each entry kept once and read by every worker; \
-         emptied each batch, never saved or hashed",
+        12,
+        "a generation-stamped lock-free cell/blocker entry facts table with an atomic \
+         frame-sensitive blocker bitset (`frame_sensitive_slots` / `frame_sensitive_any`) \
+         for incremental cross-pass invalidation; each entry is derived from immutable \
+         world state, reconciled through `&mut`, and never saved or hashed",
+    ),
+    (
+        "sim/world/hash_profile.rs",
+        6,
+        "the opt-in `unit-ai-split` benchmark counters for `fold_state`, read only by \
+         `sim-bench`; wall time that no simulation state reads",
+    ),
+    (
+        "sim/world/per_cell_profile.rs",
+        10,
+        "the opt-in `unit-ai-split` benchmark counters for `per_cell_process`, read \
+         only by `sim-bench`; wall time and call counts that no simulation state reads",
+    ),
+    (
+        "sim/world/unit_ai_profile.rs",
+        6,
+        "the opt-in `unit-ai-split` benchmark counters for per-object AI visits, read \
+         only by `sim-bench`; wall time that no simulation state reads",
     ),
 ];
 
@@ -478,11 +635,6 @@ const DEREF_TYPES: &[(&str, &str, &str)] = &[
         "HumanPlayerClients",
         "sim/world/shroud_refresh.rs",
         "no client, one or a shared list, read as one slice of clients",
-    ),
-    (
-        "Forked",
-        "util/forked.rs",
-        "a copy-on-write world field: `deref_mut` notes the write and gives a fork its own copy",
     ),
     (
         "ModFolder",

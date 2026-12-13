@@ -89,6 +89,8 @@ wasm-threads = ["wasm", "dep:rayon", "dep:wasm_sync"]
 dev-overlays = []
 # Read-only snapshots and opt-in frame timing for the browser dashboard.
 telemetry = []
+# Per-phase splits of the AI visit, state hash and per-cell arrival, read by sim-bench.
+unit-ai-split = ["telemetry"]
 # Offline trainer state and diagnostic event hooks, absent from normal builds.
 debug-tools = ["telemetry"]
 # Test fixtures and helpers that client tests share; the client enables it
@@ -124,6 +126,7 @@ tests-sim-world-techno = []
 tests-util = []
 
 [dependencies]
+smallvec = "1"
 # Shared authenticated datagram codec used by the standalone relay.
 vera20k-relay-protocol = { path = "../services/relay-protocol" }
 # Wasm extension modules (docs/en/rfcs/0001-wasm-extension-modules.md).
@@ -196,6 +199,20 @@ rayon = "1.11"
 # Desktop mod packages accept ZIPs with Stored and DEFLATE entries.
 tempfile = "=3.27.0"
 zip = { version = "=9.8.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# AV1 video of `<name>.webm` movie replacements (docs/en/webm-movies.md); the
+# choice is argued in src/assets/av1_decode.rs. Pure Rust without `asm`, so no
+# C toolchain or NASM is needed. `libc` names its EAGAIN code.
+# Google's libwebp (vendored C, NEON on ARM) decodes the frames of an art
+# pack's WebP pictures: about twice as fast as `image-webp` on the lossy
+# building animations a match loads at start, which would otherwise make
+# that load slower than the same pack as PNG. `image-webp` still reads the
+# headers, and decodes on wasm targets (the browser build, and the WASI
+# sim-bench, which needs no C toolchain). Wasm builds play Bink only.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8"] }
+libc = "0.2"
+libwebp-sys = "0.9.6"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 web-time = { version = "1", optional = true }

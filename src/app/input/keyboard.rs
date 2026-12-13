@@ -77,6 +77,7 @@ pub(crate) fn in_game_key_edge(
             .input
             .formation_line
             .release_key(edge.physical);
+        state.match_state.input.release_move_together(edge.physical);
     }
     // NPatch (NPExt item 95, #2941): a release clears the held key even when
     // the pause gate below refuses the edge, so a key held when the match is
@@ -218,6 +219,16 @@ pub(crate) fn in_game_key_edge(
             );
             consumed
         };
+        if edge.state.is_pressed()
+            && !edge.repeat
+            && !consumed
+            && !locked
+            && !paused_at_event
+            && resolution
+                == hotkeys::HotkeyResolution::Command(hotkeys::HotkeyCommand::MoveTogether)
+        {
+            state.match_state.input.press_move_together(edge.physical);
+        }
         // VERA formation line: its key is held, not run.
         if edge.state.is_pressed()
             && !consumed

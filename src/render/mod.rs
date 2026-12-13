@@ -142,6 +142,7 @@ pub mod text_engine;
 pub mod tile_atlas;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod water_material;
+pub(crate) mod ui_pictures;
 pub(crate) mod uniform_windows;
 pub mod unit_atlas;
 pub mod unit_pose_cache;
@@ -162,3 +163,5 @@ pub(crate) mod zshape_skips;
 mod sidebar_gpu_tests;
 #[cfg(all(test, tests_render_s_z))]
 mod smooth_chrome_gpu_tests;
+#[cfg(all(test, tests_render_s_z))]
+mod ui_pictures_gpu_tests;

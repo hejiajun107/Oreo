@@ -21,7 +21,46 @@ mod terrain;
 mod terrain_updates;
 pub use terrain_updates::RadarTerrainBacklog;
 mod tracker;
+
+#[cfg(all(test, tests_app_presentation_instances))]
+pub(crate) fn object_visible_for_test(
+    record: &impl crate::render::snapshot::SnapshotObject,
+    viewer: crate::sim::intern::InternedId,
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+) -> bool {
+    let projection = tracker::RadarProjectionFacts {
+        native_surface: None,
+        world_origin_x: 0.0,
+        world_origin_y: 0.0,
+        world_width: 1024.0,
+        world_height: 1024.0,
+        map_offset_x: 0.0,
+        map_offset_y: 0.0,
+        map_pixel_w: 128.0,
+        map_pixel_h: 128.0,
+    };
+
+    visibility::build_radar_object_update(
+        record,
+        Some(viewer),
+        sim.fog(),
+        sim.house_alliances(),
+        false,
+        &sim.control_projection(),
+        Some(rules),
+        Some(sim.interner()),
+        projection,
+        None,
+        None,
+        false,
+    ).visibility.evaluate(true).visible
+}
 mod viewport;
 mod visibility;
 mod visibility_cache;
 pub(crate) use visibility::RadarFacts;
+
+#[cfg(all(test, tests_render_a_r))]
+#[path = "../../app/presentation/renderer_tests/live_world_minimap_tests.rs"]
+mod live_world_minimap_tests;

@@ -876,7 +876,9 @@ impl Simulation {
                         (strength, self.substrate.entities.get_mut(slave))
                     {
                         entity.health.set(strength);
-                        entity.estimated_health.reset(strength);
+                        if let Some(est) = self.substrate.entities.estimated_health_mut(slave) {
+                            est.reset(strength);
+                        }
                     }
                 }
                 node.state = SlaveState::Ready;
@@ -2570,6 +2572,7 @@ pub(crate) fn slave_deposit(
             master,
             slot,
             bales,
+            None,
         );
         paid = true;
     }

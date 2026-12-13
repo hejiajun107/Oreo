@@ -221,10 +221,8 @@ pub(crate) struct MatchPresentationState {
     pub(crate) selection_overlay: Option<SelectionOverlay>,
     /// Phobos `[Phobos] DigitalDisplay.Enable` from the imported client
     /// profile.
-    #[cfg(feature = "phobos")]
     pub(crate) digital_display_enabled: bool,
     /// Phobos `[Phobos] ShowPlacementPreview` (source default true).
-    #[cfg(feature = "phobos")]
     pub(crate) show_placement_preview: bool,
     /// Phobos `[Phobos] ShowFlashOnSelecting` (source default false): gates
     /// `[AudioVisual] SelectionFlashDuration` on each local selection.
@@ -240,7 +238,6 @@ pub(crate) struct MatchPresentationState {
     pub(crate) show_power_plant_enhancer_range: bool,
     /// Phobos placement preview SHP cache for the current placing type. A
     /// `RefCell`: the placement-preview draw fills it over the shared match.
-    #[cfg(feature = "phobos")]
     pub(crate) placement_preview_art:
         std::cell::RefCell<super::placement_preview::PlacementPreviewArt>,
     /// Phobos left superweapon sidebar: `uimd.ini` settings, toggle state,

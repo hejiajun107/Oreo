@@ -1185,8 +1185,8 @@ impl SpriteAtlas {
 
     /// VERA-only, experimental (`docs/en/zoom-one-pass.md`): whether this
     /// frame's SHP frames are drawn from VERA's HD art pack
-    /// (`render::hd_art::ShpHd`): `on` while the battlefield draws zoomed in
-    /// with HD art on. On, [`Self::get`] hands out the HD page entry of every
+    /// (`render::hd_art::ShpHd`): `on` while the battlefield draws at 100% or
+    /// zoomed in with HD art on. On, [`Self::get`] hands out the HD page entry of every
     /// frame the pack has art for, and the frames asked for since the last
     /// call that have not been looked at are read from the pack (a few a
     /// frame) and put on the HD pages. Off, every entry is the 1x one. Called
@@ -1242,7 +1242,6 @@ impl SpriteAtlas {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         batch: &BatchRenderer,
-        camera_zoom: f32,
         on: bool,
         vxl: impl Fn(&str) -> Option<SharedBytes>,
         ramps: impl FnOnce() -> Option<Vec<u8>>,
@@ -1259,7 +1258,6 @@ impl SpriteAtlas {
             batch,
             &mut self.pages,
             &mut self.picture_pages,
-            camera_zoom,
             on,
             vxl,
         );
@@ -1313,7 +1311,7 @@ impl SpriteAtlas {
             &mut self.pages,
             &mut self.picture_pages,
             &self.entries,
-            camera_zoom,
+            camera_zoom > 1.0,
         );
     }
 
@@ -4014,7 +4012,6 @@ pub fn canonical_infantry_facing(facing: u8) -> u8 {
 /// palette rows and caller-context placement; no second image cache is needed.
 /// Source: Phobos b90ab4bc, src/Ext/TechnoType/Hooks.cpp
 /// (UnitClass_DrawIt_OreGath).
-#[cfg(feature = "phobos")]
 fn register_custom_harvest_frames(
     needed: &mut HashSet<ShpSpriteKey>,
     files: &mut ShpFiles,

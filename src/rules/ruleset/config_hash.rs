@@ -23,6 +23,9 @@ impl RuleSet {
         // v34: Country starting-veterancy; optional extensions add domains below.
         b"rules-simulation-config-v34".hash(&mut hasher);
         self.source_ini_hash.hash(&mut hasher);
+        if self.general.astar_corridor {
+            b"astar-corridor-v19".hash(&mut hasher);
+        }
         // Eager and authored loads recover the same deck, including wooden rims.
         b"independent-high-bridge-deck-v6".hash(&mut hasher);
         // NPatch's side-indexed gate lists, wall overlays and random-country
@@ -312,6 +315,32 @@ impl RuleSet {
                 quick_boarding.hash(&mut hasher);
             }
         }
+        if self.phobos {
+            // `SecondaryFireSequenceLandOnly` picks `WetAttack` over
+            // `SecondaryFire`/`SecondaryProne` for a swimming infantryman, and
+            // those sequences gate the secondary shot on different frames. The
+            // stock resolution is true, so only a key that changes it enters
+            // the digest.
+            self.general.destroy_anim_random.hash(&mut hasher);
+            if !self.general.secondary_fire_sequence_land_only
+                || self
+                    .object_list
+                    .iter()
+                    .any(|object| object.secondary_fire_sequence_land_only.is_some())
+            {
+                b"phobos-secondary-fire-sequence-land-only-v1".hash(&mut hasher);
+                self.general
+                    .secondary_fire_sequence_land_only
+                    .hash(&mut hasher);
+                Self::by_upper_id(
+                    self.object_list
+                        .iter()
+                        .filter(|object| object.category == ObjectCategory::Infantry)
+                        .map(|object| (&object.id, object.secondary_fire_sequence_land_only)),
+                )
+                .hash(&mut hasher);
+            }
+        }
         if self.general.psychic_dominator_max_concurrent != 1 {
             b"psychic-dominator-max-concurrent".hash(&mut hasher);
             self.general
@@ -381,19 +410,51 @@ impl RuleSet {
                 .map(|object| (&object.id, object.shield_type()))
                 .collect::<Vec<_>>()
                 .hash(&mut hasher);
-            b"phobos-digital-display-v1".hash(&mut hasher);
-            self.digital_display_types.hash(&mut hasher);
-            self.digital_display_globals.hash(&mut hasher);
+        }
+        // A warhead's shield overrides and the global decloak fallback change
+        // damage and cloak outcomes. Hash each only when it leaves the stock
+        // value, so a stock game keeps its original digest.
+        let shield_warheads = Self::by_upper_id(
+            self.warhead_entries()
+                .filter(|(_, warhead)| {
+                    warhead.shield != crate::rules::phobos_shields::ShieldWarheadRules::default()
+                })
+                .map(|(id, warhead)| (id, &warhead.shield)),
+        );
+        if !shield_warheads.is_empty() {
+            b"phobos-shield-warheads-v1".hash(&mut hasher);
+            shield_warheads.hash(&mut hasher);
+        }
+        if !self.general.decloak_damaged_targets {
+            b"phobos-decloak-damaged-targets-v1".hash(&mut hasher);
+            false.hash(&mut hasher);
+        }
+        // Placement preview is drawing-only, but its authored rules are part
+        // of the match's identity while Phobos plays. Keep a stock game out of
+        // the digest: only hash a non-default global or a building that
+        // authored one of the per-type keys.
+        let placement_preview_changed = !self.placement_preview_globals.is_default()
+            || self.object_list.iter().any(|object| {
+                object.category == crate::rules::object_type::ObjectCategory::Building
+                    && (object.placement_preview() != true
+                        || object.placement_preview_shape().is_some()
+                        || object.placement_preview_shape_frame().is_some()
+                        || object.placement_preview_offset() != [0, -15, 1]
+                        || !object.placement_preview_remap()
+                        || object.placement_preview_palette().is_some()
+                        || object.placement_preview_translucency().is_some())
+            });
+        if self.phobos && placement_preview_changed {
             b"phobos-placement-preview-v1".hash(&mut hasher);
             self.placement_preview_globals.hash(&mut hasher);
             self.object_list
                 .iter()
+                .filter(|object| {
+                    object.category == crate::rules::object_type::ObjectCategory::Building
+                })
                 .map(|object| {
                     (
                         &object.id,
-                        object.digital_display_types(),
-                        object.digital_display_disable(),
-                        object.digital_display_health_fake_at_disguise(),
                         object.placement_preview(),
                         object.placement_preview_shape(),
                         object.placement_preview_shape_frame(),
@@ -406,12 +467,111 @@ impl RuleSet {
                 .collect::<Vec<_>>()
                 .hash(&mut hasher);
         }
+        let digital_used = !self.digital_display_types.types().is_empty()
+            || self.digital_display_globals
+                != crate::rules::digital_display::DigitalDisplayGlobals::default()
+            || self.object_list.iter().any(|object| {
+                !object.digital_display_types().is_empty()
+                    || object.digital_display_disable()
+                    || object.digital_display_health_fake_at_disguise().is_some()
+            });
+        if digital_used {
+            b"phobos-digital-display-v1".hash(&mut hasher);
+            self.digital_display_types.hash(&mut hasher);
+            self.digital_display_globals.hash(&mut hasher);
+            self.object_list
+                .iter()
+                .map(|object| {
+                    (
+                        &object.id,
+                        object.digital_display_types(),
+                        object.digital_display_disable(),
+                        object.digital_display_health_fake_at_disguise(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .hash(&mut hasher);
+        }
+        if self.object_list.iter().any(|object| {
+            object.health_bar_permanent()
+                || object.health_bar_hide()
+                || object.health_bar_hide_pips()
+                || object.health_bar_permanent_pip_scale()
+        }) {
+            b"phobos-health-bar-v1".hash(&mut hasher);
+            self.object_list
+                .iter()
+                .map(|object| {
+                    (
+                        &object.id,
+                        object.health_bar_permanent(),
+                        object.health_bar_hide(),
+                        object.health_bar_hide_pips(),
+                        object.health_bar_permanent_pip_scale(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .hash(&mut hasher);
+        }
         self.object_list
             .iter()
             .filter(|object| object.category == ObjectCategory::Building)
             .map(|object| (object.id.to_ascii_uppercase(), object.building_upgrade()))
             .collect::<BTreeMap<_, _>>()
             .hash(&mut hasher);
+        // Phobos AutoDeath and PassengerDeletion change when a unit dies or
+        // what a transport does to its passengers. Their per-type settings and
+        // the four AutoDeath globals join the digest only when a type uses the
+        // chain, so a stock game keeps its old hash.
+        if self
+            .object_list
+            .iter()
+            .any(|object| object.phobos_auto_death().behavior.is_some())
+        {
+            b"phobos-auto-death-v1".hash(&mut hasher);
+            self.object_list
+                .iter()
+                .map(|object| (&object.id, object.phobos_auto_death()))
+                .collect::<BTreeMap<_, _>>()
+                .hash(&mut hasher);
+            (
+                self.combat_damage.auto_death_allow_limboed,
+                self.combat_damage.auto_death_technos_exist_allow_limboed,
+                self.combat_damage.auto_death_technos_dont_exist_allow_limboed,
+                self.combat_damage
+                    .auto_death_on_owner_change_ignore_revert_on_exit,
+            )
+                .hash(&mut hasher);
+        }
+        if self
+            .object_list
+            .iter()
+            .any(|object| object.phobos_passenger_deletion().is_some())
+        {
+            b"phobos-passenger-deletion-v1".hash(&mut hasher);
+            for object in &self.object_list {
+                let Some(settings) = object.phobos_passenger_deletion() else {
+                    continue;
+                };
+                object.id.hash(&mut hasher);
+                settings.rate.hash(&mut hasher);
+                settings.rate_size_multiply.hash(&mut hasher);
+                settings.use_cost_as_rate.hash(&mut hasher);
+                settings.cost_multiplier.to_bits().hash(&mut hasher);
+                settings.cost_rate_cap.hash(&mut hasher);
+                settings.allowed_houses.bits().hash(&mut hasher);
+                settings.dont_score.hash(&mut hasher);
+                settings.soylent.hash(&mut hasher);
+                settings.soylent_multiplier.to_bits().hash(&mut hasher);
+                settings.soylent_allowed_houses.bits().hash(&mut hasher);
+                settings.display_soylent.hash(&mut hasher);
+                settings.display_soylent_to_houses.bits().hash(&mut hasher);
+                settings.display_soylent_offset.hash(&mut hasher);
+                settings.report_sound.hash(&mut hasher);
+                settings.anim.hash(&mut hasher);
+                settings.under_emp.hash(&mut hasher);
+            }
+        }
         // The process registry is admitted only when its retained capability
         // matches this binary. Include that immutable build identity even if
         // the selected INIs contain no extension keys. The `false` held the
@@ -1048,6 +1208,7 @@ impl RuleSet {
                             &object.spawns,
                             &object.explosion_anims,
                             &object.destroy_anims,
+                            &object.phobos_destroy_anim_random,
                             &object.dead_bodies,
                         ),
                         (
@@ -1075,6 +1236,23 @@ impl RuleSet {
             b"infantry-death-anims-v1".hash(&mut hasher);
             infantry_death_anims.hash(&mut hasher);
         }
+        b"vehicle-deploy-settings-v1".hash(&mut hasher);
+        Self::by_upper_id(self.object_list.iter().map(|object| {
+            (
+                &object.id,
+                (
+                    object.deploy_dir,
+                    &object.deploying_anims,
+                    object.deploying_anim_keep_unit_visible,
+                    object.deploying_anim_reverse_for_undeploy,
+                    object.deploying_anim_use_unit_drawer,
+                    object.deploying_anim_allow_any_direction,
+                    object.is_simple_deployer_consider_pathfinding,
+                    object.is_simple_deployer_disallowed_land_types,
+                ),
+            )
+        }))
+        .hash(&mut hasher);
         Self::by_upper_id(
             self.projectile_entries()
                 .map(|(id, projectile)| (id, &projectile.shrapnel_weapon)),
@@ -1414,6 +1592,30 @@ impl RuleSet {
             }
         }
         let general = &self.general;
+        if self.phobos {
+            let wake_globals = (
+                general.walk_locomotor_makes_wake,
+                general.hover_locomotor_makes_wake,
+                general.drive_locomotor_makes_wake,
+                general.ship_locomotor_makes_wake,
+                general.wake_grapple.as_deref(),
+                general.wake_sinking.as_deref(),
+            );
+            let type_wakes = self
+                .object_list
+                .iter()
+                .filter_map(|object| {
+                    let config = object.phobos_wake_config();
+                    (config != (None, None, None, None))
+                        .then_some(((object.category, object.id.to_ascii_uppercase()), config))
+                })
+                .collect::<BTreeMap<_, _>>();
+            if wake_globals != (false, true, true, true, None, None) || !type_wakes.is_empty() {
+                b"phobos-custom-wake-v1".hash(&mut hasher);
+                wake_globals.hash(&mut hasher);
+                type_wakes.hash(&mut hasher);
+            }
+        }
         if self.npatch() {
             b"npatch-features-v1".hash(&mut hasher);
         }
@@ -1550,8 +1752,7 @@ impl RuleSet {
             )
         }))
         .hash(&mut hasher);
-        #[cfg(feature = "phobos")]
-        {
+        if self.phobos {
             let warhead_anims =
                 Self::by_upper_id(self.warhead_entries().filter_map(|(name, warhead)| {
                     (warhead.phobos_anim
@@ -1886,12 +2087,17 @@ impl RuleSet {
 
     /// The picture-only AnimTypes a simulation owner waits on, which
     /// [`Self::file_inputs_hash`] folds with the ones that affect play: each
-    /// unit's `DeployingAnim=`, the Psychic Dominator's two and the Lightning
-    /// Storm's clouds.
+    /// unit's `DeployingAnim=` and `DeployingAnims=`, the Psychic Dominator's
+    /// two and the Lightning Storm's clouds.
     fn paced_anims(&self) -> impl Iterator<Item = &str> {
         self.object_list
             .iter()
             .filter_map(|object| object.deploying_anim.as_deref())
+            .chain(
+                self.object_list
+                    .iter()
+                    .flat_map(|object| object.deploying_anims.iter().map(String::as_str)),
+            )
             .chain([
                 self.general.dominator_first_anim.as_str(),
                 self.general.dominator_second_anim.as_str(),
@@ -1937,9 +2143,43 @@ impl RuleSet {
         self.art_registry.scheduler_anim_types().hash(hasher);
         let mut types = self.anim_type_names.clone();
         types.extend(self.art_registry.scheduler_anim_types().iter().cloned());
+        let mut phobos_anim_owners = Vec::new();
+        let mut phobos_death_fact_flags = Vec::new();
         for name in types {
             name.hash(hasher);
-            self.art_registry.anim_runtime_config(&name).hash(hasher);
+            let config = self.art_registry.anim_runtime_config(&name);
+            config.hash(hasher);
+            if self.phobos()
+                && let Some(config) = config
+            {
+                if config.phobos_make_infantry_owner
+                    != crate::rules::ares_warhead::HouseSelector::Victim
+                    || config.phobos_create_unit.is_some()
+                {
+                    phobos_anim_owners.push((
+                        name.clone(),
+                        config.phobos_make_infantry_owner,
+                        config.phobos_create_unit,
+                    ));
+                }
+                if config.phobos_create_unit_inherit_facings
+                    || config.phobos_create_unit_inherit_turret_facings
+                {
+                    phobos_death_fact_flags.push((
+                        name,
+                        config.phobos_create_unit_inherit_facings,
+                        config.phobos_create_unit_inherit_turret_facings,
+                    ));
+                }
+            }
+        }
+        if !phobos_anim_owners.is_empty() {
+            b"phobos-anim-owner-v1".hash(hasher);
+            phobos_anim_owners.hash(hasher);
+        }
+        if !phobos_death_fact_flags.is_empty() {
+            b"phobos-anim-death-facts-v1".hash(hasher);
+            phobos_death_fact_flags.hash(hasher);
         }
         let buildings = self
             .object_list
@@ -1947,6 +2187,14 @@ impl RuleSet {
             .filter(|object| object.category == ObjectCategory::Building)
             .map(|object| (object.id.to_ascii_uppercase(), object))
             .collect::<BTreeMap<_, _>>();
+        // Phobos `Refinery.UseNormalActiveAnim=` changes the opening slots and
+        // the storage update, and ART is not part of `source_ini_hash`. Present,
+        // it adds a tag; absent, nothing is added, so older saves keep theirs.
+        let plays_refinery_normal = buildings.values().any(|object| {
+            self.art_registry
+                .resolve_metadata_entry(&object.id, &object.image)
+                .is_some_and(|entry| entry.refinery_use_normal_active_anim)
+        });
         for (name, object) in buildings {
             name.hash(hasher);
             object.powered.hash(hasher);
@@ -1976,6 +2224,9 @@ impl RuleSet {
                 .unwrap_or_default();
             slots.sort_by_key(|config| config.native_slot);
             slots.hash(hasher);
+        }
+        if self.phobos() && plays_refinery_normal {
+            b"phobos-refinery-normal-active-anim-v1".hash(hasher);
         }
     }
 

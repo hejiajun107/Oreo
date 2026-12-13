@@ -282,7 +282,10 @@ pub(crate) fn apply_unkillable_clamp(
         .get_mut(target_id)
         .expect("the gated target still exists");
     target.health.set(1);
-    target.estimated_health.reset(1);
+    entities
+        .estimated_health_mut(target_id)
+        .expect("the gated target still exists")
+        .reset(1);
     true
 }
 
@@ -627,7 +630,7 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut crate::sim::world::FrameEffects<'_>,
     ) {
-        if damage <= 0 || *self.reflected_warhead == Some(warhead_ref) {
+        if damage <= 0 || self.reflected_warhead == Some(warhead_ref) {
             return;
         }
         let Some(warhead) = self.interner.warhead_type(warhead_ref, rules) else {
@@ -839,7 +842,7 @@ impl Simulation {
             {
                 instance.reflect_damage_timer.start(frame, delay);
             }
-            *self.reflected_warhead = previous;
+            self.reflected_warhead = previous;
         }
     }
 

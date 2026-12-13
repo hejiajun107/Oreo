@@ -166,7 +166,7 @@ impl Simulation {
             (
                 "navigation_history",
                 digest(|h| {
-                    if let Some(zones) = &*self.map.zone_grid {
+                    if let Some(zones) = &self.map.zone_grid {
                         zones.fold_navigation_history(h);
                     }
                 }),
@@ -231,7 +231,7 @@ impl Simulation {
                     hash_playfield_authority(
                         self.playfield_bounds(),
                         self.playfield_size_height(),
-                        *self.playfield_revision,
+                        self.playfield_revision,
                         h,
                     )
                 }),
@@ -266,7 +266,7 @@ impl Simulation {
             (
                 "burrowing",
                 digest(|h| {
-                    if let Some(terrain) = &*self.map.resolved_terrain {
+                    if let Some(terrain) = &self.map.resolved_terrain {
                         terrain.hash_burrowing_permissions(h);
                     }
                 }),
@@ -364,26 +364,45 @@ impl Simulation {
     fn fold_state(&self, hasher: &mut impl Hasher) {
         let mut fog_digests = Vec::new();
         parallel::alongside(
-            || fog_digests = self.fog_digests(),
-            || self.fold_before_fog(hasher),
+            || {
+                #[cfg(feature = "unit-ai-split")]
+                let _g = crate::sim::world::hash_profile::Guard::new(
+                    crate::sim::world::hash_profile::FOG_DIGESTS,
+                );
+                fog_digests = self.fog_digests();
+            },
+            || {
+                #[cfg(feature = "unit-ai-split")]
+                let _g = crate::sim::world::hash_profile::Guard::new(
+                    crate::sim::world::hash_profile::BEFORE_FOG,
+                );
+                self.fold_before_fog(hasher)
+            },
         );
         let entities: Vec<_> = self.substrate.entities.values().collect();
         let mut entity_digests = Vec::new();
         let mut cells_or_entities_retain_dummy = false;
         parallel::alongside(
             || {
-                entity_digests =
-                    self::entity_digests(
-                        &self.substrate.entities,
-                        &self.bombs,
-                        &self.session,
-                        &entities,
-                    );
+                #[cfg(feature = "unit-ai-split")]
+                let _g = crate::sim::world::hash_profile::Guard::new(
+                    crate::sim::world::hash_profile::ENTITY_DIGESTS,
+                );
+                entity_digests = self::entity_digests(
+                    &self.substrate.entities,
+                    &self.bombs,
+                    &self.session,
+                    &entities,
+                );
                 cells_or_entities_retain_dummy =
                     cells_anchor_dummy(self.map.resolved_terrain.as_ref())
                         || entities_target_dummy(self.map.resolved_terrain.as_ref(), &entities);
             },
             || {
+                #[cfg(feature = "unit-ai-split")]
+                let _g = crate::sim::world::hash_profile::Guard::new(
+                    crate::sim::world::hash_profile::FOG_THROUGH_PROJECTILES,
+                );
                 fold_fog_through_projectiles(
                     &self.interner,
                     &self.fog,
@@ -457,7 +476,8 @@ impl Simulation {
         self.session.binary_frame().hash(hasher);
         self.planning.hash_state(hasher);
         hash_ion_blasts(&self.ion_blasts, hasher);
-        #[cfg(feature = "phobos")]
+        // The per-warhead creation-interval counters decide later detonations
+        // in every build; an untouched runtime contributes no bytes.
         self.warhead_anim_runtime.hash_state(hasher);
         // ScenarioClass's RNG; Main is a process global.
         self.scenario_rng.hash_state(hasher);
@@ -500,10 +520,14 @@ impl Simulation {
         }
         self.team_script_vm
             .hash_state(self.session.binary_frame() as i32, hasher);
+        if !self.auto_death_objects.is_empty() {
+            b"phobos-auto-death-objects-v1".hash(hasher);
+            self.auto_death_objects.hash(hasher);
+        }
         hash_playfield_authority(
             self.playfield_bounds(),
             self.playfield_size_height(),
-            *self.playfield_revision,
+            self.playfield_revision,
             hasher,
         );
 
@@ -525,7 +549,7 @@ impl Simulation {
         }
         self.load_objects.hash_state(hasher);
         // Path searches waiting for the next frame's batch.
-        if let Some(batch) = &*self.path_batch {
+        if let Some(batch) = &self.path_batch {
             b"path-batch-v2".hash(hasher);
             batch.hash(hasher);
         }
@@ -536,7 +560,7 @@ impl Simulation {
             b"scan-batch-v1".hash(hasher);
         }
         // Whether turns draw from their own streams (`turn_streams`).
-        if *self.turn_streams {
+        if self.turn_streams {
             b"turn-streams-v1".hash(hasher);
         }
 
@@ -1512,18 +1536,37 @@ fn entity_digests(
     // one up instead.
     let store = entity_store;
     let mut owed = store.owed_in_value_order();
+    let mut hot_rows = if owed.len() == entities.len() {
+        store.hot_in_value_order()
+    } else {
+        Vec::new()
+    };
     if owed.len() != entities.len() {
         owed = entities
             .iter()
             .map(|entity| store.owed_visits(entity.stable_id()))
             .collect();
+        hot_rows = entities
+            .iter()
+            .map(|entity| {
+                store
+                    .hot_of(entity.stable_id())
+                    .expect("hashed entity is stored")
+            })
+            .collect();
     }
-    let entities: Vec<(&GameEntity, u32)> = entities.iter().copied().zip(owed).collect();
+    let entities: Vec<(&GameEntity, crate::sim::entity_store::HotRow, u32)> = entities
+        .iter()
+        .copied()
+        .zip(hot_rows)
+        .zip(owed)
+        .map(|((entity, hot), owed)| (entity, hot, owed))
+        .collect();
     digests(
         &entities,
         entities.len() >= 4096,
-        |&(entity, owed), hasher| {
-            hash_entity_owed(entity, bombs, frame, owed, hasher);
+        |&(entity, hot, owed), hasher| {
+            hash_entity_owed(entity, hot, bombs, frame, owed, hasher);
             if network {
                 entity.seldom.discovery.hash_network(hasher);
             }

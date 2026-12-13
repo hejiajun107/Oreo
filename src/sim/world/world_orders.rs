@@ -74,6 +74,13 @@ impl<'a> ControlProjection<'a> {
         }
     }
 
+    /// Whether `viewer` is a defeated house (including seated observers after
+    /// frame 1), whose entire map is revealed without FogOfWar hiding live
+    /// buildings.
+    pub fn viewer_is_defeated(&self, viewer: Option<InternedId>) -> bool {
+        crate::sim::world::viewer_is_defeated(self.houses, viewer)
+    }
+
     pub(super) fn uses_player_pointer(&self) -> bool {
         self.session.native_player_identity() == NativePlayerIdentity::PlayerPointer
     }
@@ -2189,7 +2196,7 @@ fn techno_controllable_for(
     control: Option<&ControlProjection<'_>>,
     player_actor: impl FnOnce(InternedId) -> bool,
 ) -> bool {
-    let Some(actor) = entities.get(id) else {
+    let Some((slot, actor)) = entities.get_in_hot_slot(id) else {
         return false;
     };
     let Some(object) = interner.object_type(actor.type_ref(), rules) else {
@@ -2222,7 +2229,10 @@ fn techno_controllable_for(
         || actor.deactivated.is_offline()
         // Firestorm 2.0 `Can_Player_Move` 0x00631E40 asks Is_Immobilized,
         // which also holds a webbed infantryman (`0x004D5B10`).
-        || actor.is_immobilized(session.binary_frame() as i32)
+        || actor.is_immobilized(
+            session.binary_frame() as i32,
+            entities.unit_death_counter_at(slot),
+        )
     {
         return false;
     }
@@ -2328,13 +2338,13 @@ fn techno_active_for(
     rules: &RuleSet,
     player_actor: impl FnOnce(InternedId) -> bool,
 ) -> bool {
-    let Some(actor) = entities.get(id) else {
+    let Some((slot, actor)) = entities.get_in_hot_slot(id) else {
         return false;
     };
     // Firestorm 2.0 `Can_Player_Fire` 0x00632160 asks Is_Immobilized,
     // which also refuses a webbed infantryman (`0x004D5B10`).
     !actor.deactivated.is_offline()
-        && !actor.is_immobilized(binary_frame as i32)
+        && !actor.is_immobilized(binary_frame as i32, entities.unit_death_counter_at(slot))
         && player_actor(actor.owner())
         && interner
             .object_type(actor.type_ref(), rules)
@@ -3729,7 +3739,7 @@ mod repair_notification_tests {
         sim.session.set_game_mode(
             crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
         );
-        *sim.scenario_rng = crate::sim::rng::SimRng::new(0);
+        sim.scenario_rng = crate::sim::rng::SimRng::new(0);
         let bytes = crate::sim::snapshot::GameSnapshot::save(&sim, 0, 0, "notification", 0);
         let restore = || {
             crate::sim::snapshot::GameSnapshot::load(&bytes)

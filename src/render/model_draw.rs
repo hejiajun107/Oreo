@@ -49,6 +49,8 @@
 //! game pixel to match SHP buildings. The detailed preset allows up to
 //! 1.5. Both shade using a fixed isometric light and resolve contact shadows
 //! from supersampled model depth before ordinary cell lighting.
+//! The experimental shp preset also stays at native pixels and uses a
+//! separate short highlight ramp and ink treatment for small units.
 //!
 //! Model space: glTF +Y is up, +Z forward and +X left. A model draws with
 //! +Z along the voxel hull's X (forward), X along its Y and +Y along its Z,
@@ -86,6 +88,7 @@ enum ModelStyle {
     Original,
     Building,
     Detailed,
+    Shp,
 }
 
 impl ModelStyle {
@@ -94,14 +97,24 @@ impl ModelStyle {
         *STYLE.get_or_init(|| match std::env::var("OREO_MODEL_STYLE").as_deref() {
             Ok("building") => Self::Building,
             Ok("detailed") => Self::Detailed,
+            Ok("shp") => Self::Shp,
             _ => Self::Original,
         })
+    }
+
+    // Stored in Draw.view.w. The two building presets differ in atlas scale only.
+    fn light_profile(self, mode: ModelLight) -> f32 {
+        match (self, mode) {
+            (_, ModelLight::Diffuse) | (Self::Original, _) => 0.0,
+            (Self::Building | Self::Detailed, ModelLight::Unit) => 1.0,
+            (Self::Shp, ModelLight::Unit) => 2.0,
+        }
     }
 
     fn pixel_scale(self, zoom: f32) -> f32 {
         match self {
             Self::Original => zoom,
-            Self::Building => 1.0,
+            Self::Building | Self::Shp => 1.0,
             Self::Detailed => zoom.min(1.5),
         }
     }
@@ -1249,8 +1262,8 @@ fn write_block(
             out.extend_from_slice(&value.to_le_bytes());
         }
     }
-    let relief = ModelStyle::selected() != ModelStyle::Original && mode == ModelLight::Unit;
-    for value in [viewer.x, viewer.y, viewer.z, if relief { 1.0 } else { 0.0 }] {
+    let style = ModelStyle::selected().light_profile(mode);
+    for value in [viewer.x, viewer.y, viewer.z, style] {
         out.extend_from_slice(&value.to_le_bytes());
     }
     for value in vpl_curve {
@@ -1925,11 +1938,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shp_profile_is_separate_from_building_and_diffuse_lighting() {
+        for (style, profile) in [
+            (ModelStyle::Original, 0.),
+            (ModelStyle::Building, 1.),
+            (ModelStyle::Detailed, 1.),
+            (ModelStyle::Shp, 2.),
+        ] {
+            assert_eq!(style.light_profile(ModelLight::Unit), profile);
+            assert_eq!(style.light_profile(ModelLight::Diffuse), 0.);
+        }
+    }
+
+    #[test]
     fn sprite_lighting_does_not_supersize_the_atlas_on_zoom() {
         for (style, scale) in [
             (ModelStyle::Original, 3.),
             (ModelStyle::Building, 1.),
             (ModelStyle::Detailed, 1.5),
+            (ModelStyle::Shp, 1.),
         ] {
             assert_eq!(page_scale(1024, style.pixel_scale(3.), 8192).1, scale);
             assert_eq!(page_scale(1024, style.pixel_scale(0.5), 8192).1, 1.);

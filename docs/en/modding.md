@@ -562,3 +562,5 @@ Campaigns aren't finished yet, so test your mod in skirmish. If a mod
 that only changes data files looks or plays differently here than in the original, that's
 a bug. Tell us on [Discord](https://discord.gg/kmjRUn5m5F) or
 [open an issue](https://github.com/YuriPlanet/vera20k/issues).
+
+- [Corridor A*](../../src/sim/pathfinding/README.md#corridor-a) coordinates group movement through narrow passages and over bridges by default. Set `[General] AStarCorridor=no` in the map or rules INI to restore the original pathfinder for everyone in the match.

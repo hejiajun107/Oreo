@@ -415,6 +415,10 @@ fn production_world_a_sampling_matches_cpu_source_at_fractional_scroll_and_zoom(
     let depth = gpu.target(size, wgpu::TextureFormat::Depth32Float);
     let dv = depth.create_view(&Default::default());
     for zoom in [0.75, 1.0, 1.5, 2.0] {
+        // Invert the shifted block edge used by tactical_a.wgsl. At 0.75x
+        // the centre of pixel 4 is on an unshifted boundary (4.5 / .75 = 6),
+        // so the 1/64 pixel bias keeps it in world texel 5.
+        let shift = if zoom == 1.0 { 0.0 } else { 1.0 / 64.0 };
         for scroll in [[13.25_f32, -7.25_f32], [13.75, -7.75]] {
             batch.update_camera_on_queue(
                 &gpu.queue,
@@ -532,8 +536,8 @@ fn production_world_a_sampling_matches_cpu_source_at_fractional_scroll_and_zoom(
                                 127
                             } else {
                                 cpu_a([
-                                    (x as f32 + 0.5) / zoom + cam.camera_pos[0],
-                                    (y as f32 + 0.5) / zoom + cam.camera_pos[1],
+                                    (x as f32 + 0.5 - shift) / zoom + cam.camera_pos[0],
+                                    (y as f32 + 0.5 - shift) / zoom + cam.camera_pos[1],
                                 ])
                             };
                             let offset = ((y * size[0] + x) * 4) as usize;

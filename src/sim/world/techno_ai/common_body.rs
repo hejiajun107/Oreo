@@ -99,12 +99,17 @@ fn veterancy_promotion_step(
     id: u64,
     rules: &RuleSet,
 ) -> Option<crate::sim::combat::veterancy::Promotion> {
-    let entity = substrate
+    if !substrate
         .entities
-        .get_mut_if(id, |entity| entity.veterancy.rank_changed())?;
+        .get(id)
+        .is_some_and(|entity| entity.veterancy.rank_changed())
+    {
+        return None;
+    }
+    let (entity, flashing) = substrate.entities.get_mut_with_flashing(id)?;
     let promotion = entity
         .veterancy
-        .sample_promotion(&mut entity.flashing, rules.general.elite_flash_timer)?;
+        .sample_promotion(flashing, rules.general.elite_flash_timer)?;
     let owner = entity.owner();
     // The promoted object's type is already interned on the entity; carry it
     // out so the accessibility line can name the game's own object without a
@@ -227,6 +232,11 @@ fn house_heal_arm(
     rules: &RuleSet,
     infantry: bool,
 ) {
+    // The frame test reads only the frame and Rules, so it goes first
+    // (VERA-only order; [`house_heal_count`] repeats it).
+    if !house_heal_arm_frame(session.binary_frame(), rules, infantry) {
+        return;
+    }
     let Some(entity) = substrate.entities.get(id) else {
         return;
     };
@@ -1132,13 +1142,11 @@ pub(super) fn iron_tint_step(
         curtain.update_tint(frame, scenario_rng);
     }
     if building
-        && let Some(entity) = substrate
+        && let Some(tint) = substrate
             .entities
-            .get_mut_if(id, |entity| entity.airstrike_tint.updates(airstrike_active))
+            .airstrike_tint_mut_if(id, |tint| tint.updates(airstrike_active))
     {
-        entity
-            .airstrike_tint
-            .update_tint(frame, airstrike_active, scenario_rng);
+        tint.update_tint(frame, airstrike_active, scenario_rng);
     }
 }
 
@@ -1189,15 +1197,80 @@ pub(super) fn illegal_target_drop_step(
     id: u64,
     rules: &RuleSet,
 ) {
-    use crate::sim::combat::{TargetKind, fire_error::FireError};
-    if !illegal_target_drop_frame(session.binary_frame()) {
+    if !illegal_target_drops(
+        occupancy,
+        entities,
+        bombs,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        session,
+        fog,
+        alliances,
+        active_wave_links,
+        houses,
+        terrain,
+        overlays,
+        power_states,
+        id,
+        rules,
+    ) {
         return;
     }
+    //6FA4CB dispatches class+3C8 before this object's mission handler:
+    // Infantry51B1F0 clears68D/requests its action and invalidates5E0.
+    leave_target_represented(
+        entities,
+        call_follow_ups,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        session,
+        alliances,
+        houses,
+        terrain,
+        overlays,
+        id,
+        None,
+        rules,
+        true,
+    )
+    .expect("the queried target-drop receiver remains present");
+}
+
+/// Whether [`illegal_target_drop_step`] drops `id`'s target now: the frame
+/// is a sixteenth ([`illegal_target_drop_frame`]), the target resolves, the
+/// mission is neither Capture nor Sabotage, and GetFireError without range
+/// answers ILLEGAL or CANT for the weapon SelectWeapon picks. Only reads:
+/// a steady object's visit asks it too, beside the others
+/// (`world::steady_ai::steady_visit_acts`).
+pub(in crate::sim::world) fn illegal_target_drops(
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    bombs: &crate::sim::bomb::BombList,
+    voxel_anims: &VoxelAnimStore,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    active_wave_links: &ActiveWaveLinks,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    overlays: Option<&OverlayGrid>,
+    power_states: &PowerStates,
+    id: u64,
+    rules: &RuleSet,
+) -> bool {
+    use crate::sim::combat::{TargetKind, fire_error::FireError};
+    if !illegal_target_drop_frame(session.binary_frame()) {
+        return false;
+    }
     let Some(entity) = entities.get(id) else {
-        return;
+        return false;
     };
     let Some(target) = entity.attack_target.target() else {
-        return;
+        return false;
     };
     // A target that no longer resolves never reaches this check natively
     // (`PointerExpired` clears it first); the Attack handler owns VERA's
@@ -1206,10 +1279,10 @@ pub(super) fn illegal_target_drop_step(
         && crate::sim::combat::resolve_target_coords(&target, entities, terrain_objects, terrain)
             .is_none()
     {
-        return;
+        return false;
     }
     if matches!(entity.mission.current().raw(), 8 | 0x11) {
-        return;
+        return false;
     }
     let weapon = target_scan::select_weapon(
         entities,
@@ -1230,7 +1303,7 @@ pub(super) fn illegal_target_drop_step(
             .get(id)
             .is_some_and(|entity| entity.category() == EntityCategory::Aircraft)
     {
-        return;
+        return false;
     }
     let code = target_scan::fire_error_at(
         occupancy,
@@ -1253,27 +1326,7 @@ pub(super) fn illegal_target_drop_step(
         weapon,
         false,
     );
-    if matches!(code, FireError::Illegal | FireError::Cant) {
-        //6FA4CB dispatches class+3C8 before this object's mission handler:
-        // Infantry51B1F0 clears68D/requests its action and invalidates5E0.
-        leave_target_represented(
-            entities,
-            call_follow_ups,
-            voxel_anims,
-            interner,
-            terrain_objects,
-            session,
-            alliances,
-            houses,
-            terrain,
-            overlays,
-            id,
-            None,
-            rules,
-            true,
-        )
-        .expect("the queried target-drop receiver remains present");
-    }
+    matches!(code, FireError::Illegal | FireError::Cant)
 }
 
 /// Whether [`illegal_target_drop_step`] asks at `frame`: every sixteenth
@@ -1428,8 +1481,7 @@ pub(super) fn target_reach_step(
 }
 
 /// Whether [`target_reach_step`] asks about the target `entity` (`id`)
-/// holds: a Unit or Infantry outside a team with no NavCom. A steady
-/// object's visit asks it too (`world::steady_ai`).
+/// holds: a Unit or Infantry outside a team with no NavCom.
 pub(in crate::sim::world) fn target_reach_asks(
     teams: &TeamScriptVm,
     id: u64,
@@ -1440,6 +1492,58 @@ pub(in crate::sim::world) fn target_reach_asks(
         EntityCategory::Unit | EntityCategory::Infantry
     ) && teams.team_of(id).is_none()
         && entity.navigation.nav_com().is_none()
+}
+
+/// Whether [`target_reach_step`] would act past its read-only reachability
+/// check (`0x006FAB48`): returns `false` when the target is reachable by a
+/// non-rider Foot, so steady fighters on open ground stay on the fast path.
+pub(in crate::sim::world) fn target_reach_acts(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    entities: &EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    teams: &TeamScriptVm,
+    zone_grid: Option<&crate::sim::pathfinding::zone_map::ZoneGrid>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+    entity: &GameEntity,
+    rules: &RuleSet,
+) -> bool {
+    use crate::sim::combat::TargetKind;
+    let Some(target) = entity.attack_target.target() else {
+        return false;
+    };
+    if !target_reach_asks(teams, id, entity) {
+        return false;
+    }
+    if matches!(target, TargetKind::Entity(_))
+        && crate::sim::combat::resolve_target_coords(&target, entities, terrain_objects, terrain)
+            .is_none()
+    {
+        return false;
+    }
+    if entity.passenger_role().in_open_transport() {
+        return true;
+    }
+    !foot_is_in_same_zone_as(
+        playfield_bounds,
+        playfield_size_height,
+        entities,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        session,
+        teams,
+        zone_grid,
+        terrain,
+        id,
+        target,
+        rules,
+    )
+    .unwrap_or(true)
 }
 
 /// `TechnoClass::AI_Update @ 0x006FA30C..0x006FA46C`, every frame after the
@@ -1521,32 +1625,72 @@ pub(in crate::sim::world) fn allied_target_drops(
     id: u64,
     rules: &RuleSet,
 ) -> bool {
-    use crate::sim::combat::{TargetKind, combat_weapon};
     let Some(entity) = entities.get(id) else {
         return false;
     };
+    allied_target_drops_entity(
+        playfield_bounds,
+        entities,
+        interner,
+        type_tech_levels,
+        session,
+        alliances,
+        houses,
+        terrain,
+        id,
+        entity,
+        rules,
+    )
+}
+
+/// [`allied_target_drops`] when the caller already resolved `entity`, avoiding
+/// a repeat id hash lookup and skipping cold target & type lookups on the
+/// common non-allied combat path.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::sim::world) fn allied_target_drops_entity(
+    playfield_bounds: Option<PlayfieldBounds>,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    session: &ScenarioSession,
+    alliances: &HouseAlliances,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+    entity: &GameEntity,
+    rules: &RuleSet,
+) -> bool {
+    use crate::sim::combat::{TargetKind, combat_weapon};
     // The target is read before the house only to spare an object without
     // one the house lookups; neither test writes (VERA-only order).
-    let Some(target) = entity.attack_target.target() else {
+    let Some(target_kind) = entity.attack_target.target() else {
         return false;
     };
-    let house = combat_weapon::controlled_transport_house(entities, rules, interner, entity)
-        .unwrap_or(entity.owner());
+    let house = if entity.passenger_role().transporter().is_some() {
+        combat_weapon::controlled_transport_house(entities, rules, interner, entity)
+            .unwrap_or(entity.owner())
+    } else {
+        entity.owner()
+    };
     if owner_is_human(session, houses, house) {
+        return false;
+    }
+    // `0x004F9AF0` tests the target's Object flag first: a cell is never
+    // allied. Read target ownership directly from the dense `owners` column so
+    // non-allied targets never chase the cold `GameEntity` record.
+    let target_slot = match target_kind {
+        TargetKind::Entity(target_id) => entities.slot_of(target_id),
+        _ => None,
+    };
+    let allied = target_slot.is_some_and(|slot| {
+        combat_weapon::is_ally_by_object(Some(alliances), interner, house, entities.owner_at(slot))
+    });
+    if !rules.ares() && !allied {
         return false;
     }
     let Some(obj) = interner.object_type(entity.type_ref(), rules) else {
         return false;
     };
-    // `0x004F9AF0` tests the target's Object flag first: a cell is never
-    // allied.
-    let target = match target {
-        TargetKind::Entity(target_id) => entities.get(target_id),
-        _ => None,
-    };
-    let allied = target.is_some_and(|target| {
-        combat_weapon::is_ally_by_object(Some(alliances), interner, house, target.owner())
-    });
     // Ares 3.0 TechnoClass_Update_LoseTarget (1004E4C0, hook 0x6FA361): a
     // healer (`0x006F3970(-1) < 0`) keeps an allied target and takes a
     // non-allied one, a cell included, to the drop below (0x006FA39D);
@@ -1559,6 +1703,7 @@ pub(in crate::sim::world) fn allied_target_drops(
     if !drops {
         return false;
     }
+    let target = target_slot.and_then(|slot| entities.get_slot(slot));
     let target_obj = target.and_then(|target| interner.object_type(target.type_ref(), rules));
     if target.is_some() && target_obj.is_none() {
         return false;
@@ -1781,6 +1926,98 @@ pub(in crate::sim::world) fn behind_indicator_cell(
         .zip(u16::try_from(coord.y / 256).ok())
 }
 
+/// Return the indicator position only when its cell hides the object.
+#[allow(clippy::too_many_arguments)]
+fn hiding_coord(
+    hidden_occupation: &HiddenOccupationGrid,
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    terrain_objects: &TerrainObjectStore,
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: u64,
+    entity: &GameEntity,
+    object: &crate::rules::object_type::ObjectType,
+) -> Option<crate::sim::anim_class::AnimWorldCoord> {
+    behind_indicator_coord(
+        hidden_occupation,
+        entities,
+        terrain_objects,
+        terrain,
+        id,
+        entity,
+        object,
+    )
+    .filter(|&coord| {
+        behind_indicator_cell(coord)
+            .is_some_and(|(rx, ry)| hidden_occupation.cell_hides_objects(occupancy, rx, ry))
+    })
+}
+
+/// A hidden object needs the configured `[General] Behind=` animation
+/// only when it has normal visibility and no indicator of its own.
+fn behind_indicator_type<'r>(
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    entity: &GameEntity,
+    rules: &'r RuleSet,
+) -> Option<&'r str> {
+    if entity.behind_anim().is_some()
+        || screen_visual_character(interner, session, fog, alliances, entity, rules) != 0
+    {
+        return None;
+    }
+    rules.general.behind.as_deref()
+}
+
+/// Whether the next indicator update can change state without a wake.
+/// Each failed attempt to create the animation consumes an object ID.
+/// A change in the hidden count wakes the building. At a count of one,
+/// ground occupancy also matters. An Ares custom foundation can leave the
+/// building's reference cell empty, allowing another building to enter or
+/// leave that cell without waking this one.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::sim::world) fn behind_indicator_may_act(
+    hidden_occupation: &HiddenOccupationGrid,
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    terrain_objects: &TerrainObjectStore,
+    terrain: Option<&ResolvedTerrainGrid>,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    id: u64,
+    entity: &GameEntity,
+    object: &crate::rules::object_type::ObjectType,
+    rules: &RuleSet,
+) -> bool {
+    let Some((rx, ry)) = behind_indicator_coord(
+        hidden_occupation,
+        entities,
+        terrain_objects,
+        terrain,
+        id,
+        entity,
+        object,
+    )
+    .and_then(behind_indicator_cell) else {
+        return entity.behind_anim().is_some();
+    };
+    if hidden_occupation.count(rx, ry) == 1
+        && occupancy.listed_layer(rx, ry, id)
+            != Some(crate::sim::movement::locomotor::MovementLayer::Ground)
+    {
+        return true;
+    }
+    if hidden_occupation.cell_hides_objects(occupancy, rx, ry) {
+        behind_indicator_type(interner, session, fog, alliances, entity, rules).is_some()
+    } else {
+        entity.behind_anim().is_some()
+    }
+}
+
 /// `TechnoClass::AI_Update @ 0x006FA24A..0x006FA30C`, before the allied
 /// target drop: an object whose type has `CanBeHidden=` (TechnoType `+0x724`)
 /// and that is not an Aircraft (vt+0x2C 2), standing on a Cell that hides it
@@ -1811,6 +2048,7 @@ pub(in crate::sim::world) fn behind_indicator_cell(
 /// RESIDUAL: when BEHIND's art never bound, the spawn takes a native unique
 /// ID and fails each frame; native instead constructs a default-type Anim
 /// that expires and is rebuilt. Neither draws. No RNG draws or timer writes.
+/// A building that fails it stays awake ([`behind_indicator_may_act`]).
 pub(super) fn behind_indicator_step(
     object_placement_scope_depth: u32,
     substrate: &mut crate::sim::world::ObjectSubstrate,
@@ -1846,8 +2084,9 @@ pub(super) fn behind_indicator_step(
     let Some(object) = interner.object_type(entity.type_ref(), rules) else {
         return;
     };
-    let coord = behind_indicator_coord(
+    let coord = hiding_coord(
         &substrate.hidden_occupation,
+        &substrate.occupancy,
         &substrate.entities,
         &*terrain_objects,
         resolved_terrain.as_ref(),
@@ -1855,10 +2094,7 @@ pub(super) fn behind_indicator_step(
         entity,
         object,
     );
-    let hidden = coord
-        .and_then(behind_indicator_cell)
-        .is_some_and(|(rx, ry)| substrate.cell_hides_objects(rx, ry));
-    if !hidden {
+    let Some(coord) = coord else {
         // A quiet unit holds no Behind anim (`world::quiet_units`).
         if !substrate.entities.is_quiet(id)
             && let Some(anim) = substrate
@@ -1895,13 +2131,9 @@ pub(super) fn behind_indicator_step(
             );
         }
         return;
-    }
-    if screen_visual_character(&*interner, session, &*fog, alliances, entity, rules) != 0
-        || entity.behind_anim().is_some()
-    {
-        return;
-    }
-    let (Some(name), Some(coord)) = (rules.general.behind.as_deref(), coord) else {
+    };
+    let Some(name) = behind_indicator_type(&*interner, session, &*fog, alliances, entity, rules)
+    else {
         return;
     };
     let type_name = interner.intern(name);
@@ -2296,15 +2528,11 @@ pub(super) fn techno_common_post(
 /// and the reach slot. Buildings step at4509DE in their existing
 /// UpdateAnimation owner. A quiet unit's clock stands still
 /// (`world::quiet_units`); a steady object's counted visit runs this step
-/// alone (`world::steady_ai`).
+/// with its visit counter, and a Gattling's with its sound step
+/// (`world::steady_ai`).
 pub(in crate::sim::world) fn stage_step(entities: &mut EntityStore, binary_frame: u32, id: u64) {
-    let now = binary_frame as i32;
-    if !entities.is_quiet(id)
-        && let Some(entity) = entities.get_mut_if(id, |entity| {
-            entity.category() != EntityCategory::Structure && entity.native_stage().advances(now)
-        })
-    {
-        entity.tick_native_stage(now);
+    if !entities.is_quiet(id) {
+        entities.tick_non_building_stage_if_due(id, binary_frame as i32);
     }
 }
 
@@ -2314,18 +2542,19 @@ pub(in crate::sim::world) fn stage_step(entities: &mut EntityStore, binary_frame
 /// A building whose countdown ran and flipped its flash phase relights its
 /// slot anims (`0x006FAC62..0x006FACC8`).
 fn flash_step(substrate: &mut ObjectSubstrate, id: u64, frame: u32) {
-    if !ai_alive(substrate, id) {
-        return;
-    }
-    let Some(entity) = substrate
-        .entities
-        .get_mut_if(id, |entity| entity.flashing.counting())
-    else {
+    let Some((slot, entity)) = substrate.entities.get_in_hot_slot(id) else {
         return;
     };
-    let was_flashed = entity.flashing.flashed();
-    let flipped = entity.flashing.tick() && entity.flashing.flashed() != was_flashed;
-    if flipped && entity.category() == EntityCategory::Structure {
+    if !entity.is_object_alive() || !substrate.entities.flashing_at(slot).counting() {
+        return;
+    }
+    let category = entity.category();
+    let Some(flashing) = substrate.entities.flashing_mut(id) else {
+        return;
+    };
+    let was_flashed = flashing.flashed();
+    let flipped = flashing.tick() && flashing.flashed() != was_flashed;
+    if flipped && category == EntityCategory::Structure {
         substrate.relight_building_anims(id, frame);
     }
 }
@@ -2456,7 +2685,9 @@ pub(super) fn clear_passive_target_off_mission(
     id: u64,
     rules: &RuleSet,
 ) {
-    if !entities.get(id).is_some_and(off_mission_clear_drops) {
+    if !entities.get_in_hot_slot(id).is_some_and(|(slot, entity)| {
+        off_mission_clear_drops(entity, entities.passive_scan_at(slot))
+    }) {
         return;
     }
     let _ = crate::sim::mission::authority::leave_target_represented(
@@ -2475,16 +2706,19 @@ pub(super) fn clear_passive_target_off_mission(
         rules,
         true,
     );
-    if let Some(entity) = entities.get_mut(id) {
-        entity.passive_scan.clear_acquired();
+    if let Some(scan) = entities.passive_scan_mut(id) {
+        scan.clear_acquired();
     }
 }
 
 /// Whether [`clear_passive_target_off_mission`] drops `entity`'s target. It
 /// reads the object alone, so a steady object's mark asks it
 /// (`world::steady_ai`).
-pub(in crate::sim::world) fn off_mission_clear_drops(entity: &GameEntity) -> bool {
+pub(in crate::sim::world) fn off_mission_clear_drops(
+    entity: &GameEntity,
+    passive_scan: crate::sim::world::PassiveScan,
+) -> bool {
     entity.attack_target.target().is_some()
-        && entity.passive_scan.acquired()
+        && passive_scan.acquired()
         && PASSIVE_TARGET_CLEAR_MISSIONS.contains(&entity.passive_acquire_mission())
 }

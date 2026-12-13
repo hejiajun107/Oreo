@@ -2015,6 +2015,36 @@ pub(crate) fn post_layout_edit(
     );
 }
 
+/// Confirm a coordinated move after the command queue accepts it.
+pub(crate) fn post_move_together(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    diag: &DiagnosticsState,
+    frontend: &FrontendState,
+    match_state: &mut MatchState,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+    settings: &RetailOptionsProfile,
+) {
+    post_grey_row(
+        platform,
+        renderer,
+        diag,
+        frontend,
+        match_state,
+        rules_source,
+        shell_rules,
+        strings,
+        sounds,
+        settings,
+        &crate::i18n::tr("VERA:MoveTogether"),
+        false,
+        false,
+    );
+}
+
 /// VERA formation lock (`context_order::toggle_formation_lock`): say that
 /// the selection's units were locked, and how many, or unlocked. gamemd has
 /// no such line, so the text is VERA's own.

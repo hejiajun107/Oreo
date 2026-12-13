@@ -325,11 +325,9 @@ pub struct WeaponType {
     pub(crate) phobos_weapon_targeting: crate::rules::phobos_airburst::PhobosWeaponTargeting,
     /// Phobos `WeaponTypeExt::Laser_IsSingleColor` (`IsSingleColor=`): a
     /// simulated child laser draws one color instead of the inner/outer pair.
-    #[cfg(feature = "phobos")]
     pub phobos_laser_is_single_color: bool,
     /// Phobos `WeaponTypeExt::LaserThickness` (`LaserThickness=`,
     /// constructor default 3): a simulated child laser's line count.
-    #[cfg(feature = "phobos")]
     pub phobos_laser_thickness: i32,
     /// Phobos `WeaponTypeExt::Beam_IsHouseColor` (`Beam.IsHouseColor=`): a
     /// simulated child radiation beam takes the firing House's laser color.
@@ -602,11 +600,9 @@ impl WeaponType {
             phobos_weapon_targeting: crate::rules::phobos_airburst::read_weapon_targeting(section),
             // Phobos `Valueable<T>` reads through the shared Ares parser: a
             // failed conversion keeps the constructor's value.
-            #[cfg(feature = "phobos")]
             phobos_laser_is_single_color: crate::rules::ares_switch::not_ares_read(|| {
                 section.read_ares_bool("IsSingleColor", false)
             }),
-            #[cfg(feature = "phobos")]
             phobos_laser_thickness: crate::rules::ares_switch::not_ares_read(|| {
                 section.read_ares_int("LaserThickness", 3)
             }),

@@ -51,7 +51,8 @@ pub(super) fn snapshot_mover(
     entity_id: u64,
     playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
 ) -> Option<MoverSnapshot> {
-    let e = entities.get(entity_id)?;
+    let (slot, e) = entities.get_in_hot_slot(entity_id)?;
+    let mover_facts = entities.mover_facts_at(slot);
     Some(MoverSnapshot {
         category: e.category(),
         speed_type: e.locomotor.as_ref().map(|l| l.speed_type()),
@@ -60,8 +61,8 @@ pub(super) fn snapshot_mover(
             .as_ref()
             .map(|l| l.movement_zone())
             .unwrap_or(MovementZone::Normal),
-        omni_crusher: e.mover_facts.omni_crusher(),
-        regular_crusher: e.mover_facts.regular_crusher(),
+        omni_crusher: mover_facts.omni_crusher(),
+        regular_crusher: mover_facts.regular_crusher(),
         locomotor_kind: e.locomotor.as_ref().map(|l| l.active_kind()),
         allow_zone_hierarchy: playfield_bounds.is_none() || e.in_playfield(),
     })
@@ -262,6 +263,7 @@ impl FootPathRequest {
     /// allowHS, [`Simulation::foot_search_allows_hierarchy`].
     ///
     /// [`Simulation::foot_search_allows_hierarchy`]: crate::sim::world::Simulation::foot_search_allows_hierarchy
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn search(
         &self,
         goal: crate::sim::components::DriveCoord,
@@ -269,6 +271,18 @@ impl FootPathRequest {
         ctx: PathfindingContext<'_>,
         foot_entry: &dyn crate::sim::pathfinding::SearchFootEntry,
         allow_zone_hierarchy: bool,
+    ) -> Result<Vec<i32>, super::movement_path::MovePathFailure> {
+        self.search_with(goal, entities, ctx, foot_entry, allow_zone_hierarchy, None)
+    }
+
+    pub(super) fn search_with<E: crate::sim::pathfinding::SearchFootEntry + ?Sized>(
+        &self,
+        goal: crate::sim::components::DriveCoord,
+        entities: &EntityStore,
+        ctx: PathfindingContext<'_>,
+        foot_entry: &E,
+        allow_zone_hierarchy: bool,
+        threat_memo: Option<&crate::sim::pathfinding::zone_hierarchy::ThreatPrecheckMemo>,
     ) -> Result<Vec<i32>, super::movement_path::MovePathFailure> {
         use super::movement_path::MovePathFailure;
         let snap = &self.visit.snap;
@@ -299,7 +313,7 @@ impl FootPathRequest {
             ctx.blocker_neighbor_counts.is_some() == ctx.path_grid.is_some(),
             "path build on a pass that skipped the blocker plane; see pass_may_build_paths"
         );
-        super::movement_path::find_move_path(
+        super::movement_path::find_move_path_with(
             ctx,
             start,
             layer,
@@ -312,6 +326,7 @@ impl FootPathRequest {
             self.urgency,
             allow_zone_hierarchy,
             foot_entry,
+            threat_memo,
         )
     }
 }
@@ -357,6 +372,7 @@ fn advance_ordinary_mover(
     rules: &crate::rules::ruleset::RuleSet,
     houses: &crate::sim::houses::Houses,
     effects: &mut MovementPassEffects,
+    pace: Option<&super::path_batch::PathBatch>,
     entry: VisitEntry,
 ) {
     let PassGrids {
@@ -453,10 +469,7 @@ fn advance_ordinary_mover(
             .filter(|entity| infantry::is_prone_for_damage(entity))
             .and_then(|entity| interner.object_type(entity.type_ref(), rules));
         let prone_crawls = prone_type.map(|obj| obj.crawls);
-        #[cfg(feature = "phobos")]
-        let prone_multiplier = prone_type.map(|obj| rules.prone_speed_for(obj));
-        #[cfg(not(feature = "phobos"))]
-        let prone_multiplier = None;
+        let prone_multiplier = prone_type.and_then(|obj| rules.prone_speed_for(obj));
         OrdinaryMoverVisit {
             snap,
             walk_position_before_step,
@@ -569,6 +582,7 @@ fn advance_ordinary_mover(
     super::walk_step::advance(
         entity,
         adjusted_speed,
+        super::path_batch::group_pace::walk_limit(pace, entity_id),
         prone_crawls,
         prone_multiplier,
         native_frame,
@@ -880,17 +894,17 @@ pub(crate) fn tick_movement_with_grids(
     // This adapter owns only fixture assembly and result transfer. Runtime
     // state is moved, not mirrored; every entity reaches the production host.
     let mut sim = crate::sim::world::Simulation::new();
-    *sim.substrate.entities = std::mem::take(entities);
-    *sim.substrate.occupancy = std::mem::take(occupancy);
-    *sim.substrate.raw_cell_occupation = std::mem::take(raw_cell_occupation);
-    *sim.interner = std::mem::take(interner);
-    *sim.scenario_rng = rng.clone();
+    sim.substrate.entities = std::mem::take(entities);
+    sim.substrate.occupancy = std::mem::take(occupancy);
+    sim.substrate.raw_cell_occupation = std::mem::take(raw_cell_occupation);
+    sim.interner = std::mem::take(interner);
+    sim.scenario_rng = rng.clone();
     sim.session.set_tick_for_test(sim_tick);
     sim.session.set_binary_frame_for_test(native_frame);
     *sim.house_alliances_mut_for_test() = alliances.clone();
-    *sim.map.path_grid = path_grid.cloned().map(std::sync::Arc::new);
-    *sim.map.zone_grid = zone_grid.cloned().map(Into::into);
-    *sim.map.resolved_terrain = resolved_terrain.cloned();
+    sim.map.path_grid = path_grid.cloned().map(std::sync::Arc::new);
+    sim.map.zone_grid = zone_grid.cloned().map(Into::into);
+    sim.map.resolved_terrain = resolved_terrain.cloned();
     sim.set_playfield_bounds_for_test(playfield_bounds);
     sim.set_terrain_speed_config_for_test(terrain_speed_config.clone());
     let order = live_order
@@ -903,11 +917,11 @@ pub(crate) fn tick_movement_with_grids(
                 .expect("fixture reached an unsupported production movement receiver"),
         );
     }
-    *entities = sim.substrate.entities.into_inner();
-    *occupancy = sim.substrate.occupancy.into_inner();
-    *raw_cell_occupation = sim.substrate.raw_cell_occupation.into_inner();
-    *interner = sim.interner.into_inner();
-    *rng = sim.scenario_rng.into_inner();
+    *entities = sim.substrate.entities;
+    *occupancy = sim.substrate.occupancy;
+    *raw_cell_occupation = sim.substrate.raw_cell_occupation;
+    *interner = sim.interner;
+    *rng = sim.scenario_rng;
     sound_events.extend(sim.sound_events.take_for_test());
     stats
 }
@@ -968,6 +982,7 @@ impl PendingMovementPass {
         binary_frame: u32,
         reentry: MoverReentry,
         rules: &crate::rules::ruleset::RuleSet,
+        pace: Option<&super::path_batch::PathBatch>,
     ) {
         let grids = PassGrids {
             path_grid,
@@ -989,6 +1004,7 @@ impl PendingMovementPass {
             rules,
             houses,
             &mut self.effects,
+            pace,
             entry,
         );
     }
@@ -1024,6 +1040,7 @@ pub(crate) fn begin_movement(
     interner: &crate::sim::intern::StringInterner,
     rules: &crate::rules::ruleset::RuleSet,
     houses: &crate::sim::houses::Houses,
+    pace: Option<&super::path_batch::PathBatch>,
 ) -> PendingMovementPass {
     let grids = PassGrids {
         path_grid,
@@ -1065,6 +1082,7 @@ pub(crate) fn begin_movement(
             rules,
             houses,
             &mut effects,
+            pace,
             VisitEntry::Process,
         );
     }

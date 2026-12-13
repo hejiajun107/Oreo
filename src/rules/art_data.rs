@@ -346,6 +346,13 @@ pub struct ArtEntry {
     pub is_anim_delayed_fire: bool,
     /// BuildingType+16A8, ART ReadBool461169, constructor45E0BA false.
     pub silo_damage: bool,
+    /// Phobos `Refinery.UseNormalActiveAnim=` (BuildingType ART, default
+    /// false): a refinery with it fills the ordinary `IdleAnim`/`ActiveAnim`
+    /// slots at opening and keeps them as storage changes, instead of showing
+    /// one storage-tier active anim. Read by
+    /// `BuildingTypeExt::LoadFromINIFile`; consumed by the hooks at
+    /// `0x445FE4` and `0x450DAA` (`src/Ext/Building/Hooks.Refinery.cpp`).
+    pub refinery_use_normal_active_anim: bool,
     /// Signed number of Building AI visits used by the delayed-fire latch.
     pub delayed_fire_delay: i32,
     /// SHP vehicle: walk animation frame count per facing (from `WalkFrames=`).
@@ -533,8 +540,7 @@ pub struct AnimTypeRuntimeConfig {
     pub make_infantry: i32,
     /// Phobos `AnimTypeExt::MakeInfantryOwner` (`OwnerHouseKind`, default
     /// `Victim`): the House a `MakeInfantry=` animation takes.
-    #[cfg(feature = "phobos")]
-    pub(crate) phobos_make_infantry_owner: crate::rules::ares_warhead::HouseSelector,
+    pub phobos_make_infantry_owner: crate::rules::ares_warhead::HouseSelector,
     /// Ares AnimTypeExt+8 `MakeInfantryOwner` (Valueable<OwnerHouseKind>,
     /// constructor Invoker; LoadFromINI 1000A4B0), the House
     /// AnimTypeExt::SetMakeInfOwner (1000A5F0) gives the anim.
@@ -551,8 +557,13 @@ pub struct AnimTypeRuntimeConfig {
     /// Phobos `CreateUnit=` + `CreateUnit.Owner` (default `Victim`) +
     /// `CreateUnit.RemapAnim` (default no): `Some` when the animation names a
     /// unit type, which overrides the owner kind and permits remap.
-    #[cfg(feature = "phobos")]
-    pub(crate) phobos_create_unit: Option<(crate::rules::ares_warhead::HouseSelector, bool)>,
+    pub phobos_create_unit: Option<(crate::rules::ares_warhead::HouseSelector, bool)>,
+    /// Phobos `CreateUnit.InheritFacings=` (`New/Type/Affiliated/CreateUnitTypeClass.cpp:9`):
+    /// only a create-unit anim with this key stores the destroyed body facing.
+    pub phobos_create_unit_inherit_facings: bool,
+    /// Phobos `CreateUnit.InheritTurretFacings=` (same source, line 10): only a
+    /// create-unit anim with this key stores the destroyed turret facing.
+    pub phobos_create_unit_inherit_turret_facings: bool,
     pub bouncer: bool,
     pub spawns: Option<String>,
     pub spawn_count: i32,
@@ -746,12 +757,16 @@ impl std::hash::Hash for AnimTypeRuntimeConfig {
             tiberium_spread_radius,
             tiberium_spawn_type,
             make_infantry,
-            #[cfg(feature = "phobos")]
-            phobos_make_infantry_owner,
+            // Hashed in `RuleSet::hash_building_slot_config` only when
+            // `rules.phobos()` is on, so stock and Ares-only games stay
+            // unaffected by `MakeInfantryOwner=` / `CreateUnit=`, including
+            // the two `CreateUnit.Inherit…Facings` flags.
+            phobos_make_infantry_owner: _,
             ares_make_infantry_owner,
             ares_custom_palette,
-            #[cfg(feature = "phobos")]
-            phobos_create_unit,
+            phobos_create_unit: _,
+            phobos_create_unit_inherit_facings: _,
+            phobos_create_unit_inherit_turret_facings: _,
             bouncer,
             spawns,
             spawn_count,
@@ -830,10 +845,6 @@ impl std::hash::Hash for AnimTypeRuntimeConfig {
         tiberium_spread_radius.hash(state);
         tiberium_spawn_type.hash(state);
         make_infantry.hash(state);
-        #[cfg(feature = "phobos")]
-        phobos_make_infantry_owner.hash(state);
-        #[cfg(feature = "phobos")]
-        phobos_create_unit.hash(state);
         bouncer.hash(state);
         spawns.hash(state);
         spawn_count.hash(state);
@@ -1128,6 +1139,29 @@ fn parse_anim_runtime_config(section: &IniSection) -> AnimTypeRuntimeConfig {
     let explicit_loop_end = section
         .is_present("LoopEnd")
         .then(|| section.read_int("LoopEnd", 0));
+    // `CreateUnit` is a `Nullable<TechnoTypeClass*>`: `none` clears it and an
+    // authored name is a presence signal here. A name no factory resolves is
+    // treated as present (the type itself is not modeled).
+    let (create_unit, inherit_create_unit_facings, inherit_create_unit_turret_facings) =
+        crate::rules::ares_switch::not_ares_read(|| {
+            let create_unit = section
+                .read_name("CreateUnit", 0x80)
+                .filter(|name| !crate::rules::ini_parser::is_native_none_type_name(name))
+                .map(|_| {
+                    (
+                        crate::rules::ares_warhead::HouseSelector::Victim
+                            .read(section, "CreateUnit.Owner"),
+                        section.read_ares_bool("CreateUnit.RemapAnim", false),
+                    )
+                });
+            (
+                create_unit,
+                create_unit.is_some()
+                    && section.read_ares_bool("CreateUnit.InheritFacings", false),
+                create_unit.is_some()
+                    && section.read_ares_bool("CreateUnit.InheritTurretFacings", false),
+            )
+        });
     AnimTypeRuntimeConfig {
         art_body_read: true,
         image: section.read_string("Image", &section.name, 0x19),
@@ -1161,7 +1195,6 @@ fn parse_anim_runtime_config(section: &IniSection) -> AnimTypeRuntimeConfig {
         // [`ArtRegistry::apply_anim_type_references`].
         tiberium_spawn_type: None,
         make_infantry: section.read_int("MakeInfantry", -1),
-        #[cfg(feature = "phobos")]
         phobos_make_infantry_owner: crate::rules::ares_switch::not_ares_read(|| {
             crate::rules::ares_warhead::HouseSelector::Victim.read(section, "MakeInfantryOwner")
         }),
@@ -1177,22 +1210,9 @@ fn parse_anim_runtime_config(section: &IniSection) -> AnimTypeRuntimeConfig {
         } else {
             None
         },
-        // `CreateUnit` is a `Nullable<TechnoTypeClass*>`: `none` clears it and
-        // an authored name is a presence signal here. A name no factory
-        // resolves is treated as present (the type itself is not modeled).
-        #[cfg(feature = "phobos")]
-        phobos_create_unit: crate::rules::ares_switch::not_ares_read(|| {
-            section
-                .read_name("CreateUnit", 0x80)
-                .filter(|name| !crate::rules::ini_parser::is_native_none_type_name(name))
-                .map(|_| {
-                    (
-                        crate::rules::ares_warhead::HouseSelector::Victim
-                            .read(section, "CreateUnit.Owner"),
-                        section.read_ares_bool("CreateUnit.RemapAnim", false),
-                    )
-                })
-        }),
+        phobos_create_unit: create_unit,
+        phobos_create_unit_inherit_facings: inherit_create_unit_facings,
+        phobos_create_unit_inherit_turret_facings: inherit_create_unit_turret_facings,
         bouncer: section.read_bool("Bouncer", false),
         spawns: None,
         spawn_count: section.read_int("SpawnCount", 0).min(SPAWN_COUNT_LIMIT),
@@ -1589,10 +1609,7 @@ impl AnimTypeRuntimeConfig {
     /// its chain.
     fn affects_play(&self) -> bool {
         let damage = self.damage.bits() & !(1 << 63) != 0;
-        #[cfg(feature = "phobos")]
         let creates_unit = self.phobos_create_unit.is_some();
-        #[cfg(not(feature = "phobos"))]
-        let creates_unit = false;
         !self.art_body_read
             || damage
             || self.ares_damage_delay != 0
@@ -1902,6 +1919,8 @@ impl ArtRegistry {
                     primary_fire_dual_offset,
                     is_anim_delayed_fire,
                     silo_damage: section.read_bool("SiloDamage", false),
+                    refinery_use_normal_active_anim: section
+                        .read_bool("Refinery.UseNormalActiveAnim", false),
                     delayed_fire_delay,
                     walk_frames,
                     firing_frames,

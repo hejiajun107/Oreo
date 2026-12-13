@@ -18,39 +18,32 @@ use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::terrain_rules::TerrainRules;
 use crate::sim::rng::SimRng;
 use crate::util::save_codec;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
-struct Gsi0404AssetDirectory(PathBuf);
+struct Gsi0404AssetDirectory(tempfile::TempDir);
 
 impl Gsi0404AssetDirectory {
     fn new() -> Self {
-        static NEXT_DIRECTORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let sequence = NEXT_DIRECTORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock follows Unix epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "vera20k-gsi-04-04-{}-{nonce}-{sequence}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&path).expect("create GSI-04.04 asset directory");
-        Self(path)
+        // A restricted Windows test runner may have a read-only system temp
+        // folder. Keep the fallback local to this build's scratch directory.
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("gsi0404-");
+        let directory = builder.tempdir().or_else(|err| {
+            if err.kind() != std::io::ErrorKind::PermissionDenied {
+                return Err(err);
+            }
+            builder.tempdir_in(env!("OUT_DIR"))
+        }).unwrap_or_else(|err| panic!("GSI-04.04 assets in {:?} or {}: {err}",
+            std::env::temp_dir(), env!("OUT_DIR")));
+        Self(directory)
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
 
     fn write(&self, name: &str, bytes: &[u8]) {
-        std::fs::write(self.0.join(name), bytes).expect("write GSI-04.04 asset fixture");
-    }
-}
-
-impl Drop for Gsi0404AssetDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        std::fs::write(self.path().join(name), bytes).expect("write GSI-04.04 asset fixture");
     }
 }
 

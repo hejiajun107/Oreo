@@ -85,6 +85,33 @@ fn chat_reaches_others_in_the_fixed_colour_and_skips_its_own_copy() {
 }
 
 #[test]
+fn direct_start_waits_for_cold_peers_on_both_sides() {
+    let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123);
+    let now = u32::MAX - 20;
+    for host in [true, false] {
+        let mut lan = service();
+        let session = session(host, endpoint);
+        lan.preadmitted = true;
+        if !host {
+            lan.admitted_host = Some(("Host".into(), endpoint));
+        }
+        let name = if host { "Guest" } else { "Host" };
+        let identity = PeerAdmission {
+            join_nonce: [0; 16],
+            admission_nonce: [0; 16],
+        };
+        lan.replace_peer_admissions([(endpoint, name.into(), identity)]);
+        for elapsed in [0, SETUP_PEER_LEASE, 7499] {
+            assert_eq!(lan.expired_setup_peer(&session, now.wrapping_add(elapsed)), None);
+        }
+        assert_eq!(
+            lan.expired_setup_peer(&session, now.wrapping_add(7500)),
+            Some((usize::from(host), endpoint))
+        );
+    }
+}
+
+#[test]
 fn identical_host_snapshots_do_not_renew_the_lease_and_host_loss_retires_setup() {
     let mut guest = service();
     let host_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123);

@@ -29,8 +29,11 @@ impl ModelResolve {
         placed: &[Placed],
         scale: f32,
     ) -> Option<&Scratch> {
-        // Shadow=0, balanced=1, soft=2 and building relief=3 in the resolve shader.
-        let level = if super::ModelStyle::selected() != super::ModelStyle::Original {
+        // Shadow=0, balanced=1, soft=2, building relief=3, SHP unit=4.
+        let style = super::ModelStyle::selected();
+        let level = if style == super::ModelStyle::Shp {
+            4
+        } else if style != super::ModelStyle::Original {
             3
         } else {
             *self
@@ -183,7 +186,7 @@ impl Scratch {
             pass.set_scissor_rect(p.corner[0], p.corner[1], w, h);
             let mode = if p.shadow {
                 0
-            } else if self.level == 3 && p.light == super::ModelLight::Diffuse {
+            } else if self.level >= 3 && p.light == super::ModelLight::Diffuse {
                 2
             } else {
                 self.level

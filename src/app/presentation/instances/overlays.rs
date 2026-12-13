@@ -369,6 +369,7 @@ fn plan_effect_body(
     objects: &mut crate::app::presentation::render::draw_plan_lowering::PlannedObjects,
     order: &crate::app::presentation::render::draw_plan_lowering::NativeDisplayOrder,
     observations: &mut Option<Vec<super::particles::ParticleDrawObservation>>,
+    mut stats: Option<&mut super::particles::ParticleBuildStats>,
 ) {
     use crate::app::presentation::display_members::EffectKind;
     let (sim, id) = (input.sim, member.id);
@@ -382,13 +383,23 @@ fn plan_effect_body(
             }
         }
         EffectKind::ParticleSystem(_) => {
+            #[cfg(any(test, feature = "perf"))]
+            let started = stats.is_some().then(crate::util::time::Instant::now);
             if let Some(system) = sim.particle_systems().get(id) {
                 super::particles::build_particle_system_instance(
                     input, system, context, objects, order,
                 );
             }
+            #[cfg(any(test, feature = "perf"))]
+            if let (Some(stats), Some(started)) = (stats, started) {
+                stats.build_time += started.elapsed();
+            }
+            #[cfg(not(any(test, feature = "perf")))]
+            let _ = &mut stats;
         }
         EffectKind::Particle(place, _) => {
+            #[cfg(any(test, feature = "perf"))]
+            let started = stats.is_some().then(crate::util::time::Instant::now);
             if let Some((system, particle)) = sim.particle_systems().display_particle_at(id, place)
             {
                 super::particles::build_particle_instance(
@@ -399,7 +410,12 @@ fn plan_effect_body(
                     objects,
                     order,
                     observations,
+                    stats.as_deref_mut(),
                 );
+            }
+            #[cfg(any(test, feature = "perf"))]
+            if let (Some(stats), Some(started)) = (stats, started) {
+                stats.build_time += started.elapsed();
             }
         }
     }
@@ -428,7 +444,7 @@ fn passed_by_effect_plans_nothing(
     }
     let mut scratch =
         crate::app::presentation::render::draw_plan_lowering::PlannedObjects::default();
-    plan_effect_body(input, member, context, &mut scratch, order, &mut None);
+    plan_effect_body(input, member, context, &mut scratch, order, &mut None, None);
     scratch.is_empty()
 }
 
@@ -437,11 +453,28 @@ fn passed_by_effect_plans_nothing(
 /// native admission when the unsigned minimum/buffer arithmetic wraps.
 /// Prepared building slots keep their binding/light owner, but query and append
 /// only at their own encounter, even when preparation produced no visible piece.
+#[cfg(test)]
 pub(crate) fn build_display_effect_instances(
     input: &DisplayEffectInputs<'_>,
     ground_objects: &mut crate::app::presentation::render::draw_plan_lowering::PlannedObjects,
     ground_order: &crate::app::presentation::render::draw_plan_lowering::NativeDisplayOrder,
     prepared_building_anims: crate::app::presentation::render::draw_plan_lowering::PlannedObjects,
+) -> Option<Vec<super::particles::ParticleDrawObservation>> {
+    build_display_effect_instances_with_stats(
+        input,
+        ground_objects,
+        ground_order,
+        prepared_building_anims,
+        None,
+    )
+}
+
+pub(crate) fn build_display_effect_instances_with_stats(
+    input: &DisplayEffectInputs<'_>,
+    ground_objects: &mut crate::app::presentation::render::draw_plan_lowering::PlannedObjects,
+    ground_order: &crate::app::presentation::render::draw_plan_lowering::NativeDisplayOrder,
+    prepared_building_anims: crate::app::presentation::render::draw_plan_lowering::PlannedObjects,
+    mut particle_stats: Option<&mut super::particles::ParticleBuildStats>,
 ) -> Option<Vec<super::particles::ParticleDrawObservation>> {
     // The building slot anims planned ahead, each taken at its own encounter.
     let (prepared, prepared_sprites) = prepared_building_anims.into_parts();
@@ -512,6 +545,7 @@ pub(crate) fn build_display_effect_instances(
                 ground_objects,
                 ground_order,
                 &mut observations,
+                particle_stats.as_deref_mut(),
             );
             continue;
         };
@@ -591,8 +625,10 @@ pub(crate) fn build_display_effect_instances(
             continue;
         }
         // AnimDrawIt423014..423026 applies the fog byte after its detail
-        // queries, and only when AnimType.ShouldFogRemove is set.
+        // queries, and only when AnimType.ShouldFogRemove is set. Defeated
+        // viewers and seated observers drop FogOfWar and draw live building anims.
         if config.is_none_or(|config| config.should_fog_remove)
+            && !sim.viewer_is_defeated(local_owner)
             && local_owner.is_some_and(|viewer| sim.fog().is_object_fogged(viewer, stable_id))
         {
             continue;
@@ -681,12 +717,21 @@ pub(crate) fn build_display_effect_instances(
             input.rules,
         );
         let palette_light = match deploy_unit {
-            Some(unit) => palette_light.with_colour_word(
-                crate::app::presentation::lighting::shp_colour_word(unit, sim, input.rules, || {
-                    false
-                }),
-            ),
-            None => palette_light,
+            // Phobos `DeployingAnim.UseUnitDrawer=no` leaves the animation's
+            // own palette in place; `GetDeployingAnimIntensity` still runs.
+            Some(unit)
+                if sim
+                    .interner()
+                    .object_type(unit.type_ref(), input.rules)
+                    .is_none_or(|object| object.deploying_anim_use_unit_drawer) =>
+            {
+                palette_light.with_colour_word(
+                    crate::app::presentation::lighting::shp_colour_word(unit, sim, input.rules, || {
+                        false
+                    }),
+                )
+            }
+            _ => palette_light,
         };
         let (tint, palette_light) = match deploy_unit {
             Some(unit) if !full_brightness => {
@@ -819,7 +864,20 @@ pub(crate) fn build_display_effect_instances(
         }
     }
     // Ares hook 0x6D9427: its particle records after the Air layer.
-    super::particles::build_ares_particle_draws(input, &context, ground_objects);
+    #[cfg(any(test, feature = "perf"))]
+    let ares_started = particle_stats
+        .is_some()
+        .then(crate::util::time::Instant::now);
+    super::particles::build_ares_particle_draws(
+        input,
+        &context,
+        ground_objects,
+        particle_stats.as_deref_mut(),
+    );
+    #[cfg(any(test, feature = "perf"))]
+    if let (Some(stats), Some(started)) = (particle_stats, ares_started) {
+        stats.build_time += started.elapsed();
+    }
     observations
 }
 
@@ -1406,7 +1464,7 @@ pub(crate) fn build_overlay_instances(
                         config.translucent_fog_enabled() && !match_state.sandbox_full_visibility
                     }),
                     Some(sim.fog()),
-                    sim.session().game_options().fog_of_war,
+                    super::helpers::effective_fog_of_war(sim, viewer),
                 )
             });
     let terrain = match_state

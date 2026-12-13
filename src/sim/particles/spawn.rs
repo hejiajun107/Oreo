@@ -818,6 +818,7 @@ impl Simulation {
     /// walked in the order they were made; one made during the walk waits
     /// for the next frame.
     pub(crate) fn advance_presented_particle_systems(&mut self, rules: &RuleSet) {
+        let _particles = crate::sim::frame_profile::particle_area();
         let walk = self.substrate.particle_systems.take_presented_walk();
         if !walk.is_empty() {
             let presentation = begin_presenting_particles(
@@ -1632,7 +1633,7 @@ mod tests {
             let mut cell = test_flat_cell(entity.position.rx(), entity.position.ry());
             cell.level = input["level"].as_u64().unwrap() as u8;
             cell.slope_type = input["slope"].as_u64().unwrap() as u8;
-            *sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(8, 8, vec![cell]));
+            sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(8, 8, vec![cell]));
             assert_eq!(
                 Simulation::damage_particle_owner_height(&sim.map.resolved_terrain, &entity),
                 row["output"]["height"].as_i64().unwrap() as i32

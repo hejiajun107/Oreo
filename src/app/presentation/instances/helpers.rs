@@ -430,7 +430,7 @@ fn compose_tactical_screen_entity_encounter_order(
                         entity,
                         local_owner_id,
                         sim.fog(),
-                        ignore_visibility,
+                        ignore_visibility || sim.viewer_is_defeated(local_owner_id),
                         sim.session().binary_frame(),
                         0,
                         entity.seen.observer,
@@ -705,16 +705,62 @@ pub(crate) fn translucent_fog_conceals(
     }
     // `gamemd 0x00480249..0x00480290`: a defeated local house (or seated
     // lobby observer) drops FogOfWar blending and keeps only ground shroud.
-    let fog_of_war = sim.session().game_options().fog_of_war
-        && !sim
-            .houses()
-            .get(&viewer)
-            .is_some_and(|house| house.is_defeated());
+    let fog_of_war = sim.effective_fog_of_war(Some(viewer));
     let building = fog_of_war
         .then(|| sim.entities().get(id))
         .flatten()
         .filter(|entity| entity.category() == EntityCategory::Structure);
-    if let Some(building) = building {
+    translucent_fog_conceals_with_building(sim, viewer, position, building, fog_of_war)
+}
+
+/// Translucent-fog concealment for a live entity without an extra entity-store
+/// lookup (used by picking on the live world).
+pub(crate) fn translucent_fog_conceals_entity(
+    sim: &crate::sim::world::Simulation,
+    viewer: InternedId,
+    entity: &crate::sim::game_entity::GameEntity,
+) -> bool {
+    let interner = sim.interner();
+    let owner = entity.owner();
+    if owner == viewer || sim.house_alliances().is_allied(interner, viewer, owner) {
+        return false;
+    }
+    let fog_of_war = sim.effective_fog_of_war(Some(viewer));
+    translucent_fog_conceals_with_building(
+        sim,
+        viewer,
+        &entity.position,
+        (entity.category() == EntityCategory::Structure).then_some(entity),
+        fog_of_war,
+    )
+}
+
+/// [`translucent_fog_conceals_entity`] when the caller already verified the
+/// entity is neither owned by nor allied to `viewer` and computed
+/// `sim.effective_fog_of_war(Some(viewer))` once for the frame.
+pub(crate) fn translucent_fog_conceals_hostile_entity(
+    sim: &crate::sim::world::Simulation,
+    viewer: InternedId,
+    entity: &crate::sim::game_entity::GameEntity,
+    fog_of_war: bool,
+) -> bool {
+    translucent_fog_conceals_with_building(
+        sim,
+        viewer,
+        &entity.position,
+        (entity.category() == EntityCategory::Structure).then_some(entity),
+        fog_of_war,
+    )
+}
+
+fn translucent_fog_conceals_with_building(
+    sim: &crate::sim::world::Simulation,
+    viewer: InternedId,
+    position: &Position,
+    building: Option<&crate::sim::game_entity::GameEntity>,
+    fog_of_war: bool,
+) -> bool {
+    if fog_of_war && let Some(building) = building {
         let terrain = sim.resolved_terrain();
         let mut cells = building
             .seldom
@@ -743,6 +789,15 @@ pub(crate) fn translucent_fog_conceals(
         fog_of_war,
         sim.resolved_terrain(),
     )
+}
+
+/// `gamemd 0x00480249..0x00480290`: a defeated local house (or seated
+/// lobby observer) drops `FogOfWar` blending and keeps only ground shroud.
+pub(crate) fn effective_fog_of_war(
+    sim: &crate::sim::world::Simulation,
+    viewer: Option<InternedId>,
+) -> bool {
+    sim.effective_fog_of_war(viewer)
 }
 
 /// Enemy weapon projectiles and their trails are hidden under the same rule.
@@ -1627,6 +1682,107 @@ mod tests {
         assert!(!reaches(500., -2000. - margin, 49. - margin));
         assert!(reaches(500., 650. + margin, 2000. + margin));
         assert!(!reaches(500., 651. + margin, 2000. + margin));
+    }
+
+    #[test]
+    fn defeated_viewer_keeps_fogged_live_buildings_visible_for_draw_radar_and_pick() {
+        use crate::app::input::entity_pick::{PickSource, no_selection_refuses_select};
+        use crate::render::radar::object_visible_for_test;
+        use crate::rules::ini_parser::IniFile;
+        use crate::rules::ruleset::RuleSet;
+        use crate::sim::house_state::HouseState;
+        use crate::sim::scenario_session::ScenarioGameMode;
+        use crate::sim::world::Simulation;
+
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[Clear]\nBuildable=yes\n\
+             [Countries]\n0=Americans\n1=Russians\n\
+             [Sides]\nAllied=Americans\nSoviet=Russians\n\
+             [Americans]\nSide=Allied\n[Russians]\nSide=Soviet\n\
+             [BuildingTypes]\n0=GAPOWR\n\
+             [GAPOWR]\nOwner=Americans,Russians\nCost=800\nTechLevel=1\nStrength=750\nSight=4\n",
+        ))
+        .unwrap();
+        let mut sim = Simulation::with_seed(77);
+        sim.session_mut_for_test()
+            .set_game_mode(ScenarioGameMode::Skirmish);
+        sim.session_mut_for_test()
+            .game_options_mut_for_test()
+            .fog_of_war = true;
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        let viewer = sim.intern("Americans");
+        let enemy = sim.intern("Russians");
+        sim.register_house(HouseState::new(viewer, 0, Some(viewer), true, 0, 10));
+        sim.register_house(HouseState::new(enemy, 1, Some(enemy), false, 0, 10));
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(viewer));
+        *sim.fog_mut_for_test() = FogState::new(32, 32);
+        let bldg_id = sim
+            .spawn_object("GAPOWR", "Russians", 12, 12, 0, &rules)
+            .unwrap();
+        sim.initialize_fog_for_test(crate::sim::world::UninitContext::new(&rules));
+        sim.fog_mut_for_test()
+            .set_ground_bits_for_test(viewer, 12, 12, 0x08);
+        assert!(
+            sim.fog().is_object_fogged(viewer, bldg_id),
+            "startup fog_of_war must freeze the building in FogState"
+        );
+
+        let entity = sim.entities().get(bldg_id).unwrap();
+        let record = ObjectRecord::of_test_in(entity, sim.resolved_terrain(), &rules);
+        // Living viewer under FogOfWar=true: live fogged building is hidden
+        // from tactical draw, radar, and no-selection pick (frozen snapshot draws).
+        assert!(effective_fog_of_war(&sim, Some(viewer)));
+        assert!(
+            tactical_entity_admission(
+                TacticalEntityPurpose::Drawing,
+                &record,
+                Some(viewer),
+                sim.fog(),
+                sim.viewer_is_defeated(Some(viewer)),
+                0,
+                0,
+                crate::render::draw_state::ObserverDrawContext::default(),
+            )
+            .is_none()
+        );
+        let living_radar = object_visible_for_test(&record, viewer, &sim, &rules);
+        assert!(!living_radar);
+        assert!(no_selection_refuses_select(
+            entity,
+            Some(sim.fog()),
+            Some(viewer),
+            (&sim).object_fog_active(viewer),
+        ));
+
+        // Defeated viewer (or seated observer after frame 1): FogOfWar drops,
+        // so the live building draws, appears on radar, and stays pickable.
+        sim.houses_mut_for_test()
+            .get_mut(&viewer)
+            .unwrap()
+            .set_is_defeated_for_test(true);
+        assert!(!effective_fog_of_war(&sim, Some(viewer)));
+        assert!(
+            tactical_entity_admission(
+                TacticalEntityPurpose::Drawing,
+                &record,
+                Some(viewer),
+                sim.fog(),
+                sim.viewer_is_defeated(Some(viewer)),
+                0,
+                0,
+                crate::render::draw_state::ObserverDrawContext::default(),
+            )
+            .is_some()
+        );
+        let defeated_radar = object_visible_for_test(&record, viewer, &sim, &rules);
+        assert!(defeated_radar);
+        assert!(!no_selection_refuses_select(
+            sim.entities().get(bldg_id).unwrap(),
+            Some(sim.fog()),
+            Some(viewer),
+            (&sim).object_fog_active(viewer),
+        ));
     }
 }
 

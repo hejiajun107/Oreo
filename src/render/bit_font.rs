@@ -274,10 +274,6 @@ impl BitFont {
         result
     }
 
-    pub(crate) fn set_noto(&mut self, enabled: bool) {
-        self.engine.get_mut().set_noto(enabled);
-    }
-
     pub(crate) fn uses_noto(&self) -> bool {
         self.engine.borrow().uses_noto()
     }

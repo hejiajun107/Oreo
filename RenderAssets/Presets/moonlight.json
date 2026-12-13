@@ -1,0 +1,30 @@
+{
+  "water": 0.0,
+  "water_speed": 1.0,
+  "water_threshold": 0.35,
+  "cloud": 0.0,
+  "cloud_speed": 1.0,
+  "snow_density": 0.0,
+  "snow_speed": 1.0,
+  "snow_direction": 0.0,
+  "snow_size": 1.0,
+  "snow_transparency": 0.0,
+  "snow_fade_seconds": 0.5,
+  "snow_color": {
+    "saturation": 1.0,
+    "hue": 0.0,
+    "brightness": 1.0
+  },
+  "wgsl_filter": "dappled-moonlight.wgsl",
+  "wgsl_values": {
+    "ambient": 0.35999998,
+    "color_brightness": 1.0,
+    "color_hue": 0.0,
+    "color_saturation": 1.0,
+    "coverage": 0.65999997,
+    "scale": 2.1000001,
+    "softness": 1.0,
+    "speed": 0.31,
+    "strength": 0.82
+  }
+}

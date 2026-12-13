@@ -2956,6 +2956,7 @@ const PIP_ROW_LIMIT: usize = 256;
 
 /// DrawPipScale's wrapped Ammo row (0x70A421..0x70A4E6). Frame 14 is
 /// empty, and frames 15 and up show how many rounds are stacked in a slot.
+#[cfg(all(test, tests_app_presentation))]
 fn wrapped_ammo_pips(wrap: i32, capacity: i32, ammo: i32) -> impl Iterator<Item = ScalePipDraw> {
     let slots = wrap.max(0).min(PIP_ROW_LIMIT as i32);
     let wrap = i64::from(wrap.max(1));

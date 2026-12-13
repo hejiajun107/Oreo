@@ -1295,6 +1295,10 @@ mod tests {
             (sample, &["main"][..]),
             (concat!(include_str!("reshade_filter.wgsl"), "\n", include_str!("../../RenderFilters/rain.wgsl")), &["main"][..]),
             (concat!(include_str!("reshade_filter.wgsl"), "\n", include_str!("../../RenderFilters/LiveBuildingLight.wgsl")), &["main"][..]),
+            (concat!(include_str!("reshade_filter.wgsl"), "\n", include_str!("../../RenderFilters/battlefield-embers.wgsl")), &["main"][..]),
+            (concat!(include_str!("reshade_filter.wgsl"), "\n", include_str!("../../RenderFilters/cherry-blossoms.wgsl")), &["main"][..]),
+            (concat!(include_str!("reshade_filter.wgsl"), "\n", include_str!("../../RenderFilters/dappled-moonlight.wgsl")), &["main"][..]),
+            (concat!(include_str!("reshade_filter.wgsl"), "\n", include_str!("../../RenderFilters/sandstorm.wgsl")), &["main"][..]),
             (
                 concat!(
                     include_str!("reshade_filter.wgsl"),

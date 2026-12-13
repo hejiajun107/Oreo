@@ -5,7 +5,7 @@ use crate::map::resolved_terrain::SharedCellDummy;
 use crate::rules::{art_data::BuildingAnimPowerFlags, ruleset::RuleSet};
 use crate::sim::building_art::building_anim_delayed_fire;
 use crate::sim::building_art::clear_building_anim_slot;
-use crate::sim::building_art::set_building_anim_slot;
+use super::set_slot_from_current_health;
 use crate::sim::building_upgrades::BuildingUpgradeArtNames;
 use crate::sim::dirty_cells::DirtyCells;
 use crate::sim::entity_store::EntityStore;
@@ -29,7 +29,9 @@ use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::SimSoundEvent;
 use crate::sim::world::building_power_outage;
 use crate::sim::world::gated::LifecycleTestEvents;
-use crate::sim::{building_art::requested_damage_state, world::Simulation};
+#[cfg(all(test, tests_sim_a_b))]
+use super::requested_damage_state;
+use crate::sim::world::Simulation;
 
 pub(crate) fn building_anim_power_flags(
     entities: &EntityStore,
@@ -48,78 +50,6 @@ pub(crate) fn building_anim_power_flags(
         .map_or_else(Default::default, |entry| {
             entry.building_anim_power[usize::from(slot)]
         })
-}
-
-fn create_power_slot(
-    object_placement_scope_depth: u32,
-    substrate: &mut ObjectSubstrate,
-    interner: &mut StringInterner,
-    building_upgrade_art_names: &BuildingUpgradeArtNames,
-    terrain_objects: &mut TerrainObjectStore,
-    ore_growth_config: &OreGrowthConfig,
-    ore_growth_state: &mut OreGrowthState,
-    session: &ScenarioSession,
-    rng: &mut SimRng,
-    native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
-    fog: &mut FogState,
-    lifecycle_test_events: &mut LifecycleTestEvents,
-    sounds: &mut FrameChannel<SimSoundEvent>,
-    projectiles: &mut ProjectileStore,
-    waves: &mut WaveStore,
-    expiry_listeners: &mut ExpiryListeners,
-    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
-    shared_cell_dummy: &SharedCellDummy,
-    overlay_grid: &mut Option<OverlayGrid>,
-    smudge_grid_slot: &mut Option<SmudgeGrid>,
-    dirty_cells: &mut DirtyCells,
-    power_states: &PowerStates,
-    alpha_shapes: &mut AlphaShapes,
-    id: u64,
-    slot: u8,
-    rules: &RuleSet,
-) {
-    let Some(entity) = substrate.entities.get(id) else {
-        return;
-    };
-    let Some(object) = interner.object_type(entity.type_ref(), rules) else {
-        return;
-    };
-    let damaged = requested_damage_state(
-        entity.health,
-        object.strength,
-        rules.general.condition_yellow,
-    );
-    set_building_anim_slot(
-        object_placement_scope_depth,
-        substrate,
-        interner,
-        building_upgrade_art_names,
-        terrain_objects,
-        ore_growth_config,
-        ore_growth_state,
-        session,
-        rng,
-        native_unique_ids_slot,
-        fog,
-        lifecycle_test_events,
-        sounds,
-        projectiles,
-        waves,
-        expiry_listeners,
-        resolved_terrain,
-        shared_cell_dummy,
-        overlay_grid,
-        smudge_grid_slot,
-        dirty_cells,
-        power_states,
-        alpha_shapes,
-        id,
-        slot,
-        damaged,
-        false,
-        0,
-        rules,
-    );
 }
 
 /// Restore4545D0 clears SuperLowPower20 before ascending visits. Loss4547C0
@@ -190,7 +120,7 @@ pub(crate) fn apply_building_anim_power(
                     && !(slot == 10
                         && building_anim_delayed_fire(&substrate.entities, &*interner, id, rules))
                 {
-                    create_power_slot(
+                    set_slot_from_current_health(
                         object_placement_scope_depth,
                         substrate,
                         interner,
@@ -238,7 +168,7 @@ pub(crate) fn apply_building_anim_power(
                     && building_anim_power_flags(&substrate.entities, &*interner, id, 3, rules)
                         .powered
                 {
-                    create_power_slot(
+                    set_slot_from_current_health(
                         object_placement_scope_depth,
                         substrate,
                         interner,
@@ -276,7 +206,7 @@ pub(crate) fn apply_building_anim_power(
                     .unwrap()
                     .building_art
                     .anim_effect_replay[usize::from(slot)] = false;
-                create_power_slot(
+                set_slot_from_current_health(
                     object_placement_scope_depth,
                     substrate,
                     interner,
@@ -325,7 +255,7 @@ pub(crate) fn apply_building_anim_power(
                     slot,
                 );
                 if slot == 16 {
-                    create_power_slot(
+                    set_slot_from_current_health(
                         object_placement_scope_depth,
                         substrate,
                         interner,
@@ -470,7 +400,7 @@ pub(crate) fn update_building_anim_power(
             if building_anim_power_flags(&substrate.entities, &*interner, id, slot, rules)
                 .powered_special
             {
-                create_power_slot(
+                set_slot_from_current_health(
                     object_placement_scope_depth,
                     substrate,
                     interner,
@@ -506,7 +436,7 @@ pub(crate) fn update_building_anim_power(
         session.binary_frame(),
         id,
     ) {
-        create_power_slot(
+        set_slot_from_current_health(
             object_placement_scope_depth,
             substrate,
             interner,

@@ -1,0 +1,22 @@
+{
+  "runtime": {
+    "RenderAssets/BuildingDepth.zip": "58b9b156929621023a6a9c3ac1c23c8816a24f099fcb94c8a848749f0e81e3ca",
+    "RenderAssets/DefaultPreset.ini": "bf3a7872c3534551e14dc7ff4264599309fe201b02338c5bf24fce3061440995",
+    "RenderAssets/reshade-shaders/Textures/4141-normal.jpg": "e14e42b1b5ae8f22da64e5a569fc8e9916b1e1cc0134046ecc6aaec0b05f1db3",
+    "RenderAssets/reshade-shaders/Textures/cloud_map.jpg": "87c073fec372bfcc69a152c47501ba30116ffa255ecae5e06ca297b97b63e317",
+    "RenderAssets/reshade-shaders/Textures/sky.png": "30060834b66cd4f7fc92d6f4057934d4cf8798a1a11ef6a7d4f30bafed49935d",
+    "RenderFilters/battlefield-embers.wgsl": "d4bd51987a0d32c7490992ed5e566c139fbf322d6e329b9fa6c3de8240d2f016",
+    "RenderFilters/cherry-blossoms.wgsl": "d9caa407ba9c69560e3c5def742191a79fbf223fde615b69789a18b45a61d16f",
+    "RenderFilters/dappled-moonlight.wgsl": "8dde1366c0388dca85d45938c354907d7d9c2e3038c047a39d1977014ac8c0a2",
+    "RenderFilters/grayscale.wgsl": "181126840c1a013dfe2b9bfcadaa6877d5ed5a567b4a0e2e2f281da04af36fb0",
+    "RenderFilters/rain.wgsl": "9c0f361de0e2394bc52d0893406bb0f32eec5a5383d29141c3f172a7f08bdd5b",
+    "RenderFilters/sandstorm.wgsl": "f60f7a88b47b295b5042e44a3725705a7fe3d28f9c0859fe68205730cf7360e1",
+    "RenderFilters/volumetric-fog.wgsl": "c7435cb1c1a813c6ed03e0971ddd01a3c45644ad74e65b9ef87b085088982478"
+  },
+  "reference": {
+    "RenderFilters/LiveBuildingLight.wgsl": "b92a66fc9b2b9cb1a9e421271f1a5caf5a4ca800c24a3c1536dd44b0798bc9c2"
+  },
+  "examples": {
+    "RenderAssets/Presets/moonlight.json": "6db237e12213409fc64e69cfb10320cb5179d7dd7ce3ecb57fa651a183ba65a5"
+  }
+}

@@ -692,6 +692,7 @@ pub(crate) fn translucent_fog_viewer(
 /// (IsAllFogged `0x00457A10`), the moment FreezeInFog swaps in its saved
 /// picture. Following sight hid it from the first unseen frame until that
 /// picture appeared, and on and off at a moving sight edge.
+#[cfg(all(test, tests_app_presentation_instances))]
 pub(crate) fn translucent_fog_conceals(
     sim: &crate::sim::world::Simulation,
     viewer: InternedId,

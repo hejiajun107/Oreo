@@ -1,13 +1,13 @@
 //! Building storage-derived animation callers; original6C9650/445FE4/450CCB.
 #[cfg(all(test, tests_sim_a_b))]
 use super::Simulation;
-use super::{RuleSet, requested_damage_state};
+use super::RuleSet;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::map::resolved_terrain::SharedCellDummy;
 use crate::sim::ares_tiberium_storage::TiberiumStore;
 use crate::sim::ares_tiberium_storage::ares_ledger_store;
 use crate::sim::building_art::clear_building_anim_slot;
-use crate::sim::building_art::set_building_anim_slot;
+use super::set_slot_from_current_health;
 use crate::sim::building_upgrades::BuildingUpgradeArtNames;
 use crate::sim::dirty_cells::DirtyCells;
 use crate::sim::entity_store::EntityStore;
@@ -125,80 +125,6 @@ fn storage_view(entities: &EntityStore, houses: &Houses, id: u64) -> Option<Buil
     Some(storage)
 }
 
-/// `GetHealthRatio <= ConditionYellow` picks the slot's name and flag for `0x00451890`:
-/// OnConstructionComplete `0x00446021..0x0044605A`, UpdateAnimation `0x00450D2B..0x00450D5E`.
-fn allocate_storage_slot(
-    object_placement_scope_depth: u32,
-    substrate: &mut ObjectSubstrate,
-    interner: &mut StringInterner,
-    building_upgrade_art_names: &BuildingUpgradeArtNames,
-    terrain_objects: &mut TerrainObjectStore,
-    ore_growth_config: &OreGrowthConfig,
-    ore_growth_state: &mut OreGrowthState,
-    session: &ScenarioSession,
-    rng: &mut SimRng,
-    native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
-    fog: &mut FogState,
-    lifecycle_test_events: &mut LifecycleTestEvents,
-    sounds: &mut FrameChannel<SimSoundEvent>,
-    projectiles: &mut ProjectileStore,
-    waves: &mut WaveStore,
-    expiry_listeners: &mut ExpiryListeners,
-    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
-    shared_cell_dummy: &SharedCellDummy,
-    overlay_grid: &mut Option<OverlayGrid>,
-    smudge_grid_slot: &mut Option<SmudgeGrid>,
-    dirty_cells: &mut DirtyCells,
-    power_states: &PowerStates,
-    alpha_shapes: &mut AlphaShapes,
-    id: u64,
-    slot: u8,
-    rules: &RuleSet,
-) {
-    let Some(entity) = substrate.entities.get(id) else {
-        return;
-    };
-    let Some(object) = interner.object_type(entity.type_ref(), rules) else {
-        return;
-    };
-    let damaged = requested_damage_state(
-        entity.health,
-        object.strength,
-        rules.general.condition_yellow,
-    );
-    set_building_anim_slot(
-        object_placement_scope_depth,
-        substrate,
-        interner,
-        building_upgrade_art_names,
-        terrain_objects,
-        ore_growth_config,
-        ore_growth_state,
-        session,
-        rng,
-        native_unique_ids_slot,
-        fog,
-        lifecycle_test_events,
-        sounds,
-        projectiles,
-        waves,
-        expiry_listeners,
-        resolved_terrain,
-        shared_cell_dummy,
-        overlay_grid,
-        smudge_grid_slot,
-        dirty_cells,
-        power_states,
-        alpha_shapes,
-        id,
-        slot,
-        damaged,
-        false,
-        0,
-        rules,
-    );
-}
-
 /// `BuildingClass::OnConstructionComplete @ 0x00445F80`, `0x00445FE4..0x00446019`: the
 /// refinery tier, the `+0x33C` storage total times 4 over `Storage=`, into `+0x6F0`.
 pub(super) fn initialize_refinery_storage_anim(
@@ -248,7 +174,7 @@ pub(super) fn initialize_refinery_storage_anim(
         .storage
         .refinery_tier = tier;
     if let Some(slot) = active_slot(tier) {
-        allocate_storage_slot(
+        set_slot_from_current_health(
             object_placement_scope_depth,
             substrate,
             interner,
@@ -347,7 +273,7 @@ pub(crate) fn update_building_storage_anims(
                     .anim_slots[10]
             };
             if slot_anim(&substrate.entities).is_none() {
-                allocate_storage_slot(
+                set_slot_from_current_health(
                     object_placement_scope_depth,
                     substrate,
                     interner,
@@ -428,7 +354,7 @@ pub(crate) fn update_building_storage_anims(
         .storage
         .refinery_tier = tier;
     if let Some(slot) = active_slot(tier) {
-        allocate_storage_slot(
+        set_slot_from_current_health(
             object_placement_scope_depth,
             substrate,
             interner,

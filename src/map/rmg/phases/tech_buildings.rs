@@ -30,8 +30,6 @@ use super::zones::{LAND_ROCK, recalc_land};
 
 /// Placement attempts per building.
 const MAX_ATTEMPTS: i32 = 100;
-/// Inner clear-anchor draws per attempt on the whole-map path.
-const MAX_ANCHOR_DRAWS: i32 = 200;
 
 /// A resolved neutral tech building: its type name plus foundation footprint
 /// cell offsets (NW-anchor-relative). The footprint is the base rectangle the
@@ -203,7 +201,7 @@ fn place_whole_map(
         ctx.types[type_index].name.clone(),
     );
     for _ in 0..MAX_ATTEMPTS {
-        let anchor = draw_clear_anchor(ctx, args.stride);
+        let anchor = super::draw_clear_anchor(ctx.grid, ctx.scratch, ctx.ids, ctx.rng, args.stride);
         if try_place(ctx, args, type_index, anchor, out) {
             let placement = out.last().expect("successful placement was appended");
             trace.mark_emitted(
@@ -212,37 +210,6 @@ fn place_whole_map(
                 (placement.x as u16, placement.y as u16),
             );
             return;
-        }
-    }
-}
-
-/// Draw a clear map anchor: reject empty (coord `(0,0)`) scratch slots on
-/// every draw, and reject non-clear cells for up to 200 non-empty draws. On
-/// exhaustion the original keeps a `(0,0)` anchor, which fails the gate — so
-/// the port returns that sentinel and lets `try_place` reject it.
-fn draw_clear_anchor(ctx: &mut TechCtx<'_>, stride: i32) -> (i32, i32) {
-    let max = stride * stride - 1;
-    let mut non_empty_draws = 0;
-    loop {
-        // Redraw until the drawn slot is a real cell (non-`(0,0)` coord).
-        let (x, y) = loop {
-            let idx = ctx.rng.uniform(0, max);
-            let (cx, cy) = (idx % stride, idx / stride);
-            let record = ctx.scratch.get(cx, cy);
-            if (record.x, record.y) != (0, 0) {
-                break (cx, cy);
-            }
-        };
-        non_empty_draws += 1;
-        if non_empty_draws > MAX_ANCHOR_DRAWS {
-            return (0, 0);
-        }
-        let clear = ctx
-            .grid
-            .get(x, y)
-            .is_some_and(|cell| ctx.ids.is_clear(cell.tile));
-        if clear {
-            return (x, y);
         }
     }
 }

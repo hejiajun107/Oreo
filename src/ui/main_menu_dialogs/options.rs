@@ -116,8 +116,6 @@ pub(crate) enum LauncherButton {
     Exit(LauncherParentResult),
     /// A category in the right-hand column: shows that category's page.
     Category(Category),
-    /// Check for Updates on the General page.
-    CheckForUpdates,
     /// The Esc menu's Set Window Size: the window goes back to how a launch opens it.
     SetWindowSize,
     /// The in-game menu's Keyboard, which opens gamemd's in-game `0xA3`.
@@ -128,12 +126,7 @@ impl LauncherButton {
     /// Whether it sits among the page's own controls, rather than being one
     /// of the right-hand column's.
     pub(crate) const fn on_page(self) -> bool {
-        matches!(
-            self,
-            Self::CheckForUpdates
-                | Self::SetWindowSize
-                | Self::InGameKeyboard
-        )
+        matches!(self, Self::SetWindowSize | Self::InGameKeyboard)
     }
 }
 
@@ -678,10 +671,6 @@ impl DisplayTarget {
 /// `OptionsDialogState::shell_list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LauncherComboId {
-    Zoom,
-    Display,
-    /// The whole-viewport colour filter.
-    ColorVision,
     Antialiasing,
     /// HD art, Off or On (`[VERA] HdArt=`).
     HdLook,
@@ -1216,8 +1205,6 @@ pub(crate) struct LauncherOptionsFrameOutput {
     pub(crate) cues: Vec<PageCue>,
     pub(crate) events: Vec<LauncherOptionsEvent>,
     pub(crate) result: Option<LauncherParentResult>,
-    /// Check for Updates: the dialog slides out, then the updater checks.
-    pub(crate) check_for_updates: bool,
 }
 
 /// The dialog's values: a state per box and a position per slider, indexed by
@@ -1360,7 +1347,6 @@ pub(crate) struct OptionsDialogState {
     pending_result: Option<LauncherParentResult>,
     /// The category whose page shows.
     category: Category,
-    pending_update_check: bool,
     /// The controls on the GUI tree: hit tests, captures, hover, the open
     /// list and the status help.
     shell: shell::ShellGui,
@@ -1427,7 +1413,6 @@ impl OptionsDialogState {
             pending_events: Vec::new(),
             pending_result: None,
             category: Category::ALL[0],
-            pending_update_check: false,
             shell: shell::ShellGui::default(),
         }
     }
@@ -1469,18 +1454,6 @@ impl OptionsDialogState {
     /// menu also greys the ones a match keeps as it began.
     pub(crate) const fn trackbar_enabled(&self, id: LauncherTrackbarId) -> bool {
         (!id.is_audio() || self.launcher_audio_available) && !(self.in_match && id.fixed_in_match())
-    }
-
-    /// Whether a button window is enabled: BBB's init disables its Sound
-    /// button without an output device (`0x004E2201..0x004E2223`), and the
-    /// in-game page's Sound button stands for it. VERA's Check for Updates
-    /// leaves the main menu for the update check, which a match has no place
-    /// for, and Edit Layout arranges a match screen, which only a match has.
-    pub(crate) const fn button_enabled(&self, id: LauncherButton) -> bool {
-        match id {
-            LauncherButton::CheckForUpdates => !self.in_match,
-            _ => true,
-        }
     }
 
     /// gamemd-derived: the parent snapshot consumed by
@@ -1646,7 +1619,7 @@ impl OptionsDialogState {
     /// Back, Keyboard, and terminal completion distinct parent results; the
     /// first admitted result owns the frame's teardown path.
     pub(crate) fn request_result(&mut self, result: LauncherParentResult) {
-        if !self.requested() {
+        if self.pending_result.is_none() {
             self.pending_result = Some(result);
         }
     }
@@ -1667,18 +1640,6 @@ impl OptionsDialogState {
         self.shell.clear();
     }
 
-    /// Ask for Check for Updates; like a parent result, the first request of
-    /// a frame wins.
-    pub(crate) fn request_update_check(&mut self) {
-        if !self.requested() {
-            self.pending_update_check = true;
-        }
-    }
-
-    fn requested(&self) -> bool {
-        self.pending_result.is_some() || self.pending_update_check
-    }
-
     /// gamemd-derived: primary-proc slice `0x0055FDB0..0x0056047A` observes
     /// control notifications in order before owner `0x0055FC80` dispatches a
     /// parent result through accepted projection `0x0055FAA0`.
@@ -1687,7 +1648,6 @@ impl OptionsDialogState {
             cues: std::mem::take(&mut self.pending_cues),
             events: std::mem::take(&mut self.pending_events),
             result: self.pending_result.take(),
-            check_for_updates: std::mem::take(&mut self.pending_update_check),
         }
     }
 

@@ -11,8 +11,9 @@
 use super::{
     Category, HAS_MODS, HAS_SET_WINDOW_SIZE, LauncherButton, LauncherCheckboxId, LauncherComboId,
     LauncherOptionsEvent, LauncherParentResult, LauncherTrackbarId, OptionsDialogState, Setting,
-    Zoom,
 };
+#[cfg(test)]
+use super::Zoom;
 use std::borrow::Cow;
 
 use vera20k_gui::{
@@ -822,7 +823,6 @@ impl OptionsDialogState {
             LauncherButton::Exit(LauncherParentResult::Terminal) => return Cow::Borrowed(""),
             LauncherButton::Category(Category::LauncherMain) => "VERA:Previous",
             LauncherButton::Category(category) => category.heading(),
-            LauncherButton::CheckForUpdates => "VERA:CheckForUpdates",
             LauncherButton::SetWindowSize => {
                 let (width, height) = self.launch_window_size;
                 return Cow::Owned(format!("{width}x{height}"));
@@ -840,50 +840,15 @@ impl OptionsDialogState {
         self.labels.get("GUI:OptionsMenu")
     }
 
-    /// The zoom the face shows: a fixed choice this window can't reach shows
-    /// as the step it gives way to.
-    pub(super) fn shell_selected_zoom(&self, layout: &LauncherOptionsLayout) -> Zoom {
-        match self.zoom {
-            Zoom::Auto => Zoom::Auto,
-            fixed => Zoom::Percent(fixed.percent(layout.screen.0, layout.screen.1)),
-        }
-    }
-
-    /// `combo`'s list on this page. The Display list shows a screen the window
-    /// layer no longer lists by its id, numbering the others from 1; the
-    /// Language list names each language in its own words.
-    pub(crate) fn shell_list(
-        &self,
-        combo: LauncherComboId,
-        layout: &LauncherOptionsLayout,
-    ) -> LauncherList {
-        use super::{ColorVisionMode, DisplayTarget};
+    fn shell_list(&self, combo: LauncherComboId) -> LauncherList {
         use LauncherOptionsEvent as E;
         let v = &self.values;
         match combo {
-            LauncherComboId::Zoom => {
-                let (screen, original_shape) =
-                    (layout.screen, v[LauncherCheckboxId::OriginalShape]);
-                let label = |zoom: &Zoom| super::zoom_label(*zoom, screen, original_shape);
-                let choices = Zoom::choices(screen.0, screen.1);
-                LauncherList::new(
-                    choices,
-                    &self.shell_selected_zoom(layout),
-                    label,
-                    E::ZoomSelected,
-                )
-            }
             LauncherComboId::Antialiasing => LauncherList::new(
                 crate::ui::main_menu_dialogs::options::Antialiasing::choices(),
                 &v.antialiasing,
                 |mode| mode.label(),
                 E::AntialiasingSelected,
-            ),
-            LauncherComboId::ColorVision => LauncherList::new(
-                ColorVisionMode::choices(),
-                &v.color_vision,
-                |m| m.label(),
-                E::ColorVisionModeSelected,
             ),
             LauncherComboId::HdLook if !v.hd_look_available => LauncherList::new(
                 super::HdLook::choices_without_pack(),
@@ -897,22 +862,6 @@ impl OptionsDialogState {
                 |look| look.label(),
                 E::HdLookSelected,
             ),
-            LauncherComboId::Display => {
-                let label = |target: &DisplayTarget| match target {
-                    DisplayTarget::Auto => tr("VERA:DisplayAuto"),
-                    DisplayTarget::Fixed(id) => self
-                        .displays
-                        .iter()
-                        .position(|choice| &choice.id == id)
-                        .map_or_else(|| id.clone(), |index| self.displays[index].label(index + 1)),
-                };
-                LauncherList::new(
-                    self.display_choices(),
-                    &self.display,
-                    label,
-                    E::DisplaySelected,
-                )
-            }
             LauncherComboId::Language => {
                 let tags = self
                     .languages
@@ -962,12 +911,6 @@ impl OptionsDialogState {
         let in_game = layout.surface == OptionsSurface::InGame;
         Some(match id {
             LauncherButton::Category(category) => return category.help(),
-            LauncherButton::CheckForUpdates if self.button_enabled(id) => {
-                "VERA:CheckForUpdatesHelp"
-            }
-            LauncherButton::CheckForUpdates => NOT_IN_MATCH_HELP,
-            // Its help starts with "in a match", so the greyed button
-            // says why as well.
             LauncherButton::Exit(LauncherParentResult::Mods) => {
                 crate::ui::mods_shell::BUTTON_HELP_KEY
             }
@@ -1057,7 +1000,7 @@ impl OptionsDialogState {
                 // VERA's lists open from anywhere on their face; a pick
                 // publishes even the row the face shows.
                 Control::Setting(Setting::List(combo)) => {
-                    let list = self.shell_list(combo, layout);
+                    let list = self.shell_list(combo);
                     node = node
                         .with(Prop::Selected, Value::Int(list.shown.unwrap_or(0) as i32))
                         .with(Prop::Text, Value::Text(list.face))
@@ -1076,7 +1019,7 @@ impl OptionsDialogState {
                 // A disabled button takes the press and does nothing. The page
                 // that shows keeps its column button lit (612B70 record+C5).
                 Control::Button(id) => node
-                    .with(Prop::Enabled, Value::Bool(self.button_enabled(id)))
+                    .with(Prop::Enabled, Value::Bool(true))
                     .with(
                         Prop::Text,
                         Value::Text(self.shell_button_label(id).into_owned()),
@@ -1121,7 +1064,7 @@ impl OptionsDialogState {
             // ComboDropWin 0x0060E4E9..0x0060E500 plays Rules+0x1A8
             // (GUIComboCloseSound) before selection or outside dismissal.
             self.shell.input(down);
-            self.shell_events(layout);
+            self.shell_events();
             self.shell.status_help = None;
             return;
         }
@@ -1130,13 +1073,13 @@ impl OptionsDialogState {
         }
         self.shell_pointer_moved(x, y);
         self.shell.input(down);
-        self.shell_events(layout);
+        self.shell_events();
     }
 
     pub(crate) fn shell_mouse_move(&mut self, x: i32, y: i32, layout: &LauncherOptionsLayout) {
         self.shell_sync(layout);
         self.shell_pointer_moved(x, y);
-        self.shell_events(layout);
+        self.shell_events();
     }
 
     pub(crate) fn shell_mouse_up(&mut self, x: i32, y: i32, layout: &LauncherOptionsLayout) {
@@ -1156,7 +1099,7 @@ impl OptionsDialogState {
             self.shell_pointer_moved(x, y);
             self.shell.input(up);
         }
-        self.shell_events(layout);
+        self.shell_events();
         // Moving this slider changes the menu's coordinate space. Keep its
         // geometry fixed until the pointer releases it.
         if let Some(id @ LauncherTrackbarId::InGameUiScale) = held {
@@ -1173,7 +1116,7 @@ impl OptionsDialogState {
     /// 0x0055FC80` observes the distinct Back/Keyboard result only on the
     /// later activation release. Like gamemd's combo owner `0x00617250`, a
     /// press on a list emits GUIComboOpen first.
-    fn shell_events(&mut self, layout: &LauncherOptionsLayout) {
+    fn shell_events(&mut self) {
         let raw = self.shell.gui.drain_events();
         for event in page::page_events(&self.shell.gui, raw) {
             let id = match event {
@@ -1201,7 +1144,7 @@ impl OptionsDialogState {
                     }
                 }
                 (PageEvent::Picked(_, row), Control::Setting(Setting::List(combo))) => {
-                    let picks = self.shell_list(combo, layout).picks;
+                    let picks = self.shell_list(combo).picks;
                     let row = usize::try_from(row).ok();
                     if let Some(pick) = row.and_then(|row| picks.into_iter().nth(row)) {
                         self.publish(pick);
@@ -1218,7 +1161,6 @@ impl OptionsDialogState {
         let event = match id {
             LauncherButton::Exit(result) => return self.request_result(result),
             LauncherButton::Category(category) => return self.select_category(category),
-            LauncherButton::CheckForUpdates => return self.request_update_check(),
             LauncherButton::SetWindowSize => LauncherOptionsEvent::SetWindowSizeRequested,
             LauncherButton::InGameKeyboard => LauncherOptionsEvent::InGameKeyboardRequested,
         };
@@ -1636,8 +1578,8 @@ mod tests {
     fn assert_client_display_controls_absent(layout: &LauncherOptionsLayout) {
         use LauncherCheckboxId as Check;
         use LauncherComboId as Combo;
-        for id in [Combo::Zoom, Combo::Display, Combo::ColorVision] {
-            assert!(layout.combo_rect(id).is_none(), "{id:?}");
+        for (id, _) in combos(layout) {
+            assert!(matches!(id, Combo::Antialiasing | Combo::HdLook | Combo::Language));
         }
         for id in [
             Check::FullScreen,

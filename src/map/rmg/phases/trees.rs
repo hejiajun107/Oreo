@@ -29,8 +29,6 @@ use super::zones::{LAND_ROCK, recalc_land};
 
 /// Placement iterations cap (`local_5c < 100`).
 const MAX_ITERATIONS: i32 = 100;
-/// Non-empty slot draws before the whole-map anchor pick gives up.
-const MAX_ANCHOR_DRAWS: i32 = 200;
 /// Region node budget: at most `size * 25` cells are ever admitted.
 const REGION_MULT: i32 = 25;
 
@@ -137,7 +135,7 @@ pub fn run(ctx: &mut TreeCtx<'_>, args: &TreeArgs) -> Vec<(String, i16, i16)> {
 
     let mut iterations = 0;
     while remaining > 0 && iterations < MAX_ITERATIONS {
-        let anchor = draw_clear_anchor(ctx, args.stride);
+        let anchor = super::draw_clear_anchor(ctx.grid, ctx.scratch, ctx.ids, ctx.rng, args.stride);
         // Density and size are drawn every iteration, even when the anchor pick
         // exhausted its tries and fell back to the (0,0) border cell.
         let density = density_draw(ctx.gauss, ctx.rng);
@@ -147,36 +145,6 @@ pub fn run(ctx: &mut TreeCtx<'_>, args: &TreeArgs) -> Vec<(String, i16, i16)> {
         iterations += 1;
     }
     trees
-}
-
-/// Draw a clear map anchor: reject empty (coord `(0,0)`) scratch slots on every
-/// draw, and reject non-clear cells for up to 200 non-empty draws. On
-/// exhaustion the original keeps a `(0,0)` anchor, which walks nothing — so the
-/// port returns that sentinel and `place_region` grows an empty region there.
-fn draw_clear_anchor(ctx: &mut TreeCtx<'_>, stride: i32) -> (i32, i32) {
-    let max = stride * stride - 1;
-    let mut non_empty_draws = 0;
-    loop {
-        let (x, y) = loop {
-            let idx = ctx.rng.uniform(0, max);
-            let (cx, cy) = (idx % stride, idx / stride);
-            let record = ctx.scratch.get(cx, cy);
-            if (record.x, record.y) != (0, 0) {
-                break (cx, cy);
-            }
-        };
-        non_empty_draws += 1;
-        if non_empty_draws > MAX_ANCHOR_DRAWS {
-            return (0, 0);
-        }
-        let clear = ctx
-            .grid
-            .get(x, y)
-            .is_some_and(|cell| ctx.ids.is_clear(cell.tile));
-        if clear {
-            return (x, y);
-        }
-    }
 }
 
 /// Density draw: `Gaussian·0.1 + 0.2`, rejection-clamped to `[0.05, 0.4]`.

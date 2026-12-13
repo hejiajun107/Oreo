@@ -38,3 +38,38 @@ pub mod zones;
 
 #[cfg(test)] // shared by test groups
 mod cliff_native_tests;
+
+/// Empty slots consume RNG but only real cells count towards the 200 attempts.
+/// Draw the last real cell before returning the native failure sentinel.
+fn draw_clear_anchor(
+    grid: &super::grid::RmgGrid,
+    scratch: &super::scratch::RmgScratch,
+    ids: &super::tiles::TileIds,
+    rng: &mut super::rng::RmgRng,
+    stride: i32,
+) -> (i32, i32) {
+    const MAX_ANCHOR_DRAWS: i32 = 200;
+    let max = stride * stride - 1;
+    let mut non_empty_draws = 0;
+    loop {
+        // Redraw until the drawn slot is a real cell (non-`(0,0)` coord).
+        let (x, y) = loop {
+            let idx = rng.uniform(0, max);
+            let (cx, cy) = (idx % stride, idx / stride);
+            let record = scratch.get(cx, cy);
+            if (record.x, record.y) != (0, 0) {
+                break (cx, cy);
+            }
+        };
+        non_empty_draws += 1;
+        if non_empty_draws > MAX_ANCHOR_DRAWS {
+            return (0, 0);
+        }
+        let clear = grid
+            .get(x, y)
+            .is_some_and(|cell| ids.is_clear(cell.tile));
+        if clear {
+            return (x, y);
+        }
+    }
+}

@@ -23,7 +23,7 @@ use crate::render::batch::{BatchRenderer, BatchTexture};
 use crate::render::gpu::GpuContext;
 use crate::render::hd_terrain::SpriteSource;
 use crate::render::overlay_assets::resolve_overlay_name_for_render;
-use crate::rules::art_data::{self, ArtRegistry};
+use crate::rules::art_data;
 use crate::rules::crate_rules::CrateRules;
 use crate::rules::effect_asset_catalog::load_overlay_shape;
 use crate::rules::overlay_types::{

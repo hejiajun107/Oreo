@@ -1340,46 +1340,6 @@ impl App {
             }
             None => {
                 state.frontend.options_dialog = Some(dialog);
-                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-                if output.check_for_updates {
-                    Self::leave_shell_dialog(state, ShellSlideKind::Options, |state| {
-                        // Options closes as through Back, keeping and saving
-                        // its values; the main menu returns after the
-                        // updater's last box.
-                        let rules_source = crate::app::shell_rules::RulesSource::of(
-                            state.frontend.shell_route,
-                            &state.frontend.screen,
-                        );
-                        Self::commit_launcher_options_result(
-                            &mut state.platform,
-                            &state.config,
-                            &state.renderer,
-                            &mut state.shell_art,
-                            &mut state.frontend,
-                            &mut state.dialogs,
-                            &state.shell_layout,
-                            &mut state.match_state,
-                            rules_source,
-                            &state.shell_rules,
-                            &state.process_assets,
-                            &state.strings,
-                            &mut state.audio,
-                            &state.persistence,
-                            &mut state.settings,
-                            LauncherParentResult::Back,
-                        );
-                        crate::app::updater::open_check(
-                            &state.platform.window,
-                            &state.renderer,
-                            &mut state.shell_art,
-                            &mut state.frontend,
-                            &mut state.dialogs,
-                            &state.process_assets,
-                            &state.strings,
-                            &state.settings,
-                        );
-                    });
-                }
             }
         }
     }

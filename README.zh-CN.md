@@ -6,6 +6,14 @@ Oreo 是基于 vera2mod20k 的 Mod 开发分支，用于开发和测试《红色
 
 运行 Oreo 需要自行准备正版《尤里的复仇》游戏文件。
 
+## Oreo 渲染资源和开发快捷键
+
+[渲染清单](RenderAssets.json) 列出相对路径及 SHA-256。打包时将 runtime 组按原路径放在 Oreo.exe 旁，保留 RenderAssets 与 RenderFilters 两个目录。reference 组的 LiveBuildingLight.wgsl 用于着色器回归测试。examples 组的月光示例可复制为设置目录下的 oreo-render-preset.json，已有预设请先备份。更新贴图或 WGSL 后同步更新清单，文本哈希使用 LF 换行。
+
+默认开发构建中，战局内按 Ctrl+Shift+F7 打开渲染窗口。按 Ctrl+Shift+F6 编辑布局，点击保存写入当前阵营的布局，再按一次快捷键或按 Esc 取消未保存的修改。布局快捷键需要 dev-overlays。
+
+[客户端配置和打包脚本](https://github.com/ppap11404/blazor-cncnet-client/tree/main/samples/Oreo) 在客户端仓库维护。
+
 ## 运行 Oreo
 
 通过 Steam 或 EA app 安装《尤里的复仇》，然后按说明[从源码构建并运行 Oreo](#从源码构建)。在 `config.toml` 的 `[paths]` 下，将 `ra2_dir` 指向游戏安装目录。

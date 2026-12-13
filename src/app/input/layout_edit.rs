@@ -2,9 +2,7 @@
 //! with the mouse, and the game keeps where they put them in the player's own
 //! layout file (`presentation::player_layout`).
 //!
-//! The Edit Layout key turns the mode on, and so does the Edit Layout button
-//! on the Interface page of the in-game menu's Options, which closes the menu
-//! first. While it is on every part that has
+//! Ctrl+Shift+F6 toggles editing in developer builds. While active, every part that has
 //! a place shows an outline and its name; a press on one grabs it and it
 //! follows the cursor. The mouse reaches nothing else in the match meanwhile.
 //! A drag writes the part's `X` and `Y` into the side's layout section, so it

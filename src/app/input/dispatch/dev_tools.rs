@@ -194,6 +194,27 @@ pub(super) fn handle_dev_hotkey_pressed(state: &mut AppState, code: winit::keybo
         KeyCode::KeyN => {
             crate::app::persistence::commands::quickload(&state.platform, &mut state.persistence);
         }
+        KeyCode::F6 if !state.match_state.paused() && !state.platform.capture.running() => {
+            let source = crate::app::shell_rules::RulesSource::of(
+                state.frontend.shell_route,
+                &state.frontend.screen,
+            );
+            crate::app::input::layout_edit::toggle(
+                &state.platform,
+                &state.config,
+                &state.renderer,
+                &state.diag,
+                &state.frontend,
+                &mut state.match_state,
+                source,
+                &state.shell_rules,
+                &state.process_assets,
+                &state.strings,
+                &mut state.audio,
+                &state.settings,
+            );
+            state.platform.window.request_redraw();
+        }
         KeyCode::F5 => {
             // Diagnostic shortcut shares the retail browser and modal owner.
             let rules_source = crate::app::shell_rules::RulesSource::of(

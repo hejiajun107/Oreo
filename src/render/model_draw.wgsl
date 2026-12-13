@@ -30,7 +30,7 @@ struct Draw {
     // xyz: the voxel draw's own +Z in the camera's space, the viewer of the
     // voxel light's Schlick term (render::vxl_normals::blinn_phong_pages
     // lights in the draw's model space, viewer +Z there).
-    // w selects fixed isometric light for the optional building style.
+    // w selects voxel (0), building (1) or SHP unit (2) lighting.
     view: vec4<f32>,
     // The VPL's brightness per light page 0..31, four to a vector: how much
     // each page scales a palette colour's bytes (page 8 is about 1).
@@ -194,7 +194,20 @@ fn fs_main(in: VertexOut) -> FragmentOut {
         let page = clamp((diffuse + specular) * 16.0, 0.0, 31.0);
         let low = u32(floor(page));
         let brightness = mix(vpl_page(low), vpl_page(min(low + 1u, 31u)), page - f32(low));
-        if draw.view.w > 0.5 {
+        if draw.view.w > 1.5 {
+            // Work in display space, like the hand-picked ramps in unit palettes.
+            // A broad sky and a left key keep roofs legible on small sprites.
+            let sky = dot(n, vec3f(0.0, 0.8660254, 0.5));
+            let key = dot(n, normalize(vec3f(-0.74, 0.62, 0.48)));
+            let lit_side = smoothstep(-0.40, 0.95, key);
+            let slope = round((0.60 + 0.26 * sky + 0.37 * lit_side) * 12.0) / 12.0;
+            let base_rgb = srgb_encode(color);
+            let glint = smoothstep(0.90, 0.998, dot(n, normalize(vec3f(-0.47,0.42,0.81))));
+            let chroma = max(base_rgb.r, max(base_rgb.g, base_rgb.b)) - min(base_rgb.r, min(base_rgb.g, base_rgb.b));
+            let metal = (1.0 - smoothstep(0.12, 0.32, chroma)) * smoothstep(0.13, 0.49, base_rgb.g);
+            let paint = base_rgb * slope + vec3f(0.14 * glint * metal);
+            color = srgb_decode(select(paint, base_rgb * (0.61 + 0.42 * lit_side + 0.14 * sky), remap));
+        } else if draw.view.w > 0.5 {
             // Building sprites have a fixed upper-left key, broad, stepped
             // planes and a short reflected highlight on exposed metal.
             let light = normalize(vec3f(-0.60, 0.72, 0.55));

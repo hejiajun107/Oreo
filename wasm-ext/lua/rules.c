@@ -111,16 +111,6 @@ static int random_integer(lua_State *L) {
     return value_and_status(L, value, status);
 }
 
-static int lookup(lua_State *L) {
-    static const char *const names[] = {
-        "TechnoType", "Weapon", "Warhead", "Country", "TeamType", "Variable", "Property", "ActionKind", NULL
-    };
-    static const int32_t kinds[] = {0, 1, 2, 11, 12, 15, 19, 21};
-    int32_t kind = kinds[luaL_checkoption(L, 1, NULL, names)];
-    lua_pushinteger(L, name_id(L, kind, 2));
-    return 1;
-}
-
 static int get_property(lua_State *L) {
     int64_t target = luaL_checkinteger(L, 1);
     int32_t property = name_id(L, 19, 2);
@@ -182,6 +172,8 @@ static int action(lua_State *L) {
 }
 
 #include "model_frame.h"
+#include "simulation.h"
+#include "api.inc"
 
 static void *allocate(void *unused, void *ptr, size_t old_size, size_t size) {
     (void)unused;
@@ -207,6 +199,9 @@ void init(void) {
     open_library(LUA_STRLIBNAME, luaopen_string);
     open_library(LUA_UTF8LIBNAME, luaopen_utf8);
     static const luaL_Reg api[] = {
+        {"_query",query}, {"_has",supported}, {"_on",subscribe}, {"_off",unsubscribe},
+        {"try_lookup",try_lookup}, {"name_of",name_of}, {"get_many",get_many},
+        {"modify",modify}, {"unmodify",unmodify},
         {"model_frame",model_frame},{"draw_model_frame",draw_model_frame},
         {"frame", frame}, {"log", log_line}, {"random", random_integer},
         {"lookup", lookup}, {"get", get_property}, {"set", set_property},
@@ -215,7 +210,12 @@ void init(void) {
     };
     luaL_newlib(state, api);
     lua_setglobal(state, "vera");
-    int status = luaL_loadbufferx(state, script.source, length, "@rules.lua", "t");
+    int status = luaL_loadbufferx(state, api_source, sizeof(api_source)-1, "@api.lua", "t");
+    if (status != LUA_OK) vera_lua_fault(state, status);
+    lua_call(state, 0, 2);
+    lua_setfield(state, LUA_REGISTRYINDEX, "oreo_dispatch");
+    lua_setfield(state, LUA_REGISTRYINDEX, "oreo_areas");
+    status = luaL_loadbufferx(state, script.source, length, "@rules.lua", "t");
     if (status != LUA_OK) vera_lua_fault(state, status);
     lua_call(state, 0, 0);
 }
@@ -234,4 +234,9 @@ __attribute__((export_name("on_scenario_start")))
 void on_start(void) { callback("on_start"); }
 
 __attribute__((export_name("on_frame")))
-void on_frame(void) { callback("on_frame"); }
+void on_frame(void) {
+    lua_getfield(state, LUA_REGISTRYINDEX, "oreo_areas");
+    lua_pushinteger(state, game_frame());
+    lua_call(state, 1, 0);
+    callback("on_frame");
+}

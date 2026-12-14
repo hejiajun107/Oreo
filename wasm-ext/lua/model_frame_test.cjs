@@ -25,6 +25,8 @@ function on_frame(f)
         assert(vera.release_effect(42,hidden)==0)
     elseif f==20 then
         assert(vera.model_afterimage(42,23,3,80))
+    elseif f==24 then
+        assert(vera.model_rotate(42,1,-37,3,683))
     elseif f==19 then
         assert(vera.release_effect(42,ticket)==0)
     end
@@ -50,7 +52,7 @@ const lua = new WebAssembly.Instance(sim,{'vera:sim@1.0':env}).exports;
 lua.vera_init();
 lua.on_scenario_start();
 assert.equal(notes.length,2);
-const props=['Anchor','AnchorFrame','FrameScaleX','FrameScaleY','FrameWave','FramePeriod','FramePhase','HideAnchor','FrameOffsetX','FrameOffsetY','FrameAlpha','FrameLayers','FrameCapture'];
+const props=['Anchor','AnchorFrame','FrameScaleX','FrameScaleY','FrameWave','FramePeriod','FramePhase','HideAnchor','FrameOffsetX','FrameOffsetY','FrameAlpha','FrameLayers','FrameCapture','FrameAngle'];
 const nodes = new Map();
 const view=()=>new DataView(ui.memory.buffer);
 const ui = new WebAssembly.Instance(new WebAssembly.Module(load('ui.wasm')),{'vera:client@1.0':{
@@ -144,3 +146,13 @@ assert.equal(nodes.get(23n).FrameAlpha,40);
 advance(23);
 assert.equal(nodes.size,0);
 console.log("PASS simultaneous hide, offset/alpha interpolation, slot mask, selective early release");
+
+advance(24);
+assert.equal(nodes.get(1n).FrameAngle,-37);
+advance(25);
+assert.equal(nodes.get(1n).FrameAngle,323);
+advance(26);
+assert.equal(nodes.get(1n).FrameAngle,683);
+advance(27);
+assert.equal(nodes.size,0);
+console.log("PASS signed multi-turn rotation and automatic release");

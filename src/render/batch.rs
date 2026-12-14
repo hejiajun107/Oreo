@@ -64,6 +64,8 @@ pub struct SpriteInstance {
     /// Alpha multiplier for translucency. 1.0 = fully opaque, 0.5 = 50% translucent.
     /// Used for chrono warp "being warped" visual (50% during chrono delay).
     pub alpha: f32,
+    /// Radians and world-space pivot, packed with alpha in vertex attribute 6.
+    pub rotation: [f32; 3],
     /// Representation-neutral visual state resolved from the authoritative
     /// entity before either SHP or voxel instance construction.
     pub draw_state: DrawState,
@@ -114,7 +116,7 @@ pub(crate) const SPRITE_INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; INSTANCE_AT
     instance_attribute!(3, Float32x2, uv_size),
     instance_attribute!(4, Float32, depth),
     instance_attribute!(5, Float32x3, tint),
-    instance_attribute!(6, Float32, alpha),
+    instance_attribute!(6, Float32x4, alpha),
     instance_attribute!(7, Uint32, draw_state.remap_row),
     instance_attribute!(8, Uint32, draw_state.fx_flags),
     instance_attribute!(9, Float32x4, draw_state.fx_params),

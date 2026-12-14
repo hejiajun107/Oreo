@@ -11,6 +11,7 @@ use crate::sim::combat::unit_damage_response::drop_unit_cargo_crate;
 use crate::sim::movement::foot_mark::foot_mark_remove;
 use crate::sim::world::begin_ship_sinking;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_death(
     world: &mut Simulation,
     run: &mut ReceiverRun,
@@ -19,6 +20,7 @@ pub(crate) fn handle_death(
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
     building_contacts: Option<&[u64]>,
+    overkill: Option<i64>,
 ) -> DeathEffects {
     debug_assert!(
         dead_entities.len() <= 1,
@@ -51,6 +53,7 @@ pub(crate) fn handle_death(
             rules,
             dead_id,
             damage_events,
+            overkill,
         ) else {
             continue;
         };

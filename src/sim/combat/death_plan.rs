@@ -149,11 +149,12 @@ pub(super) fn death_plan<'r>(
     rules: &'r RuleSet,
     dead_id: u64,
     damage_events: &[EntityDamageEvent],
+    overkill: Option<i64>,
 ) -> Option<(DeathPlan, Option<DecideAsk<'r>>)> {
     let killing = damage_events
         .iter()
         .rfind(|event| event.target_id == dead_id);
-    let native = native_death_plan(
+    let mut native = native_death_plan(
         entities,
         interner,
         terrain,
@@ -162,6 +163,40 @@ pub(super) fn death_plan<'r>(
         dead_id,
         killing,
     )?;
+    // Select a fallback before asking FatalDamage. Explicit warhead choices
+    // and the concrete receiver's special death arms keep their priority.
+    if let Some(pct) = overkill
+        && let Some(victim) = entities.get(dead_id)
+        && victim.category() == crate::map::entities::EntityCategory::Infantry
+    {
+        let wh = killing.and_then(|e| interner.warhead_type(e.warhead_ref, rules));
+        let forced = wh.is_some_and(|w| {
+            w.inf_death_explicit
+                || w.inf_death != WarheadType::DEFAULT_INF_DEATH
+                || (rules.ares() && w.ares_combat().and_then(|a| a.inf_death_anim()).is_some())
+        });
+        if !forced && let Some(choice) = rules.general.overkill.infantry(pct) {
+            // A refused Die1/Die2 action can leave the victim alive at 1 HP.
+            // Keep native cleanup when the fallback alone needs absent frames.
+            // Type-specific DeathAnims use the index without a Die action.
+            let ty = victim.type_ref();
+            if !matches!(choice, 1 | 2)
+                || interner
+                    .object_type(ty, rules)
+                    .is_some_and(|o| !o.death_anims.is_empty())
+                || crate::sim::movement::infantry_action::sequence_has_frames(
+                    interner.animation_sequence_in_category(
+                        ty,
+                        crate::rules::object_type::ObjectCategory::Infantry,
+                        rules,
+                    ),
+                    10 + choice,
+                )
+            {
+                native.inf_death = choice;
+            }
+        }
+    }
     if !trigger_runtime.module_decides(EVENT_FATAL_DAMAGE) {
         return Some((native, None));
     }
@@ -261,6 +296,48 @@ fn native_death_plan(
 #[cfg(all(test, tests_sim_combat_d_z))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lethal_overkill_is_relative_to_maximum_and_uses_inclusive_boundaries() {
+        use crate::rules::overkill::{OverkillRules, VehicleBreakup::*, lethal_percent};
+        let o = OverkillRules::default();
+        assert_eq!(lethal_percent(99, 100, 300), None);
+        assert_eq!(lethal_percent(110, 0, 300), None);
+        assert_eq!(lethal_percent(100, 50, 0), None);
+        assert_eq!(lethal_percent(100, 100, 300), Some(0));
+        assert_eq!(lethal_percent(i32::MAX, 1, 1), Some(214748364600));
+        for (damage, mode, anim) in [
+            (174, None, 1),
+            (175, Some(Sections), 2),
+            (324, Some(Sections), 2),
+            (325, Some(Hybrid), 3),
+        ] {
+            let pct = lethal_percent(damage, 100, 300).unwrap();
+            assert_eq!(o.vehicle(pct), mode);
+            assert_eq!(o.infantry(pct), Some(anim));
+        }
+    }
+
+    #[test]
+    fn independent_overkill_rules_and_invalid_order() {
+        use crate::rules::{
+            ini_parser::IniFile,
+            overkill::{OverkillRules, VehicleBreakup::*},
+        };
+        let ini = IniFile::from_str(
+            "[General]\nOverkill.VXL.Section=40%\nOverkill.VXL.Hybrid=120\nOverkill.Infantry.Medium=15%\nOverkill.Infantry.High=60%\nOverkill.Infantry.Deaths=2,1,4\n[Bad]\nOverkill.VXL.Section=100\nOverkill.VXL.Hybrid=10\nOverkill.Infantry.Enabled=no\n",
+        );
+        let o = OverkillRules::read(ini.section("General").unwrap());
+        assert_eq!(o.vehicle(39), None);
+        assert_eq!(o.vehicle(40), Some(Sections));
+        assert_eq!(o.vehicle(120), Some(Hybrid));
+        assert_eq!(o.infantry(14), Some(2));
+        assert_eq!(o.infantry(15), Some(1));
+        assert_eq!(o.infantry(60), Some(4));
+        let bad = OverkillRules::read(ini.section("Bad").unwrap());
+        assert_eq!(bad.vehicle(25), Some(Sections));
+        assert_eq!(bad.infantry(200), None);
+    }
 
     fn plan() -> DeathPlan {
         DeathPlan {

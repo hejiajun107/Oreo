@@ -173,6 +173,9 @@ end
 function v.transform(viewer,target,opt)
     return transform(viewer,target,opt,false)
 end
+function v.model_rotate(viewer,target,angle,frames,to_angle)
+    return v.transform(viewer,target,{angle=angle,frames=frames,to_angle=to_angle})
+end
 function v.capture_model(viewer,target,options)
     return transform(viewer,target,options,false,true)
 end

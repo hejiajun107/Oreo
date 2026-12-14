@@ -15,6 +15,7 @@ use super::{
 /// Global gameplay constants from `[General]` that affect vision, gap generators, etc.
 #[derive(Debug, Clone)]
 pub struct GeneralRules {
+    pub overkill: crate::rules::overkill::OverkillRules,
     /// VERA's explicit NPatch master switch, `[General] NPatch=`: `Some(true)`
     /// turns every NPatch path on even when no NPatch-only key is present;
     /// `Some(false)` keeps them off even when one is. `None` leaves the
@@ -1969,6 +1970,7 @@ impl Default for GeneralRules {
             transport_board_distance: 384,
             max_waypoint_path_length: 15,
             talk_bubble_time: 300,
+            overkill: Default::default(),
             flash_frame_time: 7,
             weed_capacity: 0,
             destroy_anim_random: true,
@@ -2932,6 +2934,7 @@ impl GeneralRules {
             deploy_dir,
             max_waypoint_path_length: general
                 .read_int("MaxWaypointPathLength", defaults.max_waypoint_path_length),
+            overkill: crate::rules::overkill::OverkillRules::read(general),
             flash_frame_time: general.read_int("FlashFrameTime", defaults.flash_frame_time),
             destroy_anim_random: phobos_read(|| general.read_bool("DestroyAnim.Random", true)),
             pip_generic_size,

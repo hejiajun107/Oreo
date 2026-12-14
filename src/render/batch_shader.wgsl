@@ -23,7 +23,7 @@ struct Instance {
     @location(3) uv_size: vec2f,
     @location(4) depth: f32,
     @location(5) tint: vec3f,
-    @location(6) alpha: f32,
+    @location(6) alpha_rotation: vec4f,
     @location(7) remap_row: u32,
     @location(8) fx_flags: u32,
     @location(9) fx_params: vec4f,
@@ -62,6 +62,16 @@ fn vertex_impl(
     );
 
     let local: vec2f = quad_pos[idx];
+    // Transform only the quad. Depth masks and UVs stay in source space.
+    var corner = instance.position + local * instance.size;
+    let angle = instance.alpha_rotation.y;
+    if angle != 0.0 {
+        let pivot = instance.alpha_rotation.zw;
+        let d = corner - pivot;
+        let c = cos(angle);
+        let s = sin(angle);
+        corner = pivot + vec2f(c*d.x - s*d.y, s*d.x + c*d.y);
+    }
     // Keep the source-to-screen scale exact. Padding a quad while keeping its
     // UV range stretches every sprite independently, distorting pixel spacing
     // and misaligning neighboring terrain texels. Nearest sampling needs no
@@ -69,11 +79,11 @@ fn vertex_impl(
     // Corners snap to whole world pixels, then scale by the zoom, so each
     // world pixel is one zoom-sized block (docs/en/zoom-one-pass.md); at zoom 1
     // this is the plain rounding to target pixels.
-    let world_rel: vec2f = instance.position + local * instance.size - camera.camera_pos;
+    let world_rel: vec2f = corner - camera.camera_pos;
     let pixel_pos: vec2f = select(
         world_block_corner(world_rel),
         world_rel * camera.zoom,
-        on_frame,
+        on_frame || angle != 0.0,
     );
 
     // Convert pixel coordinates to clip space.
@@ -87,7 +97,7 @@ fn vertex_impl(
     output.uv = instance.uv_origin + quad_uv[idx] * instance.uv_size;
     output.source_rect = vec4f(instance.uv_origin, instance.uv_size);
     output.tint = instance.tint;
-    output.alpha = instance.alpha;
+    output.alpha = instance.alpha_rotation.x;
     output.fx_flags = instance.fx_flags;
     output.fx_params = instance.fx_params;
     output.palette_light = instance.palette_light;

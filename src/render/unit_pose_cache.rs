@@ -267,6 +267,14 @@ fn image_model<'a>(
 }
 
 impl VxlPoseFrameCache {
+    pub(crate) fn place_fragment(&mut self, sprite: VxlSprite) -> Option<UnitSpriteEntry> {
+        place_sprite(&mut self.pages, sprite, None, false)
+    }
+
+    pub(crate) fn fragment_vpl(&mut self, assets: &AssetManager) -> Option<&VplFile> {
+        load_vpl(&mut self.vpl, assets)
+    }
+
     /// Read only the visible body's frame-local pixels through their owner.
     /// Stable atlas pieces use the same native composite copy owner.
     pub(crate) fn stamp_shadow_parts(

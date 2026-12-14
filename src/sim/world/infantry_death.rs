@@ -106,6 +106,7 @@ fn inf_death_spawns_anim(inf_death: i32) -> bool {
     (3..=10).contains(&inf_death)
 }
 
+#[derive(Debug)]
 enum ReceiverDeathRecipe {
     Sequence,
     ExternalAnim(i32),
@@ -1041,6 +1042,7 @@ impl Simulation {
                 }
             }
         };
+        log::debug!(target: "oreo_death", "Infantry id={id} inf_death={inf_death} recipe={recipe:?}");
         InfantryDeathPostlude {
             id,
             location,
@@ -1495,6 +1497,53 @@ mod corpse_tests {
         }
     }
 
+    #[test]
+    fn overkill_uses_available_sequences_and_cleans_up_missing_ones() {
+        let ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[InfantryTypes]\n0=E1\n[VehicleTypes]\n[AircraftTypes]\n[BuildingTypes]\n\
+             [E1]\nImage=GI\nStrength=100\nSpeed=4\n[Warheads]\n0=Plain\n\
+             [Plain]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+        );
+        for (damage, action) in [(100, 11), (125, 12)] {
+            for missing in [false, true] {
+                let mut art = crate::rules::retail_ini_fixture::GI_ART_EXCERPT.to_owned();
+                if missing {
+                    art = art
+                        .replace("Die1=134,15,0", "Die1=134,0,0")
+                        .replace("Die2=149,15,0", "Die2=149,0,0");
+                }
+                let rules =
+                    RuleSet::from_ini_with_fixed_art_for_test(&ini, &IniFile::from_str(&art))
+                        .unwrap();
+                let mut sim = Simulation::new();
+                crate::sim::arena_fixture::flat_arena(&mut sim, &rules);
+                let id = sim
+                    .spawn_object("E1", "Americans", 5, 5, 0, &rules)
+                    .unwrap();
+                let hit = crate::sim::combat::EntityDamageEvent::direct_receiver(
+                    id,
+                    damage,
+                    0,
+                    crate::sim::combat::RAD_NO_ATTACKER,
+                    None,
+                    sim.interner.intern("Plain"),
+                    crate::sim::combat::ReceiverCallFlags {
+                        ignore_defenses: false,
+                        arg6: false,
+                    },
+                );
+                sim.commit_noncombat_aoe_hits(&rules, None, &[hit], &mut FrameEffects::default());
+                let entity = sim.substrate.entities.get(id).unwrap();
+                assert_eq!(entity.health.current(), 0);
+                assert_eq!(sim.substrate.pending_delete.contains_object(&id), missing);
+                if !missing {
+                    assert_eq!(entity.mission_leaf.as_infantry().unwrap().doing(), action);
+                }
+            }
+        }
+    }
+
+    /// With the overkill fallback disabled, preserve retail behavior.
     /// Retail `[CometWH]` (the Prism Tank's beam and its shrapnel fragments)
     /// and `[GrandCannonWH]` name no `InfDeath=`, so the production reader
     /// keeps the WarheadTypeClass constructor's 0 (`0x0075CF14`). Killed by
@@ -1504,10 +1553,13 @@ mod corpse_tests {
     /// anim, no corpse. `[SA]`'s `InfDeath=1` still leaves the Die1 corpse.
     #[test]
     fn retail_warheads_without_inf_death_remove_the_infantryman_at_once() {
-        let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art()
+        let Some(mut rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art()
         else {
             return;
         };
+        let ini = IniFile::from_str("[General]\nOverkill.Infantry.Enabled=no\n");
+        rules.general.overkill =
+            crate::rules::overkill::OverkillRules::read(ini.section("General").unwrap());
         for (warhead, inf_death) in [("CometWH", 0), ("GrandCannonWH", 0), ("SA", 1)] {
             assert_eq!(
                 rules.warhead(warhead).unwrap().inf_death,

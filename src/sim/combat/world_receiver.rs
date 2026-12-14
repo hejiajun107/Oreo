@@ -1756,6 +1756,7 @@ fn commit_entity(
             world.apply_call_follow_ups(rules, run.effects());
         }
         let Some(receiver_health::ReceiverHealthCommit {
+            overkill,
             building_entry_frame,
             state: receive_state,
             entered_techno_death,
@@ -2260,6 +2261,16 @@ fn commit_entity(
                     rules,
                 );
             }
+            if fatal_category == EntityCategory::Unit
+                && let Some(mode) = overkill.and_then(|p| rules.general.overkill.vehicle(p))
+                && world.substrate.entities.get(target_id).is_some_and(|e| e.is_voxel())
+            {
+                world.lifecycle_outputs.emit(crate::sim::world::LifecycleOutput::VoxelVehicleKilled {
+                    id: target_id,
+                    tick: world.session.binary_frame(),
+                    mode,
+                });
+            }
             let mut nested = handle_death(
                 world,
                 run,
@@ -2268,6 +2279,7 @@ fn commit_entity(
                 rules,
                 overlay_registry,
                 building_contacts.as_deref(),
+                overkill,
             );
             under_attack_events.append(&mut nested.under_attack_events);
             if matches!(

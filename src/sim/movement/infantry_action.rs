@@ -603,7 +603,7 @@ fn infantry_do_action_from(
 /// Type `+0xE3C`). A type without native records answers from its draw
 /// layout. Raw WetDie20/21 and Guard1 have native records though the
 /// presentation vocabulary has no SequenceKind for them.
-fn sequence_has_frames(
+pub(crate) fn sequence_has_frames(
     sequences: Option<&crate::rules::animation_sequence::SequenceSet>,
     action: i32,
 ) -> bool {

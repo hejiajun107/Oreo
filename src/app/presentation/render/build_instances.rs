@@ -245,6 +245,8 @@ pub(super) fn build_world_instances(
     bracket_palette: Option<[u16; 2]>,
     cursor: &crate::app::input::cursor::CursorTargets,
 ) -> WorldInstances {
+    let breakup = config.game_config().is_none_or(|c| c.graphics.vxl_breakup);
+    match_state.match_presentation.shatters.get_mut().enabled = breakup;
     let hover = cursor.hover;
     let terrain_started = Instant::now();
     // The draw before hands its tile list back (`render_game`).
@@ -1061,6 +1063,18 @@ pub(super) fn build_world_instances(
     );
     if let Some(ui) = match_state.ui_modules.as_mut() {
         ui.captures.draw(&mut planned_objects);
+    }
+    if breakup
+        && let Some(rt) = match_state.sim_runtime.presentation()
+        && let Some(assets) = process_assets.manager()
+    {
+        match_state.match_presentation.shatters.get_mut().draw(
+            rt.simulation.session().binary_frame(),
+            &rt.resources.rules,
+            assets,
+            &mut renderer.unit_frame.poses().borrow_mut(),
+            &mut planned_objects,
+        );
     }
     let mut object_layers = super::draw_plan_lowering::lower_object_instances(planned_objects);
     let mut fogged_objects = instances::build_fogged_instances(

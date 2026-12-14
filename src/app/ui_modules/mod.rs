@@ -886,7 +886,7 @@ pub(crate) fn render_frame(state: &mut AppState) {
     publish_local_looks(&mut state.match_state);
 }
 
-/// The decorations' `Tint`, `TintIntensity` and `HideAnchor` on their
+/// The decorations' tint, visibility and live frame transforms on their
 /// objects (the map's only under `MapUI=full`), handed to the frames ([`crate::app::match_runtime::sim_host::SimHost::set_local_looks`]):
 /// a later decoration's tint replaces an earlier one's on the same object.
 /// Only when the decorations changed since the last frame.
@@ -920,9 +920,15 @@ fn publish_local_looks(match_state: &mut MatchState) {
             let color = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8];
             look.tint = Some((color, attached.intensity as f64 / 65536.0));
         }
-        look.hidden |= attached.hide_anchor;
+        // Reuse the original admitted draw in place. A different decoration
+        // hiding the same object still wins; never resurrect an invisible body.
+        if attached.anchor_frame {
+            look.model_frame = Some(attached.model_frame);
+        } else {
+            look.hidden |= attached.hide_anchor;
+        }
     }
-    looks.retain(|_, look| look.tint.is_some() || look.hidden);
+    looks.retain(|_, look| look.tint.is_some() || look.hidden || look.model_frame.is_some());
     match_state.sim_runtime.set_local_looks(looks);
 }
 

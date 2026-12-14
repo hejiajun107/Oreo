@@ -1,5 +1,7 @@
 # VERA20K Lua 对局脚本
 
+[目标当前帧缩放和扭曲](model-frame.md) 需要同一模组加载配套的 `ui.wasm`。
+
 把 UTF-8 的 `rules.lua` 放在 `Mods/<模组名>/`，和 `mod.ini` 放在一起。单个 MOD 可提供一个 `rules.lua` 或一个 `rules.wasm`。Lua 源文件上限为 64 KiB。地图作者可以运行 `asset wasm-embed Map.map rules.lua MapWithLua.map`，让地图携带脚本和解释器。
 
 ```lua

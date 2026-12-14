@@ -19,6 +19,7 @@
 //! - Part of the app layer — may depend on everything.
 
 mod helpers;
+mod model_frame;
 pub(crate) use helpers::*;
 mod anim_draw;
 #[cfg(all(test, tests_app_presentation_instances))]

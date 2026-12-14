@@ -1415,6 +1415,9 @@ pub(crate) fn shp_visitor<'a>(
                     instance: turret_instance,
                 });
             }
+            if let Some(frame) = entity.local_look().model_frame {
+                super::model_frame::apply(frame, [sx, sy], &mut pieces, |p| &mut p.instance);
+            }
             match (&mut draw, parent) {
                 (ShpDraw::Member(objects), Some(parent)) => {
                     if mobile_shape {
@@ -1605,6 +1608,15 @@ pub(crate) fn shp_visitor<'a>(
         if entity.category() == EntityCategory::Structure
             && let (ShpDraw::Member(objects), Some(parent)) = (&mut draw, parent)
         {
+            if let Some(frame) = entity.local_look().model_frame {
+                super::model_frame::building_layer(
+                    frame,
+                    entity.pose.screen,
+                    21,
+                    &mut building_pieces,
+                    |p| &mut p.instance,
+                );
+            }
             objects.building(parent, building_pieces.drain(..));
         }
     }
@@ -2151,14 +2163,12 @@ fn emit_building_turret_vxl(
         };
         let tx = building_sx + anim_x as f32 + entry.offset_x + ox;
         let ty = building_sy + anim_y as f32 + entry.offset_y + oy;
-        let zshape_origin = entry
-            .native_draw_bounds
-            .map_or([0.0, 0.0], |[_, y, _, h]| {
-                [
-                    ((building_sy + anim_y as f32 + oy + 0.5).floor() as i32 + y) as f32,
-                    h as f32,
-                ]
-            });
+        let zshape_origin = entry.native_draw_bounds.map_or([0.0, 0.0], |[_, y, _, h]| {
+            [
+                ((building_sy + anim_y as f32 + oy + 0.5).floor() as i32 + y) as f32,
+                h as f32,
+            ]
+        });
         let policy = BlitPolicy::z_read(SpriteEncoding::Voxel);
         pieces.push(PlannedBuildingPieceInstance {
             kind: BuildingPieceKind::PoweredOrActiveOverlay,
@@ -2874,44 +2884,53 @@ fn emit_building_anims(
             (alpha, draw_state)
         };
         objects.object_with(parent, |pieces| {
-            super::anim_draw::anim_draw_pieces(
-                atlas,
-                super::anim_draw::AnimDrawInput {
-                    key: &anim_key,
-                    entry: anim_entry,
-                    point: [screen_x, screen_y],
-                    config,
-                    flags,
-                    lift_px,
-                    axis: crate::render::batch::DepthAxis {
-                        origin_y,
-                        world_height,
-                    },
-                    viewport,
-                    legacy_policy: policy.render_z,
-                    bounce_drop_px: super::anim_draw::anim_bounce_drop_px(
-                        sim,
-                        instance,
-                        [coord.x, coord.y, coord.z],
-                    ),
-                    body: SpriteInstance {
-                        depth: anim_depth,
-                        tint: anim_tint,
-                        palette_light,
-                        alpha,
-                        draw_state,
-                        // The anim's YDrawOffset is baked into the atlas offset, so it
-                        // also rides the Z term (native `YDrawOffset + ZAdjust - 2`).
-                        z_adjust: lifted_z_adjust(
-                            lift_px,
-                            z_adjust_px + runtime_config.y_draw_offset,
-                        ),
-                        z_gradient: pack_z_gradient(ZGradient::Vertical, false),
-                        ..Default::default()
-                    },
+            let input = super::anim_draw::AnimDrawInput {
+                key: &anim_key,
+                entry: anim_entry,
+                point: [screen_x, screen_y],
+                config,
+                flags,
+                lift_px,
+                axis: crate::render::batch::DepthAxis {
+                    origin_y,
+                    world_height,
                 },
-                pieces,
-            )
+                viewport,
+                legacy_policy: policy.render_z,
+                bounce_drop_px: super::anim_draw::anim_bounce_drop_px(
+                    sim,
+                    instance,
+                    [coord.x, coord.y, coord.z],
+                ),
+                body: SpriteInstance {
+                    depth: anim_depth,
+                    tint: anim_tint,
+                    palette_light,
+                    alpha,
+                    draw_state,
+                    // The anim's YDrawOffset is baked into the atlas offset, so it
+                    // also rides the Z term (native `YDrawOffset + ZAdjust - 2`).
+                    z_adjust: lifted_z_adjust(lift_px, z_adjust_px + runtime_config.y_draw_offset),
+                    z_gradient: pack_z_gradient(ZGradient::Vertical, false),
+                    ..Default::default()
+                },
+            };
+            if let Some(model) = building.local_look().model_frame {
+                // The slot has its own display parent and a retained world
+                // offset. Scale the final pieces about the body, not the slot.
+                let mut layer = Vec::new();
+                super::anim_draw::anim_draw_pieces(atlas, input, &mut layer);
+                super::model_frame::building_layer(
+                    model,
+                    building.pose.screen,
+                    slot,
+                    &mut layer,
+                    |p| &mut p.instance,
+                );
+                pieces.extend(layer);
+            } else {
+                super::anim_draw::anim_draw_pieces(atlas, input, pieces);
+            }
         });
     }
 }

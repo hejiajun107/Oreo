@@ -69,10 +69,20 @@ function v.find(o)
     if not s then return {},0,4 end
     local ref = o.type or 0
     if type(ref)=="string" then
-        local id,rc = v.type_ref(ref)
+        local id,rc = v.try_lookup(s==8 and "SuperWeapon" or "TechnoType",ref)
         if not id then return {},0,rc end
-        ref = id
+        ref = (1<<48) | ((s==8 and 7 or 0)<<32) | id
+    elseif s==3 and ref==0 then
+        ref = (1<<48) | 0xffffffff
     end
+    if ref~=0 then
+        local kind=(ref>>32)&0xffff
+        if ref>>48~=1 or (s==8 and kind~=7) or
+            ((s==0 or s==2) and kind~=0) or (s~=3 and (ref&0xffffffff)==0xffffffff) then
+            return {},0,3
+        end
+    end
+    if o.owner and o.owner~=0 and o.owner>>47~=1 then return {},0,3 end
     local a = o.width and 2 or (o.radius and 1 or 0)
     if (a~=0 and (not o.cell or not v.cell_xy(o.cell))) or
        ((o.width~=nil)~=(o.height~=nil)) or (o.width and o.radius) or (a==0 and o.cell) then return {},0,3 end

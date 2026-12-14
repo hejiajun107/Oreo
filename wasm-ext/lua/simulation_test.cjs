@@ -9,6 +9,10 @@ const script = Buffer.from(`
 local v=vera
 local timer,called=0,0
 function on_start()
+    assert(select(3,v.find{scope="types"})==0)
+    assert(select(3,v.find{scope="supers",type="VioletSpecial"})==0)
+    assert(select(3,v.find{scope="supers",type=1<<48})==3)
+    assert(select(3,v.find{type=42})==3)
     assert(v.supports("find") and not v.supports("Event","Unknown"))
     assert(select(2,v.try_lookup("Unknown","x"))==4)
     assert(v.distance(v.cell(1,2),v.cell(4,6))==1280)
@@ -50,7 +54,17 @@ env.trigger_create=(p,n,out)=>{
     return 0;
 };
 env.trigger_remove=h=>{assert.equal(h,120n);removed++;return 0;};
+env.lookup=(kind,p,n,out)=>{
+    assert.equal(kind,7);
+    view().setInt32(out,12,true);
+    return 0;
+};
 env.find=(p,n,ids,limit,out)=>{
+    const scope=view().getInt32(p,true);
+    if(scope===3 || scope===8) {
+        assert.equal(view().getBigInt64(p+24,true),(1n<<48n)|(scope===3?0xffffffffn:(7n<<32n)|12n));
+        return 0;
+    }
     assert.equal(view().getInt32(p+4,true),1);
     view().setInt32(out,1,true);
     view().setBigInt64(out+8,now===2?10n:0n,true);

@@ -37,7 +37,7 @@ end
 - `try_lookup(kind,name)` 返回 ID 和状态，找不到时 ID 为 nil。严格版 `lookup` 仍会报错。新增 Projectile、Anim、VoxelAnim、ParticleSystem、SuperWeapon、Notify、ModuleEvent 和 String。用 `name_of(kind,id)` 反查有效 ID，返回名称和状态。只传引擎返回的有效 ID。
 - `supports("find")` 查询函数，`supports("ActionKind","VioletWalls")`、`supports("Event","Killed")`、`supports("Property","Health")`、`supports("Scope","cells")` 查询具体能力。资源可用性用 `try_lookup`。
 - `find(options)` 返回引用数组、下一页游标和状态。首次 after 为 0，下一次把游标原样传给 after，返回 0 才结束。空页也可能有下一页。limit 默认 96，最大 256。scope 可选 objects（默认）、houses、cells、types、modifiers、supers。遵循宿主各作用域的筛选限制。
-- 全图不传位置。圆形传 cell 和 radius（每格 256 单位），矩形传左上角 cell 和 width、height（格）。owner 是玩家引用，viewpoint 是玩家或对象引用。type 可传单位类型名或类型引用，`type_ref("GAPOWR")` 返回引用和状态。where 最多 16 项，按且关系组合，比较符为 ==、!=、<、<=、>、>=。例如 `v.find{type="GAPOWR",where={{"Health",">",0}}}`。
+- 全图不传位置。圆形传 cell 和 radius（每格 256 单位），矩形传左上角 cell 和 width、height（格）。owner 是玩家引用，viewpoint 是玩家或对象引用。types 默认枚举全部单位类型，supers 的 type 按 SuperWeapon 名称查询，objects 和 cells 的 type 可传单位类型名或类型引用，`type_ref("GAPOWR")` 返回引用和状态。where 最多 16 项，按且关系组合，比较符为 ==、!=、<、<=、>、>=。例如 `v.find{type="GAPOWR",where={{"Health",">",0}}}`。
 - `humans()` 与 find 返回相同格式，筛选 IsHuman。取第一位可写 `local players=v.humans() local viewer=players[1]`。
 - `get_many(refs,{"Health","Cell"})` 返回按输入次序排列的二维整数数组和首个非零状态，最多 256 行、16 列。检查状态后再使用行值。
 - `apply_many(refs,action,params)` 按输入顺序执行同一动作，返回成功数和逐项的 ref、value、status。最多 256 项，逐项执行，不自动回滚。

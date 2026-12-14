@@ -240,6 +240,8 @@ pub struct GraphicsConfig {
     pub high_terrain_building_lift: bool,
     /// Use Tiberian Sun's diffuse-only VXL lighting in the game.
     pub ts_voxel_lighting: bool,
+    /// Client-only cached VXL debris on vehicle death.
+    pub vxl_breakup: bool,
     /// Local VXL lighting, read from [voxel_lighting].
     pub voxel_lighting: VoxelLightConfig,
 }
@@ -251,6 +253,7 @@ impl Default for GraphicsConfig {
             translucent_fog: false,
             high_terrain_building_lift: false,
             ts_voxel_lighting: false,
+            vxl_breakup: true,
             voxel_lighting: VoxelLightConfig::default(),
         }
     }
@@ -486,6 +489,9 @@ impl GameConfig {
                 }
                 ("graphics", "high_terrain_building_lift") => {
                     parse_bool(value).map(|on| graphics.high_terrain_building_lift = on)
+                }
+                ("graphics", "vxl_breakup") => {
+                    parse_bool(value).map(|on| graphics.vxl_breakup = on)
                 }
                 ("graphics", "ts_voxel_lighting") => {
                     parse_bool(value).map(|on| graphics.ts_voxel_lighting = on)

@@ -51,7 +51,7 @@ struct Instance {
     // No `depth` (location 4): fs_main writes frag_depth itself, and WebGL2
     // has room for 15 inputs beside `vertex_index`.
     @location(5) tint: vec3f,
-    @location(6) alpha: f32,
+    @location(6) alpha_rotation: vec4f,
     @location(7) remap_row: u32,
     @location(8) fx_flags: u32,
     @location(9) fx_params: vec4f,
@@ -102,11 +102,22 @@ fn vs_main(
     );
 
     let local: vec2f = quad_pos[idx];
+    // Transform only the quad. Depth masks and UVs stay in source space.
+    var corner = instance.position + local * instance.size;
+    let angle = instance.alpha_rotation.y;
+    if angle != 0.0 {
+        let pivot = instance.alpha_rotation.zw;
+        let d = corner - pivot;
+        let c = cos(angle);
+        let s = sin(angle);
+        corner = pivot + vec2f(c*d.x - s*d.y, s*d.x + c*d.y);
+    }
     // Snap the corners to whole world pixels, then scale by the zoom: each
     // world pixel is one zoom-sized block (docs/en/zoom-one-pass.md), the same
     // rounding as the other tactical blitters; at zoom 1 the plain rounding.
-    let pixel_pos: vec2f = world_block_corner(instance.position + local * instance.size
-        - camera.camera_pos);
+    let pixel_pos: vec2f = select(
+        world_block_corner(corner - camera.camera_pos),
+        (corner - camera.camera_pos) * camera.zoom, angle != 0.0);
 
     // Convert pixel to clip space (matches batch_shader convention).
     let clip_x: f32 = (pixel_pos.x / camera.screen_size.x) * 2.0 - 1.0;
@@ -117,7 +128,7 @@ fn vs_main(
     out.clip_position = vec4f(clip_x, clip_y, 0.5, 1.0);
     out.atlas_uv = instance.uv_origin + quad_uv[idx] * instance.uv_size;
     out.tint = instance.tint;
-    out.alpha = instance.alpha;
+    out.alpha = instance.alpha_rotation.x;
     out.remap_row = instance.remap_row;
     out.fx_flags = instance.fx_flags;
     out.fx_params = instance.fx_params;

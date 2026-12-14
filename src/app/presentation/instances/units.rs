@@ -1611,6 +1611,62 @@ pub(crate) fn unit_visitor<'a>(
                     );
                 }
 
+                // Keep only recently visible poses. A death event may arrive
+                // after the simulation has already dropped the source object.
+                if carried.is_none()
+                    && declared_model.is_none()
+                    && entity.category() == EntityCategory::Unit
+                    && match_state.match_presentation.shatters.borrow().enabled
+                    && let Some(part) = pieces[body_pieces_start..].iter().find(|p| {
+                        let s = &p.instance;
+                        s.draw_state.fx_flags & FX_SHADOW == 0
+                            && s.alpha > 0.0
+                            && in_view(
+                                s.position[0],
+                                s.position[1],
+                                s.size[0],
+                                s.size[1],
+                                admission.corner[0],
+                                admission.corner[1],
+                                admission.size[0],
+                                admission.size[1],
+                                0.0,
+                            )
+                    })
+                {
+                    match_state
+                        .match_presentation
+                        .shatters
+                        .borrow_mut()
+                        .remember(
+                            entity.stable_id(),
+                            super::model_shatter::Pose {
+                                tick: sim.session().binary_frame(),
+                                kind: type_str.into(),
+                                origin: body_point,
+                                base: part.instance,
+                                params: crate::render::vxl_raster::VxlRenderParams {
+                                    frame: anim_frame,
+                                    facing: body_facing,
+                                    slope_type: stable_slope_for_key(slope_state),
+                                    slope_blend: slope_blend_for_render_state(slope_state),
+                                    ..Default::default()
+                                },
+                                tilt: match body {
+                                    BodyDraw::Pose(tilt) => Some(tilt),
+                                    _ => ground_pose.map(PoseTilt::Ground),
+                                },
+                                turret_frame,
+                                turret_facing: (render_pose.turret >> 8) as u8,
+                                turret_offset: model.turret_offset,
+                                turret_index,
+                                pitch: crate::render::vxl_raster::voxel_facing_step_u16(
+                                    render_pose.barrel,
+                                ) as i8
+                                    - 8,
+                            },
+                        );
+                }
                 if let Some(frame) = entity.local_look().model_frame {
                     super::model_frame::apply(frame, body_point, pieces, |p| &mut p.instance);
                 }
@@ -2364,6 +2420,7 @@ fn emit_pose_sprite(
         target: ObjectTexture::UnitPosePage(entry.page),
         render_z: RenderZPolicy::ReadOnly,
         instance: SpriteInstance {
+            rotation: [0.; 3],
             position: [center_x + entry.offset_x, center_y + entry.offset_y],
             size: entry.pixel_size,
             uv_origin: entry.uv_origin,

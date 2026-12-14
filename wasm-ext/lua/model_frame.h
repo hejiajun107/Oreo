@@ -53,6 +53,15 @@ static int draw_model_frame(lua_State *L) {
         data[17]=frame_opt(L,"to_alpha",data[14],0,100);
         data[18]=lua_toboolean(L,6)?2:lua_toboolean(L,5);
         head=19;
+        // A disjoint duration range lets older UIs ignore rotated frames.
+        int angle=frame_opt(L,"angle",0,-36000,36000);
+        int to_angle=frame_opt(L,"to_angle",angle,-36000,36000);
+        if(angle || to_angle) {
+            data[1]-=4096;
+            data[19]=angle;
+            data[20]=to_angle;
+            head=21;
+        }
     }
     lua_Integer n=luaL_len(L,2);
     luaL_argcheck(L,n>=0 && n<=256,2,"at most 256 objects");

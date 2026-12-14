@@ -35,6 +35,13 @@ pub(crate) fn apply<T: Clone>(
     for piece in pieces.iter_mut() {
         let s = sprite(piece);
         let old = s.position;
+        if frame.angle != 0 {
+            s.rotation = [
+                (frame.angle as f32).to_radians(),
+                pivot[0] + offset[0],
+                pivot[1] + offset[1],
+            ];
+        }
         s.alpha *= frame.alpha as f32 * 0.01;
         for axis in 0..2 {
             s.position[axis] =
@@ -124,6 +131,9 @@ pub(super) fn building_layer<T: Clone>(
     let count = pieces.len();
     if let (Some(before), Some(after)) = (original, pieces.first_mut()) {
         let after = sprite(after);
+        if frame.angle != 0 {
+            eprintln!("OreoAngle slot={slot} angle={} transform={:?}", frame.angle, after.rotation);
+        }
         eprintln!(
             "VioletLayer {x} {y} {slot} {} {} {} {} {} {} {} {} {} {} {}",
             frame.x,
@@ -144,6 +154,31 @@ pub(super) fn building_layer<T: Clone>(
 #[cfg(all(test, tests_app_presentation_instances))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_shares_translated_pivot_across_parts_and_wave_strips() {
+        let mut parts = vec![
+            SpriteInstance {
+                size: [8., 4.],
+                uv_size: [0.5, 0.25],
+                ..Default::default()
+            };
+            2
+        ];
+        parts[1].position = [13., 18.];
+        let f = ModelFrame {
+            angle: 37,
+            offset: [7, -2],
+            wave: 3,
+            ..Default::default()
+        };
+        apply(f, [10., 14.], &mut parts, |p| p);
+        assert_eq!(parts.len(), 8);
+        for part in parts {
+            assert_eq!(part.rotation, [37_f32.to_radians(), 17., 12.]);
+            assert_eq!(part.uv_size, [0.5, 0.0625]);
+        }
+    }
 
     #[test]
     fn building_wave_preserves_clip_and_front_corner_origins() {

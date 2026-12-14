@@ -839,6 +839,8 @@ pub enum ConcealOutcome {
 /// but the stream preserves the verified native relative ordering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleOutput {
+    /// Presentation-only. Removal, sale and transport are not terminal kills.
+    VoxelVehicleKilled { id: u64, tick: u32 },
     /// Event OPTIONS4C7929..4C7939 requests GameState1. The app opens the
     /// modal after MainTick returns, through its existing menu owner.
     OptionsRequested,

@@ -3871,6 +3871,14 @@ fn finish_simulation_frame(
                         .lasers
                         .create(birth, |owner| house_laser_rgb(runtime, colors, owner));
                 }
+                LifecycleOutput::VoxelVehicleKilled { id, tick } => {
+                    state
+                        .match_state
+                        .match_presentation
+                        .shatters
+                        .get_mut()
+                        .kill(id, tick);
+                }
                 LifecycleOutput::ElectricBoltCreated(birth) => {
                     state
                         .match_state

@@ -101,6 +101,7 @@ pub(crate) struct ModelFrame {
     pub(crate) alpha: i32,
     pub(crate) layers: u32,
     pub(crate) capture: i32,
+    pub(crate) angle: i32,
 }
 
 impl Default for ModelFrame {
@@ -115,6 +116,7 @@ impl Default for ModelFrame {
             alpha: 100,
             layers: (1 << 22) - 1,
             capture: 0,
+            angle: 0,
         }
     }
 }

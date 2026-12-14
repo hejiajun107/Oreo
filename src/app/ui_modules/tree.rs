@@ -274,6 +274,7 @@ enum NodeProp {
     FrameAlpha,
     FrameLayers,
     FrameCapture,
+    FrameAngle,
     Number,
     Anim,
     /// `Palette`: not drawn (`later`).
@@ -340,6 +341,7 @@ fn node_prop(prop: i32) -> Result<Option<NodeProp>, Invalid> {
         "FrameAlpha" => NodeProp::FrameAlpha,
         "FrameLayers" => NodeProp::FrameLayers,
         "FrameCapture" => NodeProp::FrameCapture,
+        "FrameAngle" => NodeProp::FrameAngle,
         "Number" => NodeProp::Number,
         "Anim" => NodeProp::Anim,
         "Palette" => NodeProp::Palette,
@@ -2006,6 +2008,7 @@ fn attached_get(attached: &Attached, prop: NodeProp) -> (i64, Status) {
         NodeProp::FrameAlpha => i64::from(attached.model_frame.alpha),
         NodeProp::FrameLayers => i64::from(attached.model_frame.layers),
         NodeProp::FrameCapture => i64::from(attached.model_frame.capture),
+        NodeProp::FrameAngle => i64::from(attached.model_frame.angle),
         NodeProp::Number => match attached.number {
             Some(number) => number,
             None => return (0, Status::Refused),
@@ -2066,6 +2069,9 @@ fn attached_write(
         }
         NodeProp::FrameAlpha if decoration => {
             attached.model_frame.alpha = value.clamp(0, 100) as i32
+        }
+        NodeProp::FrameAngle if decoration => {
+            attached.model_frame.angle = value.rem_euclid(360) as i32
         }
         NodeProp::FrameCapture if decoration => {
             attached.model_frame.capture = value.clamp(0, i64::from(i32::MAX)) as i32

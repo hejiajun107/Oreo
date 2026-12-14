@@ -74,6 +74,7 @@ pub const ATOMIC_ACTIONS: &[&str] = &[
     "SetFacing",
     // RFC 0001 0.2.0: removes kept attached animations (1046)
     "DetachAnim",
+    "VioletWalls",
 ];
 
 /// An action kind's ID by name, ASCII case-insensitive.

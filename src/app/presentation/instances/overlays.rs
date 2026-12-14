@@ -725,11 +725,12 @@ pub(crate) fn build_display_effect_instances_with_stats(
                     .object_type(unit.type_ref(), input.rules)
                     .is_none_or(|object| object.deploying_anim_use_unit_drawer) =>
             {
-                palette_light.with_colour_word(
-                    crate::app::presentation::lighting::shp_colour_word(unit, sim, input.rules, || {
-                        false
-                    }),
-                )
+                palette_light.with_colour_word(crate::app::presentation::lighting::shp_colour_word(
+                    unit,
+                    sim,
+                    input.rules,
+                    || false,
+                ))
             }
             _ => palette_light,
         };
@@ -1183,6 +1184,11 @@ fn build_cell_overlay_bodies(input: &CellOverlayInputs<'_>, bodies: &mut Vec<sup
         else {
             continue;
         };
+        let violet = input
+            .live_grid
+            .and_then(|grid| grid.violet_walls.get(&(entry.rx, entry.ry)))
+            .filter(|wall| wall.1 == live_overlay_id);
+        let live_overlay_data = violet.map_or(live_overlay_data, |wall| wall.2);
         if body_draw_skips_live_identity(live_overlay_id) {
             continue;
         }
@@ -1347,6 +1353,22 @@ fn build_cell_overlay_bodies(input: &CellOverlayInputs<'_>, bodies: &mut Vec<sup
                 .apply_zshape(shape, spr, input.camera, input.viewport, &mut instance)
         }) {
             continue;
+        }
+        if let Some(wall) = violet {
+            instance.palette_light = instance.palette_light.with_colour_word(0x07e0);
+            let factor = f32::from(wall.3) * 0.01;
+            let anchor = [screen_x + TILE_WIDTH * 0.5, screen_y + TILE_HEIGHT * 0.5];
+            for axis in 0..2 {
+                instance.position[axis] =
+                    anchor[axis] + (instance.position[axis] - anchor[axis]) * factor;
+                instance.size[axis] *= factor;
+            }
+            if std::env::var_os("VIOLET_LAYER_CHECK").is_some() {
+                eprintln!(
+                    "VioletWall {} {} {} {} {}",
+                    entry.rx, entry.ry, wall.3, instance.size[0], instance.size[1]
+                );
+            }
         }
         bodies.push(super::CellBody {
             cell: (entry.rx, entry.ry),

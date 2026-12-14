@@ -140,6 +140,9 @@ impl OverlayPresence {
 /// mutated during gameplay by ore growth, wall damage, bridge damage.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OverlayGrid {
+    /// Cell -> (cast token, original overlay, frozen frame, percentage).
+    #[serde(default)]
+    pub violet_walls: std::collections::BTreeMap<(u16, u16), (i64, u8, u8, u8)>,
     width: u16,
     height: u16,
     /// Synced in chunks into the presentation copy (docs/en/sim-thread.md).
@@ -210,6 +213,7 @@ impl OverlayGrid {
             dirty_cells: Vec::new(),
             #[cfg(test)]
             mutation_epoch: 0,
+            violet_walls: Default::default(),
             wall_plane_epoch: 0,
             removed_render_cells: Vec::new(),
             synchronous_navigation_cells: Vec::new(),
@@ -259,6 +263,7 @@ impl OverlayGrid {
             dirty_cells: Vec::new(),
             #[cfg(test)]
             mutation_epoch: 0,
+            violet_walls: Default::default(),
             wall_plane_epoch: 0,
             removed_render_cells: Vec::new(),
             synchronous_navigation_cells: Vec::new(),
@@ -730,6 +735,7 @@ impl OverlayGrid {
 
     /// Remove overlay from cell entirely. Returns previous overlay_id if any.
     pub fn clear_overlay(&mut self, rx: u16, ry: u16) -> Option<u8> {
+        self.violet_walls.remove(&(rx, ry));
         self.bump_mutation_epoch();
         let idx = index_of(self.width, self.height, rx, ry)?;
         let prev = self.cells[idx].overlay_id;
@@ -2301,8 +2307,10 @@ impl OverlayGrid {
             wall_plane_epoch,
             removed_render_cells,
             synchronous_navigation_cells,
+            violet_walls,
             presence,
         } = self;
+        mirror.violet_walls.clone_from(violet_walls);
         mirror.width = *width;
         mirror.height = *height;
         cells.sync_into(&mut mirror.cells);

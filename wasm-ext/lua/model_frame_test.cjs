@@ -63,8 +63,7 @@ const ui = new WebAssembly.Instance(new WebAssembly.Module(load('ui.wasm')),{'ve
     client_node_remove:id=>{assert(nodes.delete(id));return 0;}
 }}).exports;
 ui.client_on_start();
-for(const hex of notes) {
-    const data=Buffer.from(hex,'hex');
+function deliver(data) {
     const p=196608;
     const v=view();
     v.setInt32(p,6,true);
@@ -74,6 +73,7 @@ for(const hex of notes) {
     new Uint8Array(ui.memory.buffer,p+32,data.length).set(data);
     ui.client_on_events(p,1);
 }
+for (const hex of notes) deliver(Buffer.from(hex, 'hex'));
 assert.equal(nodes.size,23);
 assert.equal(nodes.get(1n).AnchorFrame,1);
 assert.equal(nodes.get(1n).FrameWave,7);
@@ -86,3 +86,21 @@ for(const x of [200,125,50]){
 ui.client_on_render(0,0);
 assert.equal(nodes.size,0);
 console.log('PASS Lua -> 23 current-frame references -> two notifications -> client scale/wave -> cleanup');
+
+// Populate all client slots, then include a new target before a known one.
+function batch(ids, scale) {
+    const data=Buffer.alloc(80+8*ids.length);
+    [now,3,scale,scale,scale,scale,0,32,0,0,...ids].forEach((value,i) =>
+        data.writeBigInt64LE(BigInt(value),8*i));
+    deliver(data);
+}
+const ids=Array.from({length:256},(_,i)=>i+1);
+for(let i=0;i<ids.length;i+=22) batch(ids.slice(i,i+22),100);
+assert.equal(nodes.size,256);
+batch([257,256],75);
+assert(!nodes.has(257n));
+assert.equal(nodes.get(256n).FrameScaleX,75);
+now+=3;
+ui.client_on_render(0,0);
+assert.equal(nodes.size,0);
+console.log('PASS full client slots still accept updates for existing targets');

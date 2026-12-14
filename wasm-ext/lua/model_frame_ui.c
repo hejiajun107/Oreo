@@ -50,7 +50,8 @@ EXPORT(on_events) void events(const Event *e,int n) {
                 if(!slots[j].node) { if(!s)s=slots+j; }
                 else if(slots[j].object==d[i]) { s=slots+j; break; }
             }
-            if(!s) break;
+            // At capacity a later entry can still replace an existing target.
+            if(!s) continue;
             if(s->node) {drop(s->node);s->node=0;}
             Prop p[]={{anchor,0,d[i]},{live,0,1},{sx,0,d[2]},{sy,0,d[3]},
                       {wave,0,d[6]},{period,0,d[7]},{phase,0,d[8]}};

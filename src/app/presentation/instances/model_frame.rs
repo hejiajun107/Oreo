@@ -3,9 +3,17 @@
 use crate::app::presentation::frame::ModelFrame;
 use crate::render::batch::SpriteInstance;
 use crate::render::native_z::{
-    Z_GRADIENT_COMPOSITE_RECT_FLAG, Z_GRADIENT_LINEAR_SHAPE_FLAG, Z_GRADIENT_ZSHAPE_FLAG,
+    Z_GRADIENT_BUILDING_FOUNDATION_FLAG, Z_GRADIENT_COMPOSITE_RECT_FLAG,
+    Z_GRADIENT_LINEAR_SHAPE_FLAG, Z_GRADIENT_ZSHAPE_CLIP_FLAG, Z_GRADIENT_ZSHAPE_FLAG,
     unit_composite,
 };
+
+// The shader interprets these origins as world coordinates, never as
+// (top, height). Raw SHP buildings can use clip-only masks without Z deltas.
+const WORLD_ORIGIN_FLAGS: u32 = Z_GRADIENT_ZSHAPE_FLAG
+    | Z_GRADIENT_ZSHAPE_CLIP_FLAG
+    | Z_GRADIENT_LINEAR_SHAPE_FLAG
+    | Z_GRADIENT_BUILDING_FOUNDATION_FLAG;
 
 /// All parts share a pivot and wave. Keep the source UVs, palettes, visibility
 /// checks, parent order and render policies of the admitted pieces.
@@ -32,7 +40,13 @@ pub(super) fn apply<T: Clone>(
         {
             s.zshape_origin[0] = pivot[1] + (s.zshape_origin[0] - pivot[1]) * scale[1];
             s.zshape_origin[1] *= scale[1];
-        } else if s.z_gradient & (Z_GRADIENT_ZSHAPE_FLAG | Z_GRADIENT_LINEAR_SHAPE_FLAG) != 0 {
+        } else if s.z_gradient & Z_GRADIENT_BUILDING_FOUNDATION_FLAG != 0 {
+            // The wide building's front corner follows the same pivot as its art.
+            for axis in 0..2 {
+                s.zshape_origin[axis] =
+                    pivot[axis] + (s.zshape_origin[axis] - pivot[axis]) * scale[axis];
+            }
+        } else if s.z_gradient & WORLD_ORIGIN_FLAGS != 0 {
             s.zshape_origin[0] += s.position[0] - old[0];
             s.zshape_origin[1] += s.position[1] - old[1];
         }
@@ -62,7 +76,7 @@ pub(super) fn apply<T: Clone>(
             s.size[1] = next - y;
             s.uv_origin[1] += a * full.uv_size[1];
             s.uv_size[1] = (b - a) * full.uv_size[1];
-            if s.z_gradient & (Z_GRADIENT_ZSHAPE_FLAG | Z_GRADIENT_LINEAR_SHAPE_FLAG) != 0 {
+            if s.z_gradient & WORLD_ORIGIN_FLAGS != 0 {
                 s.zshape_origin[0] += dx;
             } else if !unit_composite(s.z_gradient)
                 && s.z_gradient & Z_GRADIENT_COMPOSITE_RECT_FLAG == 0
@@ -118,6 +132,42 @@ pub(super) fn building_layer<T: Clone>(
 #[cfg(all(test, tests_app_presentation_instances))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn building_wave_preserves_clip_and_front_corner_origins() {
+        for mode in [
+            Z_GRADIENT_ZSHAPE_CLIP_FLAG,
+            Z_GRADIENT_ZSHAPE_CLIP_FLAG | Z_GRADIENT_ZSHAPE_FLAG,
+            Z_GRADIENT_BUILDING_FOUNDATION_FLAG,
+        ] {
+            let mut pieces = vec![SpriteInstance {
+                position: [8., 8.],
+                size: [4., 4.],
+                z_gradient: mode | 2,
+                zshape_origin: [6., 4.],
+                ..Default::default()
+            }];
+            let f = ModelFrame {
+                x: 200,
+                y: 50,
+                wave: 5,
+                period: 8,
+                ..Default::default()
+            };
+            apply(f, [10., 12.], &mut pieces, |s| s);
+            assert_eq!(pieces.len(), 2);
+            let [x, y] = if mode == Z_GRADIENT_BUILDING_FOUNDATION_FLAG {
+                [2., 8.]
+            } else {
+                [4., 6.]
+            };
+            for p in pieces {
+                assert_eq!(p.z_gradient, mode | 2);
+                assert!((p.zshape_origin[0] - x - (p.position[0] - 6.)).abs() < 0.0001);
+                assert_eq!(p.zshape_origin[1], y);
+            }
+        }
+    }
 
     #[test]
     fn model_frame_keeps_pose_offsets_and_uv_coverage() {

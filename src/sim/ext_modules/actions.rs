@@ -1400,7 +1400,7 @@ impl Run<'_, '_, '_, '_> {
                 break;
             };
             grid.violet_walls.remove(&(x, y));
-            if grid.cell(x, y).overlay_id == Some(id) {
+            if x < grid.width() && y < grid.height() && grid.cell(x, y).overlay_id == Some(id) {
                 self.sim
                     .erase_violet_wall(x, y, self.ctx.rules, registry, self.ctx.frame_effects);
             }

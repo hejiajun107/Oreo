@@ -74,3 +74,5 @@ local fx,rc=v.transform_layer(viewer,building,layers,{
 `local token,rc=vera.capture_model(viewer,unit,{frames=30,dx=20,alpha=70,to_alpha=0})` 会在客户端首次取得可绘制部件时复制一份图集引用、位置、朝向、阵营色和绘制参数。原物体继续活动，副本留在原地直到计时结束或调用 `vera.release_effect(viewer,token)`。需要残影时可用 `vera.model_afterimage(viewer,unit,frames,alpha)`，初始透明度默认 65%，逐帧淡出。连续残影需要按间隔请求多次。
 
 仅支持普通 SHP 和稳定单位图集的已绘制部件。建筑复合图层、动态图集姿态、屏幕绘制操作和超过 128 个部件的对象不会被复制。请在对象可见时提前请求，若首次渲染前对象已被删除，客户端没有可复制的部件。临时副本属于本地画面，不能向 Lua 返回像素数据。
+
+每个规则模块每个模拟帧最多发送 256 条通知，所有观察者与其他通知共用这个额度。分包中途失败时，脚本会尝试撤销已发送的效果。若当帧额度已用完，撤销消息也会被拒绝，部分效果可能保留到自然到期。大批量效果宜分帧发送并设置短时长。显式调用 release_effect 若返回 3，可保留句柄在下一帧重试。

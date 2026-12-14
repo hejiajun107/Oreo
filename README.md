@@ -19,9 +19,11 @@ The features below describe Oreo’s `main` branch. Packaged builds and engine h
 
 ## Current features
 
+[Oreo feature guide and comparison with vera2mod20k (简体中文)](docs/zh-CN/oreo-features.md) · Defaults, controls and mod configuration examples
+
 Oreo inherits the upstream foundation for skirmish, LAN and online matches. Campaigns and extension compatibility are still in development. For multiplayer tests, use the same engine version and mod data on every client.
 
-- **Terrain and artwork.** DDS images can replace terrain surfaces. Animated terrain supports sprite sheets and sequences of individual frames. Image sprites support partial transparency. The vera2mod20k Windows prerelease package also includes a standalone VXL viewer. [Assets and local development notes (Chinese)](docs/zh-CN/local-dev.md)
+- **Terrain and artwork.** DDS images can replace terrain surfaces. Animated terrain supports sprite sheets and sequences of individual frames. Image sprites support partial transparency. Oreo's standalone Windows VXL viewer compares native and 2x surface rendering side by side at the same facing and animation frame. [Assets and local development notes (Chinese)](docs/zh-CN/local-dev.md)
 - **Battlefield rendering.** Water, laser refraction, cloud shadows and indexed bloom use WGSL. You can also load custom WGSL shaders. On Windows, the engine tries Vulkan first, then DirectX 12, then OpenGL. [Battlefield effects configuration (Chinese)](docs/zh-CN/reshade-wgsl.md)
 - **Mod compatibility.** The engine enables its implemented Ares, Phobos, Kratos and NPatch compatibility features by default. Check the documentation and test your mod to verify which features work. [Ares compatibility](docs/en/ares.md) · [Phobos compatibility](docs/en/phobos.md)
 - **Gameplay.** Offline solo skirmish and observer mode are supported. Mouse-wheel zoom is on by default for observers. During a match, toggle performance statistics on the Game Controls page of the Esc menu. With desktop resolution set to Auto, the game starts at 2560×1440, falling back to 1920×1080 if the display cannot accommodate it.

@@ -27,9 +27,11 @@ ra2_dir = "D:/Games/Red Alert 2"
 
 ## 当前功能
 
+[Oreo 功能指南与 vera2mod20k 对比](docs/zh-CN/oreo-features.md) · 默认设置、操作步骤和模组配置示例
+
 Oreo 继承了上游的遭遇战、局域网及在线对战功能。战役和扩展兼容仍在完善。联机测试时，各方应使用同一版本的引擎与模组数据。
 
-- **地形和美术。** 地表图像可用 DDS 替换。动态地形支持精灵图和逐帧序列，图片精灵支持半透明。vera2mod20k 的 Windows 预发布包另附独立的 VXL 查看器。[素材与本地开发说明](docs/zh-CN/local-dev.md)
+- **地形和美术。** 地表图像可用 DDS 替换。动态地形支持精灵图和逐帧序列，图片精灵支持半透明。Oreo 的 Windows 独立 VXL 查看器支持在同一朝向和动画帧下并排比较原版与精细 2x。[素材与本地开发说明](docs/zh-CN/local-dev.md)
 - **战场渲染。** 水面、激光折射、云影和索引泛光使用 WGSL，也可加载自定义 WGSL 着色器。Windows 默认优先尝试 Vulkan，再回退到 DirectX 12 和 OpenGL。[战场特效配置](docs/zh-CN/reshade-wgsl.md)
 - **模组兼容。** 引擎默认开启已实现的 Ares、Phobos、Kratos 和 NPatch 兼容逻辑。各扩展的功能支持程度以文档和实际测试为准。[Ares 兼容说明](docs/zh-CN/ares.md) · [Phobos 兼容说明](docs/zh-CN/phobos.md)
 - **游戏体验。** 支持离线单人遭遇战与观察者。观察者默认可用滚轮缩放，局内可在 ESC 的游戏控制页切换性能统计。桌面分辨率选择自动时，启动默认采用 2560×1440，显示器不足时采用 1920×1080。

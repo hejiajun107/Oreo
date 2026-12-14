@@ -316,6 +316,13 @@ pub const PROPERTIES: &[&str] = &[
     "ArtFrames",
     "ArtSpeed",
     "ArtLoop",
+    // Oreo client decoration properties. Append only to preserve all existing IDs.
+    "AnchorFrame",
+    "FrameScaleX",
+    "FrameScaleY",
+    "FrameWave",
+    "FramePeriod",
+    "FramePhase",
 ];
 
 /// `Domain` (appendix 8.3, enum 25): the bits of a house's `ControlDomains`.

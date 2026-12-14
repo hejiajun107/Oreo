@@ -73,6 +73,11 @@ def main():
         else:
             subprocess.run([*command, "-nostartfiles", "-Wl," + ",".join(link), *map(str, inputs), *output], check=True)
 
+    # Version 1, one notification. Keep the Lua guest and model_frame_ui.c in sync.
+    section = b"\x0bvera.notify\x01\x01\0\0\0\x09\0OreoFrame"
+    with (ROOT / "rules.wasm").open("ab") as guest:
+        guest.write(bytes((0, len(section))) + section)
+
 
 if __name__ == "__main__":
     main()

@@ -180,6 +180,8 @@ pub(crate) struct Attached {
     /// `TintIntensity` (`fixed`, 1.0 full).
     pub(crate) intensity: i64,
     pub(crate) hide_anchor: bool,
+    pub(crate) anchor_frame: bool,
+    pub(crate) model_frame: crate::app::presentation::frame::ModelFrame,
     pub(crate) number: Option<i64>,
     pub(crate) label: String,
     pub(crate) art: String,
@@ -261,6 +263,12 @@ enum NodeProp {
     Tint,
     TintIntensity,
     HideAnchor,
+    AnchorFrame,
+    FrameScaleX,
+    FrameScaleY,
+    FrameWave,
+    FramePeriod,
+    FramePhase,
     Number,
     Anim,
     /// `Palette`: not drawn (`later`).
@@ -316,6 +324,12 @@ fn node_prop(prop: i32) -> Result<Option<NodeProp>, Invalid> {
         "Tint" => NodeProp::Tint,
         "TintIntensity" => NodeProp::TintIntensity,
         "HideAnchor" => NodeProp::HideAnchor,
+        "AnchorFrame" => NodeProp::AnchorFrame,
+        "FrameScaleX" => NodeProp::FrameScaleX,
+        "FrameScaleY" => NodeProp::FrameScaleY,
+        "FrameWave" => NodeProp::FrameWave,
+        "FramePeriod" => NodeProp::FramePeriod,
+        "FramePhase" => NodeProp::FramePhase,
         "Number" => NodeProp::Number,
         "Anim" => NodeProp::Anim,
         "Palette" => NodeProp::Palette,
@@ -1971,6 +1985,12 @@ fn attached_get(attached: &Attached, prop: NodeProp) -> (i64, Status) {
         NodeProp::Tint => attached.tint.map_or(-1, i64::from),
         NodeProp::TintIntensity => attached.intensity,
         NodeProp::HideAnchor => i64::from(attached.hide_anchor),
+        NodeProp::AnchorFrame => i64::from(attached.anchor_frame),
+        NodeProp::FrameScaleX => i64::from(attached.model_frame.x),
+        NodeProp::FrameScaleY => i64::from(attached.model_frame.y),
+        NodeProp::FrameWave => i64::from(attached.model_frame.wave),
+        NodeProp::FramePeriod => i64::from(attached.model_frame.period),
+        NodeProp::FramePhase => i64::from(attached.model_frame.phase),
         NodeProp::Number => match attached.number {
             Some(number) => number,
             None => return (0, Status::Refused),
@@ -2014,6 +2034,18 @@ fn attached_write(
         },
         NodeProp::TintIntensity if decoration => attached.intensity = value.clamp(-(1 << 20), 1 << 20),
         NodeProp::HideAnchor if decoration => attached.hide_anchor = value != 0,
+        NodeProp::AnchorFrame if decoration => attached.anchor_frame = value != 0,
+        NodeProp::FrameScaleX if decoration => attached.model_frame.x = value.clamp(1, 400) as i32,
+        NodeProp::FrameScaleY if decoration => attached.model_frame.y = value.clamp(1, 400) as i32,
+        NodeProp::FrameWave if decoration => {
+            attached.model_frame.wave = value.clamp(-64, 64) as i32
+        }
+        NodeProp::FramePeriod if decoration => {
+            attached.model_frame.period = value.clamp(4, 512) as i32
+        }
+        NodeProp::FramePhase if decoration => {
+            attached.model_frame.phase = value.rem_euclid(360) as i32
+        }
         NodeProp::Number => attached.number = Some(value),
         NodeProp::Width if !decoration => attached.radius = value.clamp(0, 1 << 20) as i32,
         NodeProp::Hold if !decoration => match u8::try_from(value) {

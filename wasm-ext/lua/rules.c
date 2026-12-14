@@ -181,6 +181,8 @@ static int action(lua_State *L) {
     return value_and_status(L, result, status);
 }
 
+#include "model_frame.h"
+
 static void *allocate(void *unused, void *ptr, size_t old_size, size_t size) {
     (void)unused;
     (void)old_size;
@@ -205,6 +207,7 @@ void init(void) {
     open_library(LUA_STRLIBNAME, luaopen_string);
     open_library(LUA_UTF8LIBNAME, luaopen_utf8);
     static const luaL_Reg api[] = {
+        {"model_frame",model_frame},{"draw_model_frame",draw_model_frame},
         {"frame", frame}, {"log", log_line}, {"random", random_integer},
         {"lookup", lookup}, {"get", get_property}, {"set", set_property},
         {"var_get", get_variable}, {"var_set", set_variable}, {"action", action},

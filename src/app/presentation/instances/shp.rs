@@ -1415,6 +1415,9 @@ pub(crate) fn shp_visitor<'a>(
                     instance: turret_instance,
                 });
             }
+            if let Some(frame) = entity.local_look().model_frame {
+                super::model_frame::apply(frame, [sx, sy], &mut pieces, |p| &mut p.instance);
+            }
             match (&mut draw, parent) {
                 (ShpDraw::Member(objects), Some(parent)) => {
                     if mobile_shape {
@@ -1605,6 +1608,11 @@ pub(crate) fn shp_visitor<'a>(
         if entity.category() == EntityCategory::Structure
             && let (ShpDraw::Member(objects), Some(parent)) = (&mut draw, parent)
         {
+            if let Some(frame) = entity.local_look().model_frame {
+                super::model_frame::apply(frame, [sx, sy], &mut building_pieces, |p| {
+                    &mut p.instance
+                });
+            }
             objects.building(parent, building_pieces.drain(..));
         }
     }

@@ -1611,6 +1611,9 @@ pub(crate) fn unit_visitor<'a>(
                     );
                 }
 
+                if let Some(frame) = entity.local_look().model_frame {
+                    super::model_frame::apply(frame, body_point, pieces, |p| &mut p.instance);
+                }
                 Some(DrawnBody {
                     render_pose,
                     sample: geometry.sample,

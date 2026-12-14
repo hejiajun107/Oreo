@@ -86,6 +86,29 @@ pub(crate) struct LocalLook {
     pub(crate) tint: Option<([u8; 3], f64)>,
     /// The body is not drawn; the object is still selected and clicked.
     pub(crate) hidden: bool,
+    pub(crate) model_frame: Option<ModelFrame>,
+}
+
+/// Client-only transform of the current visible draw, in percent and world pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ModelFrame {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) wave: i32,
+    pub(crate) period: i32,
+    pub(crate) phase: i32,
+}
+
+impl Default for ModelFrame {
+    fn default() -> Self {
+        Self {
+            x: 100,
+            y: 100,
+            wave: 0,
+            period: 32,
+            phase: 0,
+        }
+    }
 }
 
 /// Every object's [`LocalLook`], by stable id.

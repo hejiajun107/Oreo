@@ -166,9 +166,8 @@ pub(super) fn death_plan<'r>(
     // Select a fallback before asking FatalDamage. Explicit warhead choices
     // and the concrete receiver's special death arms keep their priority.
     if let Some(pct) = overkill
-        && entities
-            .get(dead_id)
-            .is_some_and(|e| e.category() == crate::map::entities::EntityCategory::Infantry)
+        && let Some(victim) = entities.get(dead_id)
+        && victim.category() == crate::map::entities::EntityCategory::Infantry
     {
         let wh = killing.and_then(|e| interner.warhead_type(e.warhead_ref, rules));
         let forced = wh.is_some_and(|w| {
@@ -177,7 +176,25 @@ pub(super) fn death_plan<'r>(
                 || (rules.ares() && w.ares_combat().and_then(|a| a.inf_death_anim()).is_some())
         });
         if !forced && let Some(choice) = rules.general.overkill.infantry(pct) {
-            native.inf_death = choice;
+            // A refused Die1/Die2 action can leave the victim alive at 1 HP.
+            // Keep native cleanup when the fallback alone needs absent frames.
+            // Type-specific DeathAnims use the index without a Die action.
+            let ty = victim.type_ref();
+            if !matches!(choice, 1 | 2)
+                || interner
+                    .object_type(ty, rules)
+                    .is_some_and(|o| !o.death_anims.is_empty())
+                || crate::sim::movement::infantry_action::sequence_has_frames(
+                    interner.animation_sequence_in_category(
+                        ty,
+                        crate::rules::object_type::ObjectCategory::Infantry,
+                        rules,
+                    ),
+                    10 + choice,
+                )
+            {
+                native.inf_death = choice;
+            }
         }
     }
     if !trigger_runtime.module_decides(EVENT_FATAL_DAMAGE) {

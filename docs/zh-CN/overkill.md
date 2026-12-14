@@ -35,6 +35,6 @@ Overkill.Infantry.Deaths=1,2,3
 
 `Overkill.Infantry.Deaths` 是低、中、高三档的 InfDeath 编号列表，默认依次为 Die1、Die2 和 InfantryExplode。填写三个 0 至 10 的整数，0 表示不选择死亡表动画。特殊编号沿用原版对应逻辑，可能有动画以外的行为。设置 `Overkill.Infantry.Enabled=no` 可关闭分级回退。
 
-引擎仅在弹头没有明确指定死亡动画时使用分级。已有 `InfDeath=`（包括 0）或生效的 Ares `InfDeathAnim=` 继续优先。想让某个已有弹头使用分级，需要移除它原先指定的死亡动画。死亡决策脚本、单位自带 DeathAnims、落水等特殊分支仍走现有流程。
+引擎仅在弹头没有明确指定死亡动画时使用分级。已有 `InfDeath=`（包括 0）或生效的 Ares `InfDeathAnim=` 继续优先。想让某个已有弹头使用分级，需要移除它原先指定的死亡动画。分级选到 Die1 或 Die2 但单位缺少对应动作帧时，沿用原有清理流程，避免单位恢复到 1 点生命。死亡决策脚本、单位自带 DeathAnims、落水等特殊分支仍走现有流程。
 
 联机各方应使用同一版本的引擎和规则文件，尤其是步兵动画配置。

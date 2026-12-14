@@ -17,34 +17,42 @@ const WORLD_ORIGIN_FLAGS: u32 = Z_GRADIENT_ZSHAPE_FLAG
 
 /// All parts share a pivot and wave. Keep the source UVs, palettes, visibility
 /// checks, parent order and render policies of the admitted pieces.
-pub(super) fn apply<T: Clone>(
+pub(crate) fn apply<T: Clone>(
     frame: ModelFrame,
     pivot: [f32; 2],
     pieces: &mut Vec<T>,
     sprite: impl Fn(&mut T) -> &mut SpriteInstance,
 ) {
-    if frame.x == 100 && frame.y == 100 && frame.wave == 0 {
+    if frame.alpha == 0 {
+        pieces.clear();
         return;
     }
+    if frame == ModelFrame::default() {
+        return;
+    }
+    let offset = frame.offset.map(|value| value as f32);
     let scale = [frame.x as f32 * 0.01, frame.y as f32 * 0.01];
     for piece in pieces.iter_mut() {
         let s = sprite(piece);
         let old = s.position;
+        s.alpha *= frame.alpha as f32 * 0.01;
         for axis in 0..2 {
-            s.position[axis] = pivot[axis] + (s.position[axis] - pivot[axis]) * scale[axis];
+            s.position[axis] =
+                offset[axis] + pivot[axis] + (s.position[axis] - pivot[axis]) * scale[axis];
             s.size[axis] *= scale[axis];
         }
         if unit_composite(s.z_gradient)
             || s.z_gradient & (Z_GRADIENT_LINEAR_SHAPE_FLAG | Z_GRADIENT_COMPOSITE_RECT_FLAG)
                 == Z_GRADIENT_COMPOSITE_RECT_FLAG
         {
-            s.zshape_origin[0] = pivot[1] + (s.zshape_origin[0] - pivot[1]) * scale[1];
+            s.zshape_origin[0] = offset[1] + pivot[1] + (s.zshape_origin[0] - pivot[1]) * scale[1];
             s.zshape_origin[1] *= scale[1];
         } else if s.z_gradient & Z_GRADIENT_BUILDING_FOUNDATION_FLAG != 0 {
             // The wide building's front corner follows the same pivot as its art.
             for axis in 0..2 {
-                s.zshape_origin[axis] =
-                    pivot[axis] + (s.zshape_origin[axis] - pivot[axis]) * scale[axis];
+                s.zshape_origin[axis] = offset[axis]
+                    + pivot[axis]
+                    + (s.zshape_origin[axis] - pivot[axis]) * scale[axis];
             }
         } else if s.z_gradient & WORLD_ORIGIN_FLAGS != 0 {
             s.zshape_origin[0] += s.position[0] - old[0];
@@ -57,6 +65,7 @@ pub(super) fn apply<T: Clone>(
 
     // Subdivide only affected draws. Bound the work even for very tall art.
     // Use the same edges for adjacent strips, including subpixel scales.
+    let pivot = [pivot[0] + offset[0], pivot[1] + offset[1]];
     let parts = std::mem::take(pieces);
     let frequency = std::f32::consts::TAU / frame.period as f32;
     for mut part in parts {
@@ -99,6 +108,9 @@ pub(super) fn building_layer<T: Clone>(
     pieces: &mut Vec<T>,
     sprite: impl Fn(&mut T) -> &mut SpriteInstance,
 ) {
+    if slot > 21 || frame.layers & (1 << slot) == 0 {
+        return;
+    }
     let (x, y) = crate::render::locomotor_visual::building_art_anchor(screen[0], screen[1]);
     let pivot = [x, y];
     static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -197,6 +209,83 @@ mod tests {
         assert_eq!(parts[0].uv_origin[1], 0.25);
         assert_eq!(parts[1].uv_origin[1] + parts[1].uv_size[1], 0.75);
         assert_eq!(parts[1].zshape_origin, [10.0, 2.0]);
+    }
+
+    #[test]
+    fn capture_retains_visible_parts_after_removal_and_releases() {
+        use crate::app::presentation::render::draw_plan_lowering::{
+            Captures, ObjectPieceInstance, ObjectTexture, PlannedObjects,
+        };
+        use crate::render::tactical_draw_plan::{
+            BlitPolicy, ObjectDraw, RenderZPolicy, SpriteEncoding, TacticalLayer,
+        };
+        let mut images = Captures::default();
+        let mut frame = ModelFrame {
+            capture: 9,
+            offset: [3, 4],
+            alpha: 50,
+            ..Default::default()
+        };
+        images.request(1, frame);
+        let mut plan = PlannedObjects::default();
+        let parent = ObjectDraw {
+            id: 1,
+            layer: TacticalLayer(2),
+            display_order: 1,
+            policy: BlitPolicy::z_read(SpriteEncoding::Rle),
+        };
+        let part = ObjectPieceInstance {
+            target: ObjectTexture::ShpPage(1),
+            render_z: RenderZPolicy::ReadOnly,
+            instance: SpriteInstance {
+                position: [10., 20.],
+                alpha: 1.,
+                ..Default::default()
+            },
+        };
+        plan.object(parent, [part]);
+        images.draw(&mut plan);
+        assert_eq!(plan.iter().count(), 2);
+        frame.offset = [6, 8];
+        images.begin();
+        images.request(1, frame);
+        images.finish();
+        let mut removed = PlannedObjects::default();
+        images.draw(&mut removed);
+        let p = &removed.pieces(removed.iter().next().unwrap())[0];
+        assert_eq!(p.instance.position, [16., 28.]);
+        assert_eq!(p.instance.alpha, 0.5);
+        images.begin();
+        images.finish();
+        let mut released = PlannedObjects::default();
+        images.draw(&mut released);
+        assert!(released.is_empty());
+    }
+
+    #[test]
+    fn only_selected_building_layers_move_and_fade() {
+        let mut f = ModelFrame {
+            offset: [3, -7],
+            alpha: 50,
+            layers: 1 << 3,
+            ..Default::default()
+        };
+        let mut parts = vec![SpriteInstance {
+            position: [11., 10.],
+            alpha: 0.8,
+            z_gradient: Z_GRADIENT_BUILDING_FOUNDATION_FLAG,
+            zshape_origin: [24., 32.],
+            ..Default::default()
+        }];
+        building_layer(f, [0., 0.], 21, &mut parts, |s| s);
+        assert_eq!(parts[0].position, [11., 10.]);
+        building_layer(f, [0., 0.], 3, &mut parts, |s| s);
+        assert_eq!(parts[0].position, [14., 3.]);
+        assert_eq!(parts[0].zshape_origin, [27., 25.]);
+        assert_eq!(parts[0].alpha, 0.4);
+        f.alpha = 0;
+        building_layer(f, [0., 0.], 3, &mut parts, |s| s);
+        assert!(parts.is_empty());
     }
 
     #[test]

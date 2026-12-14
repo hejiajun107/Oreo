@@ -15,6 +15,19 @@ function on_start()
     local image = vera.model_frame(list)
     list[1] = 99
     assert(vera.draw_model_frame(42,image,{frames=3,x=200,y=100,to=50,wave=7,period=32,speed=20}) == 0)
+end
+function on_frame(f)
+    if f==16 then
+        local mask=vera.model_layers("body",3)
+        ticket=assert(vera.transform_layer(42,1,mask,{frames=5,dx=20,to_dx=-20,alpha=80,to_alpha=0}))
+        hidden=assert(vera.hide(42,1,4))
+    elseif f==17 then
+        assert(vera.release_effect(42,hidden)==0)
+    elseif f==20 then
+        assert(vera.model_afterimage(42,23,3,80))
+    elseif f==19 then
+        assert(vera.release_effect(42,ticket)==0)
+    end
 end`);
 guest.writeUInt32LE(script.length, offset);
 guest.fill(0, offset+4, offset+4+65536);
@@ -37,12 +50,12 @@ const lua = new WebAssembly.Instance(sim,{'vera:sim@1.0':env}).exports;
 lua.vera_init();
 lua.on_scenario_start();
 assert.equal(notes.length,2);
-const props=['Anchor','AnchorFrame','FrameScaleX','FrameScaleY','FrameWave','FramePeriod','FramePhase'];
+const props=['Anchor','AnchorFrame','FrameScaleX','FrameScaleY','FrameWave','FramePeriod','FramePhase','HideAnchor','FrameOffsetX','FrameOffsetY','FrameAlpha','FrameLayers','FrameCapture'];
 const nodes = new Map();
 const view=()=>new DataView(ui.memory.buffer);
 const ui = new WebAssembly.Instance(new WebAssembly.Module(load('ui.wasm')),{'vera:client@1.0':{
     client_frame:()=>now,
-    client_log:()=>assert.fail(),
+    client_log:(p,n)=>assert.equal(Buffer.from(ui.memory.buffer,p,n).toString(),"OreoFrame full"),
     client_lookup:(k,p,n,out)=>{
         const index=props.indexOf(Buffer.from(ui.memory.buffer,p,n).toString());
         assert(index>=0 && k===19);
@@ -54,7 +67,7 @@ const ui = new WebAssembly.Instance(new WebAssembly.Module(load('ui.wasm')),{'ve
         const values={};
         for(let i=ptr;i<ptr+len;i+=16)
             values[props[view().getInt32(i,true)]]=Number(view().getBigInt64(i+8,true));
-        const node=BigInt(values.Anchor);
+        const node=BigInt(values.Anchor)+(values.HideAnchor?10000n:0n);
         view().setBigInt64(out,node,true);
         nodes.set(node,values);
         return 0;
@@ -104,3 +117,30 @@ now+=3;
 ui.client_on_render(0,0);
 assert.equal(nodes.size,0);
 console.log('PASS full client slots still accept updates for existing targets');
+
+function advance(t) {
+    now=t;
+    notes.length=0;
+    lua.on_frame();
+    for(const hex of notes) deliver(Buffer.from(hex,'hex'));
+    ui.client_on_render(0,0);
+}
+advance(16);
+assert.equal(nodes.size,2);
+assert.equal(nodes.get(10001n).HideAnchor,1);
+assert.equal(nodes.get(1n).FrameLayers,(1<<21)|8);
+advance(17);
+assert.equal(nodes.size,1);
+assert.equal(nodes.get(1n).FrameOffsetX,10);
+advance(18);
+assert.equal(nodes.get(1n).FrameAlpha,40);
+advance(19);
+assert.equal(nodes.size,0);
+advance(20);
+assert(nodes.get(23n).FrameCapture>0);
+assert.equal(nodes.get(23n).AnchorFrame,1);
+advance(21);
+assert.equal(nodes.get(23n).FrameAlpha,40);
+advance(23);
+assert.equal(nodes.size,0);
+console.log("PASS simultaneous hide, offset/alpha interpolation, slot mask, selective early release");

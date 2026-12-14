@@ -156,6 +156,54 @@ function v.reduce_ore(point)
     return v.action("ReduceOre",point)
 end
 
+-- Tokens live in the simulation VM. Expiry and rendering stay local.
+local nextEffect=0
+local function transform(viewer,target,o,hide,capture)
+    if nextEffect==0x7fffffff then return nil,3 end
+    nextEffect=nextEffect+1
+    local image=v.model_frame(target)
+    if #image==0 then return nil,3 end
+    local rc=v.draw_model_frame(viewer,image,o,nextEffect,hide,capture)
+    if rc~=0 then
+        v.release_effect(viewer,nextEffect)
+        return nil,rc
+    end
+    return nextEffect,0
+end
+function v.transform(viewer,target,opt)
+    return transform(viewer,target,opt,false)
+end
+function v.capture_model(viewer,target,options)
+    return transform(viewer,target,options,false,true)
+end
+function v.model_afterimage(viewer,target,frames,alpha)
+    return v.capture_model(viewer,target,{frames=frames,alpha=alpha or 65,to_alpha=0})
+end
+function v.hide(viewer,target,frames)
+    return transform(viewer,target,{frames=frames},true)
+end
+function v.model_offset(viewer,target,x,y,frames)
+    return v.transform(viewer,target,{dx=x,dy=y,frames=frames})
+end
+function v.model_alpha(viewer,target,alpha,frames)
+    return v.transform(viewer,target,{alpha=alpha,frames=frames})
+end
+function v.model_layers(...)
+    local mask=0
+    for i=1,select("#",...) do
+        local n=select(i,...)
+        if n=="body" then n=21 end
+        assert(n>=0 and n<=21,"expected building slot 0..20 or body")
+        mask=mask|(1<<n)
+    end
+    return mask
+end
+function v.transform_layer(viewer,target,mask,options)
+    local o={layers=mask}
+    for k,val in pairs(options) do if k~="layers" then o[k]=val end end
+    return v.transform(viewer,target,o)
+end
+
 -- Sample a bounded region. Never infer exits from an incomplete page.
 local watches,nextWatch = {},0
 function v.watch_area(options,fn,interval,frames)

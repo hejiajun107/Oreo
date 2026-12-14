@@ -269,6 +269,11 @@ enum NodeProp {
     FrameWave,
     FramePeriod,
     FramePhase,
+    FrameOffsetX,
+    FrameOffsetY,
+    FrameAlpha,
+    FrameLayers,
+    FrameCapture,
     Number,
     Anim,
     /// `Palette`: not drawn (`later`).
@@ -330,6 +335,11 @@ fn node_prop(prop: i32) -> Result<Option<NodeProp>, Invalid> {
         "FrameWave" => NodeProp::FrameWave,
         "FramePeriod" => NodeProp::FramePeriod,
         "FramePhase" => NodeProp::FramePhase,
+        "FrameOffsetX" => NodeProp::FrameOffsetX,
+        "FrameOffsetY" => NodeProp::FrameOffsetY,
+        "FrameAlpha" => NodeProp::FrameAlpha,
+        "FrameLayers" => NodeProp::FrameLayers,
+        "FrameCapture" => NodeProp::FrameCapture,
         "Number" => NodeProp::Number,
         "Anim" => NodeProp::Anim,
         "Palette" => NodeProp::Palette,
@@ -1991,6 +2001,11 @@ fn attached_get(attached: &Attached, prop: NodeProp) -> (i64, Status) {
         NodeProp::FrameWave => i64::from(attached.model_frame.wave),
         NodeProp::FramePeriod => i64::from(attached.model_frame.period),
         NodeProp::FramePhase => i64::from(attached.model_frame.phase),
+        NodeProp::FrameOffsetX => i64::from(attached.model_frame.offset[0]),
+        NodeProp::FrameOffsetY => i64::from(attached.model_frame.offset[1]),
+        NodeProp::FrameAlpha => i64::from(attached.model_frame.alpha),
+        NodeProp::FrameLayers => i64::from(attached.model_frame.layers),
+        NodeProp::FrameCapture => i64::from(attached.model_frame.capture),
         NodeProp::Number => match attached.number {
             Some(number) => number,
             None => return (0, Status::Refused),
@@ -2042,6 +2057,21 @@ fn attached_write(
         }
         NodeProp::FramePeriod if decoration => {
             attached.model_frame.period = value.clamp(4, 512) as i32
+        }
+        NodeProp::FrameOffsetX if decoration => {
+            attached.model_frame.offset[0] = value.clamp(-2048, 2048) as i32
+        }
+        NodeProp::FrameOffsetY if decoration => {
+            attached.model_frame.offset[1] = value.clamp(-2048, 2048) as i32
+        }
+        NodeProp::FrameAlpha if decoration => {
+            attached.model_frame.alpha = value.clamp(0, 100) as i32
+        }
+        NodeProp::FrameCapture if decoration => {
+            attached.model_frame.capture = value.clamp(0, i64::from(i32::MAX)) as i32
+        }
+        NodeProp::FrameLayers if decoration => {
+            attached.model_frame.layers = value.clamp(1, (1 << 22) - 1) as u32
         }
         NodeProp::FramePhase if decoration => {
             attached.model_frame.phase = value.rem_euclid(360) as i32

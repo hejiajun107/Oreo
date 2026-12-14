@@ -272,6 +272,7 @@ pub(crate) struct UiModules {
     /// The decorations' revision the frames' local looks were last made
     /// from ([`publish_local_looks`]).
     published_looks: Option<u64>,
+    pub(crate) captures: crate::app::presentation::render::draw_plan_lowering::Captures,
     local: LocalState,
     /// `client_on_start` given since load or the last catch-up.
     started: bool,
@@ -363,6 +364,7 @@ impl UiModules {
             pictures: Default::default(),
             status: status::ModuleStatus::default(),
             published_looks: None,
+            captures: Default::default(),
             local: LocalState::new(),
             started: false,
             outbox: ClientOutbox::default(),
@@ -902,6 +904,7 @@ fn publish_local_looks(match_state: &mut MatchState) {
         return;
     }
     ui.published_looks = Some(revision);
+    ui.captures.begin();
     let mut looks = crate::app::presentation::frame::LocalLooks::new();
     let map_may_restyle = ui.map_ui == MapUi::Full;
     for (decoration, attached) in ui.tree.attached() {
@@ -913,6 +916,10 @@ fn publish_local_looks(match_state: &mut MatchState) {
             continue;
         };
         if !decoration || id == 0 || attached.anchor >> 46 != 0 {
+            continue;
+        }
+        if !attached.by_map && attached.anchor_frame && attached.model_frame.capture > 0 {
+            ui.captures.request(id, attached.model_frame);
             continue;
         }
         let look = looks.entry(id).or_default();
@@ -928,6 +935,7 @@ fn publish_local_looks(match_state: &mut MatchState) {
             look.hidden |= attached.hide_anchor;
         }
     }
+    ui.captures.finish();
     looks.retain(|_, look| look.tint.is_some() || look.hidden || look.model_frame.is_some());
     match_state.sim_runtime.set_local_looks(looks);
 }

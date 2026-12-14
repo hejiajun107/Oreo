@@ -6,6 +6,10 @@
 #[path = "effect_occlusion.rs"]
 mod effect_occlusion;
 
+#[path = "model_captures.rs"]
+mod model_captures;
+pub(crate) use model_captures::Captures;
+
 use crate::render::batch::SpriteInstance;
 use crate::render::surface_line::SurfaceDraw;
 use crate::render::tactical_draw_plan::{

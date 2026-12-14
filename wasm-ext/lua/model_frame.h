@@ -37,11 +37,28 @@ static int draw_model_frame(lua_State *L) {
         frame_opt(L,"to_x",end?end:x,1,400),frame_opt(L,"to_y",end?end:y,1,400),
         frame_opt(L,"wave",0,-64,64),frame_opt(L,"period",32,4,512),
         frame_opt(L,"phase",0,-3600,3600),frame_opt(L,"speed",0,-360,360)};
+    // v2 uses a negative duration. A v1 client rejects the entire packet.
+    int head=10;
+    if (!lua_isnoneornil(L,4)) {
+        int token=integer32(L,4);
+        luaL_argcheck(L,token>0,4,"positive effect token required");
+        data[1]=-data[1];
+        data[10]=token;
+        data[11]=frame_opt(L,"layers",4194303,1,4194303);
+        data[12]=frame_opt(L,"dx",0,-2048,2048);
+        data[13]=frame_opt(L,"dy",0,-2048,2048);
+        data[14]=frame_opt(L,"alpha",100,0,100);
+        data[15]=frame_opt(L,"to_dx",data[12],-2048,2048);
+        data[16]=frame_opt(L,"to_dy",data[13],-2048,2048);
+        data[17]=frame_opt(L,"to_alpha",data[14],0,100);
+        data[18]=lua_toboolean(L,6)?2:lua_toboolean(L,5);
+        head=19;
+    }
     lua_Integer n=luaL_len(L,2);
     luaL_argcheck(L,n>=0 && n<=256,2,"at most 256 objects");
     int rc=0;
     for(int i=1;i<=n;i++) {
-        int slot=10+(i-1)%22;
+        int slot=head+(i-1)%(32-head);
         lua_rawgeti(L,2,i);
         data[slot]=luaL_checkinteger(L,-1);
         lua_pop(L,1);
@@ -52,5 +69,13 @@ static int draw_model_frame(lua_State *L) {
         }
     }
     lua_pushinteger(L,rc);
+    return 1;
+}
+
+static int release_effect(lua_State *L) {
+    int64_t data[11]={game_frame()};
+    data[10]=integer32(L,2);
+    luaL_argcheck(L,data[10]>0,2,"positive effect token required");
+    lua_pushinteger(L,oreo_notify(luaL_checkinteger(L,1),OREO_FRAME_ID,data,sizeof data));
     return 1;
 }

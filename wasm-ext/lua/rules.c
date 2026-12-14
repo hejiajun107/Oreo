@@ -202,7 +202,7 @@ void init(void) {
         {"_query",query}, {"_has",supported}, {"_on",subscribe}, {"_off",unsubscribe},
         {"try_lookup",try_lookup}, {"name_of",name_of}, {"get_many",get_many},
         {"modify",modify}, {"unmodify",unmodify},
-        {"model_frame",model_frame},{"draw_model_frame",draw_model_frame},
+        {"release_effect",release_effect}, {"model_frame",model_frame},{"draw_model_frame",draw_model_frame},
         {"frame", frame}, {"log", log_line}, {"random", random_integer},
         {"lookup", lookup}, {"get", get_property}, {"set", set_property},
         {"var_get", get_variable}, {"var_set", set_variable}, {"action", action},

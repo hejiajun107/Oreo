@@ -1059,6 +1059,9 @@ pub(super) fn build_world_instances(
         &mut planned_objects,
         !qgr_emitters.is_empty(),
     );
+    if let Some(ui) = match_state.ui_modules.as_mut() {
+        ui.captures.draw(&mut planned_objects);
+    }
     let mut object_layers = super::draw_plan_lowering::lower_object_instances(planned_objects);
     let mut fogged_objects = instances::build_fogged_instances(
         platform,

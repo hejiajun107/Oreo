@@ -11,8 +11,10 @@ IMPORT(lookup) int lookup(int,const char*,int,int*);
 IMPORT(log) void report(const char*,int);
 typedef struct {int prop,reserved;Ref value;} Prop;
 typedef struct {int kind,source;Ref object;int id,value;const Ref *data;int len;} Event;
-typedef struct {Ref node,object;int start,duration,x,y,tx,ty,phase,speed,last;} Slot;
+typedef struct {Ref node,object;int start,duration,x,y,tx,ty,phase,speed,last,token,dx,dy,a,tx2,ty2,ta;} Slot;
 static Slot slots[256];
+static int hide,shift_x,shift_y,opacity,layers,capture,extended;
+static unsigned overflow;
 static int anchor,live,sx,sy,wave,period,phase,ready;
 #define FIND(p,name) if(lookup(19,name,sizeof(name)-1,&p)) return
 EXPORT(on_start) void start(void) {
@@ -20,6 +22,10 @@ EXPORT(on_start) void start(void) {
     FIND(sx,"FrameScaleX"); FIND(sy,"FrameScaleY");
     FIND(wave,"FrameWave"); FIND(period,"FramePeriod"); FIND(phase,"FramePhase");
     ready=1;
+    FIND(hide,"HideAnchor"); FIND(shift_x,"FrameOffsetX"); FIND(shift_y,"FrameOffsetY");
+    FIND(opacity,"FrameAlpha"); FIND(layers,"FrameLayers");
+    FIND(capture,"FrameCapture");
+    extended=1;
 }
 static int lerp(int a,int b,int t,int duration) {
     return duration>1 ? a+(b-a)*t/(duration-1) : a;
@@ -35,6 +41,9 @@ static void update(Slot *s,int now) {
     s->last=t;
     if(s->x!=s->tx) set(s->node,sx,lerp(s->x,s->tx,t,s->duration));
     if(s->y!=s->ty) set(s->node,sy,lerp(s->y,s->ty,t,s->duration));
+    if(s->dx!=s->tx2) set(s->node,shift_x,lerp(s->dx,s->tx2,t,s->duration));
+    if(s->dy!=s->ty2) set(s->node,shift_y,lerp(s->dy,s->ty2,t,s->duration));
+    if(s->a!=s->ta) set(s->node,opacity,lerp(s->a,s->ta,t,s->duration));
     if(s->speed) set(s->node,phase,(s->phase+s->speed*t)%360);
 }
 EXPORT(on_events) void events(const Event *e,int n) {
@@ -42,22 +51,48 @@ EXPORT(on_events) void events(const Event *e,int n) {
     for(;ready && n>0;--n,++e) {
         if(e->kind!=6 || e->source || e->id!=205481457 || e->len<88 || e->len>256 || e->len%8) continue;
         const Ref *d=e->data;
-        if(d[0]<0 || d[0]>now || d[1]<1 || d[1]>3600 || now-d[0]>=d[1]) continue;
+        if(d[0]<0 || d[0]>now || d[1]<-3600 || d[1]>3600) continue;
+        if(d[1]==0 && e->len==88 && d[10]>0) {
+            for(int j=0;j<256;j++) if(slots[j].node && slots[j].token==d[10]) {
+                drop(slots[j].node);
+                slots[j].node=0;
+            }
+            continue;
+        }
+        int v2=d[1]<0, duration=v2?-d[1]:d[1];
+        if(now-d[0]>=duration) continue;
+        if(v2 && (!extended || e->len<160 || d[10]<=0 || d[10]>2147483647 ||
+            d[11]<1 || d[11]>4194303 || d[14]<0 || d[14]>100 || d[17]<0 || d[17]>100 ||
+            d[12]<-2048 || d[12]>2048 || d[13]<-2048 || d[13]>2048 ||
+            d[15]<-2048 || d[15]>2048 || d[16]<-2048 || d[16]>2048)) continue;
+        int token=v2?d[10]:0;
         if(d[2]<1||d[2]>400||d[3]<1||d[3]>400||d[4]<1||d[4]>400||d[5]<1||d[5]>400)continue;
-        for(int i=10;i<e->len/8;i++) {
+        for(int i=v2?19:10;i<e->len/8;i++) {
             Slot *s=0;
             for(int j=0;j<256;j++) {
+                if(slots[j].node && now-slots[j].start>=slots[j].duration) update(slots+j,now);
                 if(!slots[j].node) { if(!s)s=slots+j; }
-                else if(slots[j].object==d[i]) { s=slots+j; break; }
+                else if(slots[j].object==d[i] && slots[j].token==token) { s=slots+j; break; }
             }
             // At capacity a later entry can still replace an existing target.
-            if(!s) continue;
+            if(!s) {
+                overflow++;
+                if((overflow & (overflow-1))==0) report("OreoFrame full",14);
+                continue;
+            }
             if(s->node) {drop(s->node);s->node=0;}
-            Prop p[]={{anchor,0,d[i]},{live,0,1},{sx,0,d[2]},{sy,0,d[3]},
-                      {wave,0,d[6]},{period,0,d[7]},{phase,0,d[8]}};
+            Prop p[]={{anchor,0,d[i]},{live,0,!(v2 && d[18]==1)},{sx,0,d[2]},{sy,0,d[3]},
+                      {wave,0,d[6]},{period,0,d[7]},{phase,0,d[8]},
+                      {hide,0,v2 && d[18]==1}, {layers,0,v2?d[11]:0},
+                      {shift_x,0,v2?d[12]:0}, {shift_y,0,v2?d[13]:0}, {opacity,0,v2?d[14]:100},
+                      {capture,0,v2 && d[18]==2?token:0}};
             Ref node=0;
-            if(create(8,0,p,sizeof(p),&node)) {report("OreoFrame failed",16);continue;}
-            *s=(Slot){node,d[i],d[0],d[1],d[2],d[3],d[4],d[5],d[8]%360,d[9]%361,-1};
+            if(create(8,0,p,v2?sizeof(p):7*sizeof(Prop),&node)) {report("OreoFrame failed",16);continue;}
+            *s=(Slot){node,d[i],d[0],duration,d[2],d[3],d[4],d[5],d[8]%360,d[9]%361,-1,token};
+            if(v2) {
+                s->dx=d[12];s->dy=d[13];s->a=d[14];
+                s->tx2=d[15];s->ty2=d[16];s->ta=d[17];
+            }
             update(s,now);
 #ifdef TEST
             report("OreoFrame active",16);

@@ -97,6 +97,10 @@ pub(crate) struct ModelFrame {
     pub(crate) wave: i32,
     pub(crate) period: i32,
     pub(crate) phase: i32,
+    pub(crate) offset: [i32; 2],
+    pub(crate) alpha: i32,
+    pub(crate) layers: u32,
+    pub(crate) capture: i32,
 }
 
 impl Default for ModelFrame {
@@ -107,6 +111,10 @@ impl Default for ModelFrame {
             wave: 0,
             period: 32,
             phase: 0,
+            offset: [0; 2],
+            alpha: 100,
+            layers: (1 << 22) - 1,
+            capture: 0,
         }
     }
 }

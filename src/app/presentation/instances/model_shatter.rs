@@ -12,6 +12,7 @@ use crate::render::tactical_draw_plan::{
 use crate::render::unit_atlas::PoseTilt;
 use crate::render::unit_pose_cache::VxlPoseFrameCache;
 use crate::render::vxl_raster::{self as raster, BodyTilt, VxlRenderParams, VxlSprite};
+use crate::rules::overkill::VehicleBreakup;
 use crate::rules::{
     ruleset::RuleSet, voxel_asset_catalog as catalog, voxel_frame_catalog as frames,
 };
@@ -67,9 +68,12 @@ struct Section {
     part: usize,
     index: usize,
     chunks: Vec<Chunk>,
+    whole: Chunk,
+    turret: bool,
 }
 struct Entry {
     tick: u32,
+    mode: VehicleBreakup,
     pose: Pose,
     system: Option<System>,
 }
@@ -91,6 +95,9 @@ struct Sample {
 #[derive(Clone)]
 struct Chunk {
     center: Vec3,
+    local_center: Vec3,
+    orbit: Vec3,
+    range: std::ops::Range<usize>,
     basis: Mat3,
     samples: Arc<[Sample]>,
     axis: Vec3,
@@ -158,7 +165,11 @@ impl Job {
                 // Never merge across VXL files or HVA sections, even if they overlap.
                 let count = piece_count(points.len());
                 let chunks = partition(points, count, ((idx + 1) * 131 + index) as u64);
+                let samples = chunks.first()?.samples.clone();
+                let whole = Chunk::from_range(samples.clone(), 0..samples.len());
                 sections.push(Section {
+                    whole,
+                    turret: turret_section(idx, &limb.name),
                     part: idx,
                     index,
                     chunks,
@@ -194,7 +205,7 @@ impl Shatters {
     pub(crate) fn remember(&mut self, id: u64, pose: Pose) {
         self.recent.insert(id, pose);
     }
-    pub(crate) fn kill(&mut self, id: u64, tick: u32) {
+    pub(crate) fn kill(&mut self, id: u64, tick: u32, mode: VehicleBreakup) {
         if self.entries.len() >= MAX_ACTIVE || self.entries.contains_key(&id) {
             return;
         }
@@ -204,6 +215,7 @@ impl Shatters {
             self.entries.insert(
                 id,
                 Entry {
+                    mode,
                     tick,
                     pose,
                     system: None,
@@ -319,7 +331,7 @@ impl Shatters {
                 else {
                     continue;
                 };
-                entry.system = System::new(&entry.pose, template, id);
+                entry.system = System::new(&entry.pose, template, id, entry.mode);
             }
             let Some(system) = &mut entry.system else {
                 continue;
@@ -410,7 +422,7 @@ impl Shatters {
 }
 
 impl System {
-    fn new(p: &Pose, model: &Prepared, id: u64) -> Option<Self> {
+    fn new(p: &Pose, model: &Prepared, id: u64, mode: VehicleBreakup) -> Option<Self> {
         let hull = model.parts[0].as_ref()?;
         let mut body = p.params.clone();
         let mut gun = VxlRenderParams {
@@ -481,25 +493,39 @@ impl System {
             if !pose.is_finite() || basis.to_cols_array().iter().any(|v| v.abs() > 32.) {
                 return None;
             }
-            for mut c in section.chunks.iter().cloned() {
+            let pieces = match mode {
+                VehicleBreakup::Sections => std::slice::from_ref(&section.whole),
+                VehicleBreakup::Hybrid => section.chunks.as_slice(),
+            };
+            for mut c in pieces.iter().cloned() {
                 c.center = pose.transform_point3(c.center) + offsets[section.part];
                 if !c.center.is_finite() || c.center.abs().max_element() > 2048. {
                     return None;
                 }
                 c.basis = basis;
-                c.launch(chunks.len(), id);
+                match mode {
+                    VehicleBreakup::Hybrid => c.launch(chunks.len(), id),
+                    VehicleBreakup::Sections if section.turret => c.launch(0, id),
+                    VehicleBreakup::Sections => {}
+                }
                 chunks.push(c);
             }
+        }
+        if mode == VehicleBreakup::Sections {
+            // The turret and barrel are one rigid assembly. The hull stays
+            // at the impact position until the wreck fades.
+            bind_turret(&mut chunks);
         }
         let count = model.counts.iter().sum();
         if trace() {
             eprintln!(
-                "OreoBreak id={id} kind={} source_tick={} input={:?} retained={} chunks={}",
+                "OreoBreak id={id} kind={} source_tick={} input={:?} retained={} chunks={} mode={mode:?} launched={}",
                 p.kind,
                 p.tick,
                 model.counts,
-                chunks.iter().map(|c| c.samples.len()).sum::<usize>(),
-                chunks.len()
+                chunks.iter().map(|c| c.range.len()).sum::<usize>(),
+                chunks.len(),
+                chunks.iter().filter(|c| c.spin != 0.).count()
             );
         }
         Some(Self {
@@ -540,26 +566,61 @@ fn partition(samples: Vec<Sample>, count: usize, seed: u64) -> Vec<Chunk> {
     for (s, (_, k)) in samples.into_iter().zip(nearest) {
         groups[k].push(s);
     }
-    groups
+    // One contiguous allocation per VXL section. Whole sections and the
+    // Voronoi cells below differ only in the ranges they draw.
+    let mut ranges = Vec::new();
+    let mut vertices = Vec::with_capacity(groups.iter().map(Vec::len).sum());
+    for group in groups {
+        let start = vertices.len();
+        vertices.extend(group);
+        ranges.push(start..vertices.len());
+    }
+    let samples: Arc<[Sample]> = vertices.into();
+    ranges
         .into_iter()
-        .map(|mut samples| {
-            let center = samples.iter().map(|s| s.point).sum::<Vec3>() / samples.len() as f32;
-            for s in &mut samples {
-                s.point -= center;
-            }
-
-            Chunk {
-                center,
-                samples: samples.into(),
-                basis: Mat3::IDENTITY,
-                axis: Vec3::X,
-                spin: 0.,
-                travel: Vec3::ZERO,
-            }
-        })
+        .map(|range| Chunk::from_range(samples.clone(), range))
         .collect()
 }
+
+fn bind_turret(chunks: &mut [Chunk]) {
+    let Some(pivot) = chunks.iter().find(|c| c.spin != 0.).map(|c| c.center) else {
+        return;
+    };
+    for c in chunks.iter_mut().filter(|c| c.spin != 0.) {
+        c.orbit = c.center - pivot;
+    }
+}
+
+fn turret_section(part: usize, name: &str) -> bool {
+    if part != 0 {
+        return true;
+    }
+    let upper = name.trim_end_matches('\0').to_ascii_uppercase();
+    upper.contains("TURRET")
+        || upper.ends_with("TUR")
+        || upper.contains("BARREL")
+        || upper.ends_with("BARL")
+}
+
 impl Chunk {
+    fn from_range(samples: Arc<[Sample]>, range: std::ops::Range<usize>) -> Self {
+        let center =
+            samples[range.clone()].iter().map(|s| s.point).sum::<Vec3>() / range.len() as f32;
+        Self {
+            center,
+            local_center: center,
+            orbit: Vec3::ZERO,
+            basis: Mat3::IDENTITY,
+            samples,
+            range,
+            axis: Vec3::X,
+            spin: 0.,
+            travel: Vec3::ZERO,
+        }
+    }
+    fn vertices(&self) -> &[Sample] {
+        &self.samples[self.range.clone()]
+    }
     fn launch(&mut self, i: usize, seed: u64) {
         // Consecutive vehicle IDs should not produce parallel debris arcs.
         let phase = (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32 / 16777216.;
@@ -573,6 +634,9 @@ impl Chunk {
         self.travel = Vec3::new(cos * reach, sin * reach, 0.65 + 0.35 * cos.abs());
     }
     fn motion(&self, t: f32, opts: Settings) -> (Vec3, Quat) {
+        if self.spin == 0. {
+            return (Vec3::ZERO, Quat::IDENTITY);
+        }
         let ground = self.travel * opts.spread * (t * (2. - t));
         let flight = if t < 0.72 {
             t / 0.72
@@ -586,18 +650,17 @@ impl Chunk {
             * (1. - flight)
             * if t < 0.72 { 1. } else { 0.15 };
         let shift = Vec3::new(ground.x, height - ground.y * 0.5, ground.y);
-        (
-            shift,
-            Quat::from_axis_angle(self.axis, self.spin * t * (1.5 - 0.5 * t)),
-        )
+        let spin = Quat::from_axis_angle(self.axis, self.spin * t * (1.5 - 0.5 * t));
+        (shift + (spin * self.orbit - self.orbit), spin)
     }
 
     fn raster(&self, rotation: Quat, vpl: Option<&VplFile>) -> Option<VxlSprite> {
         let rotation = Mat3::from_quat(rotation) * self.basis;
+        let anchor = self.center - rotation * self.local_center;
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = -lo;
-        for s in self.samples.iter() {
-            let point = self.center + rotation * s.point;
+        for s in self.vertices() {
+            let point = anchor + rotation * s.point;
             lo = lo.min(point);
             hi = hi.max(point);
         }
@@ -621,8 +684,8 @@ impl Chunk {
         };
         let light = crate::render::vxl_normals::world_light();
         let half = (light + Vec3::Z).normalize();
-        for s in self.samples.iter() {
-            let pos = self.center + rotation * s.point;
+        for s in self.vertices() {
+            let pos = anchor + rotation * s.point;
             let x = (pos.x.floor() - left) as u32;
             let y = ((-pos.y).floor() - top) as u32;
             let i = (y * width + x) as usize;
@@ -648,6 +711,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn section_mode_keeps_hull_still_and_turret_rigid() {
+        let source: Arc<[Sample]> = (0..4)
+            .map(|x| Sample {
+                point: Vec3::X * x as f32,
+                normal: Vec3::Y,
+                color: 1,
+            })
+            .collect();
+        let mut parts = vec![
+            Chunk::from_range(source.clone(), 0..2),
+            Chunk::from_range(source.clone(), 2..3),
+            Chunk::from_range(source, 3..4),
+        ];
+        assert!(!turret_section(0, "HULL"));
+        assert!(turret_section(0, "tankTUR"));
+        assert!(turret_section(1, "main"));
+        for p in &mut parts[1..] {
+            p.launch(0, 57);
+        }
+        bind_turret(&mut parts);
+        let opts = Settings {
+            age: 0,
+            duration: DURATION,
+            spread: 68.,
+            lift: 42.,
+        };
+        for t in [0., 0.3, 0.7, 0.95] {
+            assert_eq!(parts[0].motion(t, opts), (Vec3::ZERO, Quat::IDENTITY));
+            let (a, r) = parts[1].motion(t, opts);
+            let (b, s) = parts[2].motion(t, opts);
+            assert_eq!(r, s);
+            assert!((parts[2].center + b - parts[1].center - a - r * Vec3::X).length() < 0.0001);
+        }
+    }
+
+    #[test]
     fn partition_retains_every_voxel_and_reconstructs_the_pose() {
         let source: Vec<_> = (0..90u8)
             .map(|i| Sample {
@@ -660,11 +759,11 @@ mod tests {
         assert_eq!(groups.len(), 12);
         let mut seen = vec![false; source.len()];
         for c in groups {
-            assert!(!c.samples.is_empty());
-            for sample in c.samples.iter() {
+            assert!(!c.vertices().is_empty());
+            for sample in c.vertices() {
                 let index = (sample.color - 1) as usize;
                 assert!(!std::mem::replace(&mut seen[index], true));
-                assert!((c.center + sample.point).distance(source[index].point) < 0.001);
+                assert!(sample.point.distance(source[index].point) < 0.001);
                 assert_eq!(sample.normal, source[index].normal);
             }
         }

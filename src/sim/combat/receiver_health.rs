@@ -7,6 +7,7 @@ use super::*;
 use crate::sim::world::{FrameEffects, Simulation, UninitContext};
 
 pub(super) struct ReceiverHealthCommit {
+    pub(super) overkill: Option<i64>,
     pub(super) building_entry_frame: Option<i32>,
     pub(super) state: damage::DamageState,
     pub(super) entered_techno_death: bool,
@@ -34,6 +35,7 @@ pub(super) struct ReceiverHealthCommit {
 /// World access for the one Object5F5390 port. Observation-only callers use
 /// the same body without executing the world's callback owners.
 struct ReceiverHealthHost<'world, 'input, 'effects> {
+    overkill: Option<i64>,
     world: &'world mut Simulation,
     event: &'input EntityDamageEvent,
     caller_damage: &'input mut ReceiverDamage,
@@ -88,6 +90,11 @@ impl super::object_health::ObjectHealthHost for ReceiverHealthHost<'_, '_, '_> {
                 .object_type(target.type_ref(), self.rules)?
                 .strength,
         )
+    }
+
+    fn lethal_hit(&mut self, percent: i64) {
+        self.overkill = Some(percent);
+        log::debug!(target: "oreo_death", "Lethal id={} overkill={percent}%",self.event.target_id);
     }
 
     fn write_damage(&mut self, damage: i32) {
@@ -315,6 +322,7 @@ pub(super) fn commit_receiver_health(
         let target = world.substrate.entities.get_mut(target_id)?;
         target.berserk.start(value);
         return Some(ReceiverHealthCommit {
+            overkill: None,
             building_entry_frame,
             state: damage::DamageState::Damaged,
             entered_techno_death: false,
@@ -361,6 +369,7 @@ pub(super) fn commit_receiver_health(
     };
     let mut packet = receive_outcome.hp_delta;
     let mut host = ReceiverHealthHost {
+        overkill: None,
         world: &mut *world,
         event,
         caller_damage: &mut *caller_damage,
@@ -380,6 +389,7 @@ pub(super) fn commit_receiver_health(
         attacker_id != RAD_NO_ATTACKER,
         rules.ares(),
     );
+    let overkill = host.overkill;
     #[cfg(any(test, feature = "test-support"))]
     let reached_exact_zero = host.reached_exact_zero;
     // Techno701DF8 reads the caller's word after Object and its callbacks.
@@ -515,6 +525,7 @@ pub(super) fn commit_receiver_health(
         }
     }
     Some(ReceiverHealthCommit {
+        overkill,
         building_entry_frame,
         state,
         entered_techno_death,

@@ -106,6 +106,7 @@ fn inf_death_spawns_anim(inf_death: i32) -> bool {
     (3..=10).contains(&inf_death)
 }
 
+#[derive(Debug)]
 enum ReceiverDeathRecipe {
     Sequence,
     ExternalAnim(i32),
@@ -1041,6 +1042,7 @@ impl Simulation {
                 }
             }
         };
+        log::debug!(target: "oreo_death", "Infantry id={id} inf_death={inf_death} recipe={recipe:?}");
         InfantryDeathPostlude {
             id,
             location,

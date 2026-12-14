@@ -712,21 +712,6 @@ impl crate::sim::world::Simulation {
         if let Some(recipient) = promote_now {
             self.update_ares_veterancy(recipient, false, false, rules, context.effects());
         }
-        if matches!(callback, KillCallback::Terminal)
-            && self
-                .substrate
-                .entities
-                .get(victim_id)
-                .is_some_and(|victim| {
-                    victim.category() == EntityCategory::Unit && victim.is_voxel()
-                })
-        {
-            self.lifecycle_outputs
-                .emit(crate::sim::world::LifecycleOutput::VoxelVehicleKilled {
-                    id: victim_id,
-                    tick: self.session().binary_frame(),
-                });
-        }
         // Wasm module `Killed` (RFC 0001 appendix 4.3), after the kill is
         // recorded, with the lethal warhead the kill path named.
         if matches!(callback, KillCallback::Terminal)

@@ -128,6 +128,8 @@ pub struct WarheadType {
     /// nor anim (`0x005185C8` -> `0x00518B9A`). Retail `[CometWH]` (the
     /// Prism Tank's beam and fragments) and `[GrandCannonWH]` keep the 0.
     pub inf_death: i32,
+    /// Explicit zero is a deliberate death-table choice as well.
+    pub(crate) inf_death_explicit: bool,
     /// Retained native metadata: `Deform=` is a double at WarheadTypeClass+
     /// 0x98, read by ReadDouble @0x005283D0 from ReadINI @0x0075D78D over the
     /// constructor's 0.0 (`0x0075CED8`).
@@ -737,6 +739,7 @@ impl WarheadType {
             // defaults here: the ordered Rules processor owns those reads
             // and RuleSet publishes its result.
             anim_list: Vec::new(),
+            inf_death_explicit: section.is_present("InfDeath"),
             inf_death: section.read_int("InfDeath", Self::DEFAULT_INF_DEATH),
             deform_f64: section.read_double("Deform", 0.0),
             deform_threshold: section.read_int("DeformThreshhold", 0),

@@ -188,6 +188,8 @@ pub(super) trait ObjectHealthHost {
     fn object_mut(&mut self) -> Option<&mut GameEntity>;
     fn current_strength(&self) -> Option<i32>;
     fn write_damage(&mut self, _damage: i32) {}
+    /// Observe a lethal hit before the health cap changes the caller's packet.
+    fn lethal_hit(&mut self, _percent: i64) {}
     /// Ares ObjectClass_ReceiveDamage_Culling (10053A10): whether a positive
     /// packet culls the object (CanCull 10052590, which may draw).
     fn culls(&mut self) -> bool {
@@ -263,6 +265,9 @@ pub(super) fn commit(
             host.invoke(HealthCallback::Changed);
         }
         return DamageState::Unaffected;
+    }
+    if let Some(percent) = crate::rules::overkill::lethal_percent(*packet, previous, strength) {
+        host.lethal_hit(percent);
     }
     *packet = (*packet).min(previous);
     host.write_damage(*packet);

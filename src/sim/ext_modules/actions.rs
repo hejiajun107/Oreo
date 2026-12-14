@@ -193,7 +193,9 @@ pub const SET_FACING: i32 = 1045;
 pub const DETACH_ANIM: i32 = 1046;
 pub const RAISE_EVENT: i32 = vera20k_wasm_ext::triggers::ACTION_RAISE_EVENT;
 
-const ATOMIC: [i32; 35] = [
+const VIOLET_WALLS: i32 = 1047;
+const ATOMIC: [i32; 36] = [
+    VIOLET_WALLS,
     FIRE_WEAPON,
     LAUNCH_SUPER_WEAPON,
     SPAWN_ANIM,
@@ -773,6 +775,7 @@ impl Run<'_, '_, '_, '_> {
                 answer(self.host(|host| host.write_ammo(id, count)))
             }
             ADD_EXPERIENCE => self.add_experience(target),
+            VIOLET_WALLS => self.violet_walls(target),
             SPAWN_ANIM => self.spawn_anim(target),
             DETONATE_WEAPON => self.detonate_weapon(target),
             TELEPORT => self.teleport(target),
@@ -1342,6 +1345,67 @@ impl Run<'_, '_, '_, '_> {
             );
         }
         Ok(0)
+    }
+
+    fn violet_walls(&mut self, target: i64) -> Act<i64> {
+        let (cx, cy) = self.map_cell(target)?;
+        let Some(registry) = self.ctx.overlay_registry else {
+            return Ok(0);
+        };
+        let Some(grid) = self.sim.map.overlay_grid.as_mut() else {
+            return Ok(0);
+        };
+        let token = self.params.value;
+        let radius = self.params.arg.clamp(0, 1869);
+        let scale = self.params.arg2.clamp(0, 100) as u8;
+        if radius > 0 && scale == 100 {
+            let extent = radius / 256;
+            for dx in -extent..=extent {
+                for dy in -extent..=extent {
+                    if (dx * dx + dy * dy) * 65536 > radius * radius {
+                        continue;
+                    }
+                    let x = (i32::from(cx) + dx) as u16;
+                    let y = (i32::from(cy) + dy) as u16;
+                    if x >= grid.width() || y >= grid.height() {
+                        continue;
+                    }
+                    let cell = *grid.cell(x, y);
+                    let Some(id) = cell.overlay_id else { continue };
+                    if registry.flags(id).is_some_and(|f| f.wall) {
+                        grid.violet_walls.entry((x, y)).or_insert((
+                            token,
+                            id,
+                            cell.overlay_data,
+                            scale,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut remove = Vec::new();
+        let mut count = 0;
+        for (&pos, wall) in &mut grid.violet_walls {
+            if wall.0 != token {
+                continue;
+            }
+            wall.3 = scale;
+            count += 1;
+            if scale == 0 {
+                remove.push((pos, wall.1));
+            }
+        }
+        for ((x, y), id) in remove {
+            let Some(grid) = self.sim.map.overlay_grid.as_mut() else {
+                break;
+            };
+            grid.violet_walls.remove(&(x, y));
+            if x < grid.width() && y < grid.height() && grid.cell(x, y).overlay_id == Some(id) {
+                self.sim
+                    .erase_violet_wall(x, y, self.ctx.rules, registry, self.ctx.frame_effects);
+            }
+        }
+        Ok(count)
     }
 
     /// SpawnAnim: stock action 41's owner at a cell.

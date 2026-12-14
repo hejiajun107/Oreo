@@ -140,6 +140,9 @@ impl OverlayPresence {
 /// mutated during gameplay by ore growth, wall damage, bridge damage.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OverlayGrid {
+    /// Cell -> (cast token, original overlay, frozen frame, percentage).
+    #[serde(default)]
+    pub violet_walls: std::collections::BTreeMap<(u16, u16), (i64, u8, u8, u8)>,
     width: u16,
     height: u16,
     /// Synced in chunks into the presentation copy (docs/en/sim-thread.md).
@@ -210,6 +213,7 @@ impl OverlayGrid {
             dirty_cells: Vec::new(),
             #[cfg(test)]
             mutation_epoch: 0,
+            violet_walls: Default::default(),
             wall_plane_epoch: 0,
             removed_render_cells: Vec::new(),
             synchronous_navigation_cells: Vec::new(),
@@ -259,6 +263,7 @@ impl OverlayGrid {
             dirty_cells: Vec::new(),
             #[cfg(test)]
             mutation_epoch: 0,
+            violet_walls: Default::default(),
             wall_plane_epoch: 0,
             removed_render_cells: Vec::new(),
             synchronous_navigation_cells: Vec::new(),
@@ -349,6 +354,7 @@ impl OverlayGrid {
         };
         let old = self.cells[index].overlay_id;
         let new = finalized.overlay_id();
+        self.violet_walls.remove(&(rx, ry));
         let cell = &mut self.cells[index];
         cell.overlay_id = new;
         cell.overlay_data = finalized.state();
@@ -492,6 +498,7 @@ impl OverlayGrid {
         self.bump_mutation_epoch();
         let idx = index_of(self.width, self.height, rx, ry)
             .expect("OverlayGrid::clear_cell_silently out of bounds");
+        self.violet_walls.remove(&(rx, ry));
         let old = self.cells[idx].overlay_id;
         self.cells[idx] = OverlayCell::default();
         self.note_overlay_change(old, None);
@@ -512,6 +519,7 @@ impl OverlayGrid {
         if old == overlay_id {
             return false;
         }
+        self.violet_walls.remove(&(rx, ry));
         self.cells[idx].overlay_id = overlay_id;
         self.note_overlay_change(old, overlay_id);
         true
@@ -730,6 +738,7 @@ impl OverlayGrid {
 
     /// Remove overlay from cell entirely. Returns previous overlay_id if any.
     pub fn clear_overlay(&mut self, rx: u16, ry: u16) -> Option<u8> {
+        self.violet_walls.remove(&(rx, ry));
         self.bump_mutation_epoch();
         let idx = index_of(self.width, self.height, rx, ry)?;
         let prev = self.cells[idx].overlay_id;
@@ -744,6 +753,7 @@ impl OverlayGrid {
         self.bump_mutation_epoch();
         if let Some(idx) = index_of(self.width, self.height, rx, ry) {
             let prev = self.cells[idx].overlay_id;
+            self.violet_walls.remove(&(rx, ry));
             self.cells[idx] = OverlayCell {
                 overlay_id: Some(overlay_id),
                 overlay_data: data,
@@ -834,6 +844,7 @@ impl OverlayGrid {
         let idx = index_of(self.width, self.height, rx, ry)?;
         registry.flags(overlay_id)?;
         let prev = self.cells[idx].overlay_id;
+        self.violet_walls.remove(&(rx, ry));
         let cell = &mut self.cells[idx];
         cell.overlay_id = Some(overlay_id);
         if let Some(overlay_data) = overlay_data {
@@ -878,6 +889,7 @@ impl OverlayGrid {
             return false;
         };
         let prev = self.cells[idx].overlay_id;
+        self.violet_walls.remove(&(rx, ry));
         self.cells[idx].overlay_id = None;
         self.cells[idx].overlay_data = 0;
         self.note_overlay_change(prev, None);
@@ -932,6 +944,7 @@ impl OverlayGrid {
             return false;
         };
         let prev = self.cells[idx].overlay_id;
+        self.violet_walls.remove(&(rx, ry));
         self.cells[idx].overlay_id = None;
         self.note_overlay_change(prev, None);
         self.removed_render_cells.push((rx, ry));
@@ -956,6 +969,7 @@ impl OverlayGrid {
             return false;
         }
         self.bump_mutation_epoch();
+        self.violet_walls.remove(&(rx, ry));
         self.cells[idx].overlay_id = None;
         self.cells[idx].overlay_data = 0;
         self.cells[idx].rubble_building_type = None;
@@ -1054,6 +1068,7 @@ impl OverlayGrid {
         self.bump_mutation_epoch();
         if let Some(idx) = index_of(self.width, self.height, rx, ry) {
             let prev = self.cells[idx].overlay_id;
+            self.violet_walls.remove(&(rx, ry));
             self.cells[idx] = OverlayCell {
                 overlay_id: Some(overlay_id),
                 overlay_data: data,
@@ -1077,6 +1092,7 @@ impl OverlayGrid {
         self.bump_mutation_epoch();
         let idx = index_of(self.width, self.height, rx, ry)?;
         let prev = self.cells[idx].overlay_id;
+        self.violet_walls.remove(&(rx, ry));
         self.cells[idx].overlay_id = None;
         self.cells[idx].overlay_data = 0;
         self.note_overlay_change(prev, None);
@@ -2301,8 +2317,10 @@ impl OverlayGrid {
             wall_plane_epoch,
             removed_render_cells,
             synchronous_navigation_cells,
+            violet_walls,
             presence,
         } = self;
+        mirror.violet_walls.clone_from(violet_walls);
         mirror.width = *width;
         mirror.height = *height;
         cells.sync_into(&mut mirror.cells);
@@ -2327,6 +2345,21 @@ impl OverlayGrid {
 #[cfg(test)] // shared by test groups
 mod tests {
     use super::*;
+
+    #[test]
+    fn violet_token_does_not_follow_a_rebuilt_wall() {
+        let mut grid = OverlayGrid::new(2, 2);
+        grid.place_overlay(1, 1, 2, 0);
+        grid.violet_walls.insert((1, 1), (7, 2, 0, 85));
+        grid.set_overlay_data(1, 1, 3);
+        assert_eq!(grid.violet_walls.len(), 1);
+        grid.clear_overlay_preserving_owner(1, 1);
+        assert!(grid.violet_walls.is_empty());
+        grid.place_overlay(1, 1, 2, 0);
+        grid.violet_walls.insert((1, 1), (8, 2, 0, 95));
+        grid.place_overlay(1, 1, 2, 0);
+        assert!(grid.violet_walls.is_empty());
+    }
 
     #[test]
     fn gsi_04_07_map_seeded_overlay_is_unowned() {

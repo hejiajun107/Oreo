@@ -21,7 +21,6 @@ use crate::sim::pathfinding::zone_incremental::ZoneRepairKind;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::world::FrameChannel;
-#[cfg(test)]
 use crate::sim::world::FrameEffects;
 use crate::sim::world::sim_map_services::cell_grid;
 use crate::sim::world::sim_navigation_rebuild::rebuild_zone_grid_full;
@@ -199,6 +198,31 @@ pub(crate) fn begin_wall_sale(
     }
     let _discarded_actual_cost = rules.building_actual_cost(wall_type);
 
+    clear_wall_cell(
+        playfield_bounds,
+        substrate,
+        interner,
+        map,
+        dirty_cells,
+        rx,
+        ry,
+        rules,
+        overlays,
+    )
+}
+
+// Share connectivity and navigation repair without selling or damaging adjacent walls.
+fn clear_wall_cell(
+    playfield_bounds: Option<PlayfieldBounds>,
+    substrate: &crate::sim::world::ObjectSubstrate,
+    interner: &StringInterner,
+    map: &mut WorldMap,
+    dirty_cells: &mut DirtyCells,
+    rx: u16,
+    ry: u16,
+    rules: &RuleSet,
+    overlays: &crate::rules::overlay_types::OverlayTypeRegistry,
+) -> Option<SoldWall> {
     let mut tail_grid = map.path_grid.as_deref().cloned();
     let sold_navigation_changed = if let Some(grid) = map.overlay_grid.as_mut() {
         // gamemd-derived: `HouseClass::Sell_Building_At_Cell @ 0x004FCE80`
@@ -322,6 +346,46 @@ pub(crate) fn begin_wall_sale(
 }
 
 impl Simulation {
+    pub(crate) fn erase_violet_wall(
+        &mut self,
+        rx: u16,
+        ry: u16,
+        rules: &RuleSet,
+        overlays: &crate::rules::overlay_types::OverlayTypeRegistry,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        let Some(grid) = self.map.overlay_grid.as_mut() else {
+            return;
+        };
+        if !grid
+            .cell(rx, ry)
+            .overlay_id
+            .and_then(|id| overlays.flags(id))
+            .is_some_and(|f| f.wall)
+        {
+            return;
+        }
+        grid.remove_retained_wall_neighbor_source(self.map.resolved_terrain.as_ref(), rx, ry);
+        if let Some(wall) = clear_wall_cell(
+            self.playfield_bounds(),
+            &self.substrate,
+            &self.interner,
+            &mut self.map,
+            &mut self.dirty_cells,
+            rx,
+            ry,
+            rules,
+            overlays,
+        ) {
+            self.stop_all_targeting_target(
+                crate::sim::combat::TargetKind::Cell(rx, ry),
+                rules,
+                effects,
+            );
+            wall.finish(self.playfield_bounds(), &mut self.map);
+        }
+    }
+
     /// The whole sale in one call: [`begin_wall_sale`], the sold
     /// cell's detach sweep and [`SoldWall::finish`], as its production
     /// callers run them (the SellWallAtCell arm of

@@ -1858,7 +1858,10 @@ pub fn get_weapon<'r>(
     rules: &'r RuleSet,
     interner: &StringInterner,
 ) -> Option<&'r WeaponType> {
-    if entity.category() != EntityCategory::Structure && index != BUNKER_AIR_WEAPON {
+    if entity.category() != EntityCategory::Structure
+        && index != BUNKER_AIR_WEAPON
+        && entity.kratos_terms().is_none_or(|terms| terms.weapon.is_none())
+    {
         return foot_weapon_type_for_index(obj, entity.veterancy.rank(), index, rules);
     }
     get_weapon_record(entity, obj, index, entities, rules, interner)?.weapon(rules)
@@ -1876,7 +1879,10 @@ pub fn get_weapon_against<'r>(
     interner: &StringInterner,
     target: Option<TargetKind>,
 ) -> Option<&'r WeaponType> {
-    if entity.category() != EntityCategory::Structure && index != BUNKER_AIR_WEAPON {
+    if entity.category() != EntityCategory::Structure
+        && index != BUNKER_AIR_WEAPON
+        && entity.kratos_terms().is_none_or(|terms| terms.weapon.is_none())
+    {
         return foot_weapon_type_for_index(obj, entity.veterancy.rank(), index, rules);
     }
     weapon_record_against(entity, obj, index, entities, rules, interner, target)?.weapon(rules)
@@ -1980,6 +1986,13 @@ fn weapon_record_for_armor<'r>(
         }
     }
     let mut record = weapon_for_index(obj, entity.veterancy.rank(), index)?;
+    if let Some((slot, name)) = entity.kratos_terms().and_then(|t| t.weapon.as_ref())
+        && (*slot < 0 || *slot == index)
+        && let Some((id, resolved)) = rules.kratos_weapon(name)
+    {
+        record.weapon_id = Some(id);
+        record.resolved = resolved;
+    }
     // Kratos PP v0.2.4 CrawlingFLH::OnUpdate, dispatched at the entry to
     // TechnoClass::AI 0x006F9E50 (stock prologue resumes at 0x006F9E55),
     // selects by the man's rank even when GetWeapon 0x0070E140 falls back to

@@ -461,6 +461,9 @@ pub(crate) fn hover_object_by_id(
     local_owner: &str,
 ) -> Option<HoverObject> {
     let entity = sim.entities().get(stable_id)?;
+    if entity.kratos_unpickable() {
+        return None;
+    }
     let is_structure = entity.category() == EntityCategory::Structure;
     // What_Action asks the actor's house, here the local player's
     // (HouseClass::Is_Ally_ByObject4F9A90 at 7003C4).
@@ -760,6 +763,9 @@ pub(crate) fn pick_admits_object(
     fog: Option<&FogState>,
     player: Option<InternedId>,
 ) -> bool {
+    if entity.kratos_unpickable() {
+        return false;
+    }
     if !entity.lifecycle.object_alive() || entity.lifecycle.in_limbo() {
         return false;
     }
@@ -1501,6 +1507,9 @@ pub(crate) fn selection_dynamic_prefix(
     rules: Option<&RuleSet>,
     interner: Option<&crate::sim::intern::StringInterner>,
 ) -> bool {
+    if entity.kratos_deselected() {
+        return false;
+    }
     // BuildingClass::CanBeSelectedNow459C00 calls the existing type query
     // Is1x1WithUndeploy465D40 before the shared Techno6FC030 prefix below.
     let building = entity.category() == EntityCategory::Structure;
@@ -1542,7 +1551,8 @@ pub(crate) fn is_local_player_selectable_object(
     rules: Option<&RuleSet>,
     entity: &crate::sim::game_entity::GameEntity,
 ) -> bool {
-    entity.health.current() > 0
+    !entity.kratos_deselected()
+        && entity.health.current() > 0
         && !entity.lifecycle.in_limbo()
         && entity.in_playfield()
         && entity.category() != EntityCategory::Structure
@@ -1757,7 +1767,8 @@ fn static_selection_gate(
     rules: Option<&RuleSet>,
     require_playfield_membership: bool,
 ) -> bool {
-    entity.lifecycle.object_alive()
+    !entity.kratos_deselected()
+        && entity.lifecycle.object_alive()
         // `0x006F32D3`: no Health — a crashing aircraft falls alive at 0.
         && entity.health.current() > 0
         && !entity.lifecycle.in_limbo()

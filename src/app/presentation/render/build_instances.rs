@@ -740,6 +740,43 @@ pub(super) fn build_world_instances(
                         sim.interner().resolve(entity.owner()),
                     )
                 });
+                // A Kratos display is separate from convenience help. Only the
+                // owner sees the value, and it must have a visible model anchor.
+                if let Some(value) = entity.kratos_info()
+                    && let Some(shift) = info_shift
+                    && !entity.local_look().hidden
+                    && sim.session().current_house() == Some(entity.owner())
+                    && let Some((x, y)) = crate::app::presentation::ui_overlays::module_status_anchor(
+                        sim,
+                        entity,
+                        crate::app::shell_rules::active_rules(
+                            rules_source,
+                            shell_rules,
+                            &match_state.sim_runtime,
+                        ),
+                        Some(entity.owner()),
+                        match_state.sandbox_full_visibility,
+                    )
+                {
+                    let font = &renderer.bit_font;
+                    let camera = [match_state.input.camera_x, match_state.input.camera_y];
+                    let text = value.to_string();
+                    let (x, y) = crate::app::presentation::health_templates::shifted(
+                        (x - font.text_width(&text) as f32 * 0.5, y - 48.0),
+                        shift,
+                    );
+                    let rect = font.compute_text_rect(
+                        &text,
+                        [(x - camera[0]).round() as i32, (y - camera[1]).round() as i32],
+                        0x49, // origin is already left-aligned
+                        [4, 2],
+                    );
+                    status.info_text.push(
+                        crate::app::presentation::ui_overlays::status_text_instances(
+                            font, &text, [x, y], rect, camera, [1.0, 1.0, 1.0],
+                        ),
+                    );
+                }
                 // Buildings' convenience rows (repair/reload) are drawn once
                 // by build_building_status_instances, which owns the building
                 // status anchor. Drawing them here as well produced two repair

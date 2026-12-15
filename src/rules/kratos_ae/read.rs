@@ -55,7 +55,7 @@ fn choice(value: &str, list: &[&str]) -> i32 {
 }
 fn multiple(value: &str) -> i32 {
     match value {
-        "SET" | "REPLACE" => 1,
+        "INIT" | "SET" | "REPLACE" => 1,
         "SUB" | "SUBTRACT" => 2,
         "MUL" | "MULTIPLY" => 3,
         "DIV" | "DIVIDE" => 4,
@@ -70,6 +70,20 @@ fn has_prefix(s: &IniSection, p: &str) -> bool {
             .is_some_and(|head| head.eq_ignore_ascii_case(p))
     })
 }
+pub(super) fn has_state(s: &IniSection) -> bool {
+    s.keys().any(|key| {
+        key.eq_ignore_ascii_case("DestroySelf")
+            || key.eq_ignore_ascii_case("NoMoneyNoTalk")
+            || key.split_once('.').is_some_and(|(head, _)| {
+                head.eq_ignore_ascii_case("AntiBullet")
+                    || PREFIXES.iter().any(|(kind, prefix)| {
+                        *kind >= ANTI_BULLET
+                            && prefix.trim_end_matches('.').eq_ignore_ascii_case(head)
+                    })
+            })
+    })
+}
+
 pub(super) fn effects(s: &IniSection) -> Vec<Effect> {
     let mut result = vec![];
     for &(kind, prefix) in PREFIXES {
@@ -270,10 +284,13 @@ fn effect(s: &IniSection, kind: i32, p: &str) -> Option<Effect> {
             a[1] = i("Min", 0);
             a[2] = i("Max", -1);
             a[3] = flag("NumFromSource");
-            a[4] = choice(
-                &text("Num", ""),
-                &["", "AMMO", "HEALTH", "MAXAMMO", "STRENGTH"],
-            );
+            a[4] = match text("Num", "").as_str() {
+                "AMMO" => 1,
+                "HEALTH" | "HP" => 2,
+                "MAXAMMO" => 3,
+                "STRENGTH" | "MAXHP" => 4,
+                _ => 0,
+            };
             e.limit = 1;
         }
         COUNT_TRIGGER | AMMO_TRIGGER => {
@@ -320,7 +337,8 @@ fn effect(s: &IniSection, kind: i32, p: &str) -> Option<Effect> {
             a[1] = i32::from(b("ToTarget", true));
             a[2] = flag("RealLaunch");
             a[3] = i("LaunchCount", 1);
-            e.delay = i("InitDelay", 0).max(0);
+            a[4] = i("InitDelay", 0).clamp(0, 90000);
+            a[5] = i("Delay", 0).clamp(0, 90000);
             e.period = i("Reload", 0).max(0);
             e.chances = chances(s, &key("Chances"));
         }
@@ -568,7 +586,7 @@ fn effect(s: &IniSection, kind: i32, p: &str) -> Option<Effect> {
             e.nums = integers(s, &key("Weights"))
         }
         PAINTBALL => {
-            let [red, green, blue] = s.read_color_rgb(&key("Color"), [255; 3], None);
+            let [red, green, blue] = s.read_color_rgb(&key("Color"), [0; 3], None);
             a[0] = i32::from_be_bytes([0, red, green, blue]);
             a[1] = r("BrightMultiplier", 1.0);
             a[2] = flag("IsHouseColor")

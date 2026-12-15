@@ -517,6 +517,14 @@ impl GameEntity {
     /// `stage` (the Phobos value for `stat`) with this object's module
     /// modifiers applied; `stage` itself when none touches `stat`.
     pub(crate) fn with_module_modifiers(&self, stat: Stat, stage: f64) -> f64 {
+        let stage = match stat {
+            Stat::Firepower => stage * self.kratos_factor(0),
+            Stat::Armor => stage * self.kratos_factor(1),
+            Stat::Speed if self.kratos_frozen() => return 0.0,
+            Stat::Speed => stage * self.kratos_factor(2),
+            Stat::Rof => stage * self.kratos_factor(3),
+            _ => stage,
+        };
         self.module_terms()
             .and_then(|terms| terms.applied(stat, stage))
             .unwrap_or(stage)
@@ -571,13 +579,19 @@ impl GameEntity {
 
     /// `Cloakable` from the active AttachEffects and the module modifiers.
     pub(crate) fn effect_cloakable(&self) -> bool {
-        self.with_module_flag(Stat::Cloakable, self.phobos_cloakable())
+        self.with_module_flag(
+            Stat::Cloakable,
+            self.phobos_cloakable() || self.kratos_terms().is_some_and(|t| t.cloak),
+        )
     }
 
     /// `ForceDecloak` from the active AttachEffects and the module
     /// modifiers.
     pub(crate) fn effect_force_decloak(&self) -> bool {
-        self.with_module_flag(Stat::ForceDecloak, self.phobos_force_decloak())
+        self.with_module_flag(
+            Stat::ForceDecloak,
+            self.phobos_force_decloak() || self.kratos_terms().is_some_and(|t| t.decloak),
+        )
     }
 
     /// `Unkillable` from the active AttachEffects and the module modifiers.
@@ -588,12 +602,28 @@ impl GameEntity {
 
     /// A module `DisableWeapons` modifier holds.
     pub(crate) fn module_weapons_disabled(&self) -> bool {
-        self.with_module_flag(Stat::DisableWeapons, false)
+        self.with_module_flag(
+            Stat::DisableWeapons,
+            self.kratos_terms().is_some_and(|t| t.disarm),
+        )
     }
 
     /// Whether this object is immune per `bit` of `ImmunityFlags`: `native`,
     /// the gate's own answer, unless a module override sets the mask.
     pub(crate) fn module_immune(&self, bit: Immunity, native: bool) -> bool {
+        let native = native
+            || self.kratos_terms().is_some_and(|t| {
+                let mask = match bit {
+                    Immunity::MindControl => 1,
+                    Immunity::Psychic => 2,
+                    Immunity::Radiation => 4,
+                    Immunity::Poison => 8,
+                    Immunity::Emp => 16,
+                    Immunity::Chrono => 64,
+                    Immunity::Berserk => 0,
+                };
+                t.immunity & mask != 0
+            });
         match self
             .module_terms()
             .and_then(|terms| terms.stat(Stat::Immunity).replace)
@@ -663,9 +693,16 @@ impl GameEntity {
     /// The module range terms: the multiplier and the extra leptons, or
     /// `None` when no modifier touches either.
     pub(crate) fn module_range_terms(&self) -> Option<(f64, i32)> {
-        let terms = self.module_terms()?;
-        let multiplier = terms.applied(Stat::RangeMultiplier, 1.0);
-        let extra = terms.applied(Stat::RangeExtra, 0.0);
+        let kratos = self.kratos_terms();
+        let factor = self.kratos_factor(4);
+        let cells = kratos.map_or(0, |t| t.range);
+        let terms = self.module_terms();
+        let multiplier = terms
+            .and_then(|t| t.applied(Stat::RangeMultiplier, factor))
+            .or((factor != 1.0).then_some(factor));
+        let extra = terms
+            .and_then(|t| t.applied(Stat::RangeExtra, cells as f64))
+            .or((cells != 0).then_some(cells as f64));
         if multiplier.is_none() && extra.is_none() {
             return None;
         }

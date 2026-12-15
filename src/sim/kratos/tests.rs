@@ -1,0 +1,932 @@
+//! Real binary + rules layering + standard simulation owners. No redistributable
+//! game data here. Set RA2_DIR and VERA20K_REQUIRE_RETAIL_ASSETS=1 for packaging.
+use super::*;
+use crate::headless_scenario::{HeadlessScenario, battle_session, load_with_mod_folder};
+use crate::sim::ext_modules::{ActionContext, ModuleSource, actions as act, run_action};
+use crate::sim::house_state::HouseState;
+use vera20k_wasm_ext::{ActionParams, Status};
+
+const MAP: &str = "XMP03T4.MAP";
+struct Scene {
+    world: HeadlessScenario,
+    a: u64,
+    b: u64,
+}
+fn scene(fragment: &str) -> Option<Scene> {
+    patched(fragment, &[])
+}
+fn patched(fragment: &str, edits: &[(&str, &str)]) -> Option<Scene> {
+    let (retail, assets) = crate::rules::retail_ini_fixture::retail_assets()?;
+    let scratch = tempfile::tempdir().expect("temporary Kratos mod folder");
+    let rules = assets
+        .resolve_ref("rulesmd.ini")
+        .expect("retail rules")
+        .bytes
+        .to_vec();
+    let mut ini = vec![];
+    let mut general = false;
+    let mut present = vec![false; edits.len()];
+    for line in rules.split_inclusive(|&b| b == b'\n') {
+        ini.extend_from_slice(line);
+        let key = line.split(|&b| b == b';').next().unwrap().trim_ascii();
+        for (idx, (section, values)) in edits.iter().enumerate() {
+            if !present[idx] && key.eq_ignore_ascii_case(section.as_bytes()) {
+                ini.extend_from_slice(values.as_bytes());
+                ini.extend_from_slice(b"\r\n");
+                present[idx] = true;
+            }
+        }
+        if !general && line.trim_ascii().eq_ignore_ascii_case(b"[General]") {
+            ini.extend_from_slice(b"KratosWasm=yes\r\n");
+            general = true;
+        }
+    }
+    assert!(general);
+    assert!(present.iter().all(|v| *v), "missing section in {edits:?}");
+    ini.extend_from_slice(b"\r\n");
+    ini.extend_from_slice(fragment.as_bytes());
+    for (name, content) in [
+        ("mod.ini", &b"[Mod]\nName=Kratos WASM integration\n"[..]),
+        ("rulesmd.ini", ini.as_slice()),
+        (
+            "rules.lua",
+            &b"function on_start() vera.log('kratos-test-lua') end\n"[..],
+        ),
+    ] {
+        std::fs::write(scratch.path().join(name), content).unwrap()
+    }
+    let mut world = load_with_mod_folder(
+        &retail,
+        MAP,
+        0x1269,
+        battle_session(MAP, &[]),
+        scratch.path(),
+    )
+    .expect("retail + mod");
+    let sim = &mut world.runtime.simulation;
+    let rules = &world.runtime.resources.rules;
+    assert!(
+        rules.kratos_ae_enabled(),
+        "Kratos switch = {}, bindings = {:?}",
+        rules.kratos(),
+        rules.kratos_ae.bindings
+    );
+    for (name, side) in [("Americans", 0), ("Russians", 1)] {
+        let house = sim.interner.intern(name);
+        sim.houses.get_or_register_for_test(house, || {
+            let mut state = HouseState::new(house, side, None, true, 10000, 10);
+            state.initialize_scenario_name(name);
+            state
+        });
+    }
+    let occupied: Vec<_> = sim
+        .entities()
+        .values_sorted()
+        .map(|e| (e.position.rx(), e.position.ry()))
+        .collect();
+    let (x, y) = (20..120u16)
+        .flat_map(|y| (20..120u16).map(move |x| (x, y)))
+        .find(|&(x, y)| {
+            let (Some(grid), Some(terrain)) = (sim.path_grid(), sim.resolved_terrain()) else {
+                return false;
+            };
+            let Some(level) = terrain.cell(x, y).map(|c| c.level) else {
+                return false;
+            };
+            (x - 2..=x + 4).all(|cx| {
+                (y - 2..=y + 2).all(|cy| {
+                    terrain.cell(cx, cy).is_some_and(|c| c.level == level)
+                        && grid.cell(cx, cy).is_some_and(|c| c.ground_walkable)
+                })
+            }) && occupied
+                .iter()
+                .all(|&(ox, oy)| ox.abs_diff(x).max(oy.abs_diff(y)) >= 12)
+        })
+        .expect("level terrain");
+    for (plant, owner) in [("GAPOWR", "Americans"), ("NAPOWR", "Russians")] {
+        (20..120u16)
+            .flat_map(|py| (20..120u16).map(move |px| (px, py)))
+            .filter(|&(px, py)| px.abs_diff(x).max(py.abs_diff(y)) >= 16)
+            .find_map(|(px, py)| sim.spawn_object(plant, owner, px, py, 0, rules))
+            .expect("power");
+    }
+    let a = sim
+        .spawn_object("HTNK", "Americans", x, y, 0, rules)
+        .expect("tank A");
+    let b = sim
+        .spawn_object("MTNK", "Russians", x + 2, y, 0, rules)
+        .expect("tank B");
+    sim.resolve_type_handles(rules);
+    Some(Scene { world, a, b })
+}
+
+impl Scene {
+    fn sim(&self) -> &Simulation {
+        &self.world.runtime.simulation
+    }
+    fn rules(&self) -> &RuleSet {
+        &self.world.runtime.resources.rules
+    }
+    fn entity(&self, id: u64) -> &GameEntity {
+        self.sim().entities().get(id).expect("live object")
+    }
+    fn phase(&mut self) {
+        let runtime = &mut self.world.runtime;
+        let rules = &runtime.resources.rules;
+        runtime.simulation.run_kratos_phase(
+            rules,
+            Some(rules.overlay_registry()),
+            &mut FrameEffects::default(),
+        )
+    }
+    fn tick(&mut self, n: usize) {
+        for _ in 0..n {
+            self.world.tick()
+        }
+    }
+    fn grant(&mut self, id: u64, from: u64, ae: &str) -> bool {
+        let runtime = &mut self.world.runtime;
+        let rules = &runtime.resources.rules;
+        let sim = &mut runtime.simulation;
+        let to = Subject::read(sim, rules, id).unwrap();
+        let g = Grant::direct(from, sim.entities().get(from).unwrap().owner());
+        let mut m = std::mem::take(&mut sim.ext_modules.kratos);
+        let index = rules
+            .kratos_ae
+            .id(&ae.to_ascii_uppercase())
+            .expect("registered test definition");
+        let ok = m.grant(sim, rules, to, index, g);
+        sim.ext_modules.kratos = m;
+        ok
+    }
+    fn holder(&self, id: u64) -> &Holder {
+        &self.sim().ext_modules.kratos.holders[&id]
+    }
+    fn damage(&mut self, id: u64, source: u64, value: i64, wh: &str) {
+        let runtime = &mut self.world.runtime;
+        let rules = &runtime.resources.rules;
+        let params = ActionParams {
+            id: rules.warhead_index(wh).expect("warhead") as i32,
+            value,
+            other: source as i64,
+            ..Default::default()
+        };
+        let ctx = ActionContext {
+            rules,
+            overlay_registry: Some(rules.overlay_registry()),
+            frame_effects: &mut FrameEffects::default(),
+            text: "",
+            trigger_house: None,
+            source: ModuleSource::Map,
+        };
+        let result = run_action(
+            &mut runtime.simulation,
+            act::DAMAGE,
+            id as i64,
+            &params,
+            ctx,
+        )
+        .unwrap();
+        assert_eq!(result.1, Status::Ok)
+    }
+}
+
+#[test]
+fn kratos_wasm_real_ledger_lua_and_expiration() {
+    let Some(mut t) = scene(
+        "[KBindings]\nAttachEffectTypes=KBuff,KSecond,KLimit,KFreeze,KCycle
+[KBuff]
+Duration=3
+InitialDelay=1
+Status.FirepowerMultiplier=150%
+Status.SpeedMultiplier=80%
+Status.RangeCell=1
+Status.Cloakable=yes
+Paintball.Color=255,64,32
+Springy.ScaleX=1.25
+Select.Disable=yes
+Weapon.Disable=yes
+Mark.Names=KLight
+Next=KSecond
+[KSecond]
+Duration=6
+Mark.Names=KDone
+[KLimit]
+Cumulative=yes
+MaxStack=2
+Status.ArmorMultiplier=2
+[KFreeze]
+Freeze.Enable=yes
+[KCycle]
+Duration=1
+Next=KCycle
+Mark.Names=Cycle\n",
+    ) else {
+        return;
+    };
+    let id = t.a;
+    assert!(t.grant(id, id, "KBuff"));
+    assert!(!t.grant(id, id, "KBuff"));
+    assert!(t.grant(id, id, "KLimit"));
+    assert!(t.grant(id, id, "KLimit"));
+    assert!(!t.grant(id, id, "KLimit"));
+    t.phase();
+    assert_eq!(t.entity(id).effect_firepower_multiplier(), 1.0);
+    assert_eq!(t.entity(id).kratos_factor(1), 4.0);
+    t.tick(2);
+    let e = t.entity(id);
+    assert_eq!(e.effect_firepower_multiplier(), 1.5);
+    assert_eq!(e.effect_speed_multiplier(), 0.8);
+    assert_eq!(e.module_range_terms(), Some((1.0, 256)));
+    assert!(e.effect_cloakable() && e.module_weapons_disabled() && e.kratos_deselected());
+    assert_eq!(e.kratos_tint(), Some((0xff4020, ONE, false)));
+    assert_eq!(e.kratos_scale(), Some([12500, ONE, ONE]));
+    assert!(t.holder(id).marks.contains(&"KLIGHT".to_string()));
+    t.tick(4);
+    let e = t.entity(id);
+    assert_eq!(e.kratos_tint(), None);
+    assert_eq!(e.effect_firepower_multiplier(), 1.0);
+    assert!(t.holder(id).marks.contains(&"KDONE".to_string()));
+    assert!(t.grant(id, id, "KFreeze"));
+    assert!(t.grant(id, id, "KCycle"));
+    t.tick(4);
+    assert_eq!(t.entity(id).effect_speed_multiplier(), 0.0);
+    assert!(t.holder(id).effects.len() < 8);
+    let logs = t.world.runtime.simulation.ext_modules_mut().take_log();
+    assert!(
+        logs.iter().any(|s| s.contains("kratos-test-lua")),
+        "{logs:?}"
+    );
+}
+
+#[test]
+fn kratos_wasm_real_counter_triggers_propagate_and_cut() {
+    let Some(mut t) = scene(
+        "[KBindings]\nAttachEffectTypes=KCount,KSpread,KCopy,KTrace,KStack
+[KCount]
+Counter.Mark=Charge
+Counter.Num=5
+CountTrigger.Watch=Charge
+CountTrigger.Range=5,6
+CountTrigger.Action=SET
+CountTrigger.Num=1
+CountTrigger.AttachEffects=KCharged
+[KCharged]
+Mark.Names=Charged
+[KSpread]
+Broadcast.Types=KCharged
+Broadcast.RangeMax=4
+Broadcast.AffectsOwner=no
+Broadcast.TriggeredTimes=1
+[KCopy]
+Copy.Enable=yes
+Copy.From=Source
+Copy.AttachTo=Me
+Copy.Watch=KCount
+Copy.Cut=yes
+Copy.TriggeredTimes=1
+[KTrace]
+Trace.Enable=yes
+Trace.From=Source
+Trace.Watch=KCharged
+Trace.AttachTo=Me
+Trace.AttachEffects=KSeen
+Trace.TriggeredTimes=1
+[KSeen]
+Mark.Names=Seen
+[KStack]
+Stack.Watch=KCharged
+Stack.Level=1
+Stack.AttachEffects=KStacked
+Stack.TriggeredTimes=1
+[KStacked]
+Mark.Names=Stacked\n",
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    assert!(t.grant(a, a, "KCount"));
+    assert!(t.grant(a, a, "KSpread"));
+    t.phase();
+    t.phase();
+    assert_eq!(t.holder(a).counters["CHARGE"], 1);
+    for id in [a, b] {
+        assert!(listed(&t.holder(id).marks, "CHARGED"))
+    }
+    for key in ["KCopy", "KTrace", "KStack"] {
+        assert!(t.grant(b, a, key))
+    }
+    t.phase();
+    t.phase();
+    assert!(listed(&t.holder(b).marks, "SEEN"));
+    assert!(listed(&t.holder(b).marks, "STACKED"));
+    assert_eq!(t.holder(b).counters["CHARGE"], 1);
+    let index = t.rules().kratos_ae.id("KCOUNT").unwrap();
+    assert!(t.holder(a).effects.iter().all(|a| a.definition != index));
+}
+
+#[test]
+fn kratos_wasm_real_damage_chain_respects_charges() {
+    let Some(mut t) = scene(
+        "[KBindings]\nAttachEffectTypes=KShield,KHeal,KSlow,KCap,KIgnore
+[KShield]
+DamageReaction.Mode=EVASION
+DamageReaction.Chance=100%
+DamageReaction.TriggeredTimes=1
+DamageReaction.TriggeredAttachEffects=KMark
+[KMark]
+Mark.Names=Evaded
+[KHeal]
+Vampire.Percent=50%
+[KSlow]
+DamageSelf.Damage=20
+DamageSelf.ROF=3
+DamageSelf.Warhead=AP
+[KCap]
+DamageControl.Mode=FORTITUDE
+DamageControl.Value=5
+[KIgnore]
+Immune.AntiWarheads=AP
+Immune.Radiation=yes\n",
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    let initial = t.entity(a).health.current();
+    t.grant(a, a, "KShield");
+    t.grant(b, b, "KHeal");
+    t.phase();
+    t.damage(a, b, 80, "AP");
+    t.phase();
+    assert_eq!(t.entity(a).health.current(), initial);
+    t.phase();
+    assert!(listed(&t.holder(a).marks, "EVADED"));
+    t.damage(b, a, 40, "AP");
+    let other = t.entity(b).health.current();
+    t.damage(a, b, 80, "AP");
+    let damage = initial - t.entity(a).health.current();
+    assert!(damage > 5);
+    t.phase();
+    assert!(t.entity(b).health.current() > other);
+    t.grant(a, a, "KCap");
+    t.phase();
+    let before = t.entity(a).health.current();
+    t.damage(a, b, 80, "AP");
+    let loss = before - t.entity(a).health.current();
+    assert!(
+        (1..damage).contains(&loss),
+        "loss {loss} versus unmodified {damage}"
+    );
+    t.grant(a, a, "KIgnore");
+    t.phase();
+    let before = t.entity(a).health.current();
+    t.damage(a, b, 100, "AP");
+    assert_eq!(t.entity(a).health.current(), before);
+    let old = t.entity(b).health.current();
+    t.grant(b, b, "KSlow");
+    t.phase();
+    let new = t.entity(b).health.current();
+    assert!(new < old);
+    t.phase();
+    assert_eq!(new, t.entity(b).health.current());
+}
+
+#[test]
+fn kratos_wasm_real_spawn_follow_convert_and_remove() {
+    let Some(mut t) = scene(
+        "[KBindings]\nAttachEffectTypes=KStand,KGift,KTransform,KRemove
+[KStand]
+Stand.Type=E1
+Stand.Offset=0,256,0
+Duration=3
+[KGift]
+GiftBox.Types=E1
+GiftBox.Nums=2
+GiftBox.Remove=no
+GiftBox.TriggeredTimes=1
+[KTransform]
+Transform.Type=MTNK
+Duration=3
+[KRemove]
+DestroySelf.Delay=0
+DestroySelf.Peaceful=yes\n",
+    ) else {
+        return;
+    };
+    let id = t.a;
+    let count = t.sim().entities().values_sorted().len();
+    t.grant(id, id, "KStand");
+    t.phase();
+    let child = t.holder(id).effects[0].clocks[0].child;
+    assert!(child != 0 && t.entity(child).is_alive());
+    t.tick(5);
+    assert!(
+        t.sim()
+            .entities()
+            .get(child)
+            .is_none_or(|u| !u.is_alive() || u.in_limbo())
+    );
+    t.grant(id, id, "KGift");
+    t.phase();
+    assert!(t.sim().entities().values_sorted().len() >= count + 2);
+    let original = t.entity(id).type_ref();
+    t.grant(id, id, "KTransform");
+    t.phase();
+    assert_eq!(t.sim().interner.resolve(t.entity(id).type_ref()), "MTNK");
+    t.tick(5);
+    assert_eq!(t.entity(id).type_ref(), original);
+    t.grant(id, id, "KRemove");
+    t.phase();
+    assert!(
+        t.sim()
+            .entities()
+            .get(id)
+            .is_none_or(|u| !u.is_alive() || u.in_limbo())
+    );
+}
+
+impl Scene {
+    fn shoot(&mut self, id: u64, enemy: u64) {
+        self.aim(id, enemy);
+        use crate::sim::combat::world_fire::FireVisit;
+        let runtime = &mut self.world.runtime;
+        let rules = &runtime.resources.rules;
+        runtime.simulation.commit_fire_visit(
+            FireVisit::Direct {
+                id,
+                target: TargetKind::Entity(enemy),
+                weapon_index: 0,
+            },
+            rules,
+            Some(rules.overlay_registry()),
+            &mut FrameEffects::default(),
+        );
+    }
+
+    fn pose(&self, id: u64) -> [i32; 3] {
+        let pos =
+            crate::sim::movement::ground_pose::position_world_coord(&self.entity(id).position);
+        [pos.x, pos.y, pos.z]
+    }
+
+    fn aim(&mut self, id: u64, other: u64) {
+        let rt = &mut self.world.runtime;
+        let _ = rt.simulation.assign_target_represented(
+            id,
+            Some(TargetKind::Entity(other)),
+            &rt.resources.rules,
+            &mut FrameEffects::default(),
+        );
+        assert_eq!(
+            self.entity(id).attack_target.target(),
+            Some(TargetKind::Entity(other))
+        );
+    }
+
+    fn bullets(&self) -> Vec<u64> {
+        self.sim()
+            .projectiles
+            .iter()
+            .map(|(&id, _)| id)
+            .filter(|id| !self.sim().object_is_pending_delete(*id))
+            .collect()
+    }
+}
+
+#[test]
+fn kratos_wasm_real_bindings_selection_status_and_ammo() {
+    let Some(mut t) = patched(
+        "[KBase]
+Ammo.Action=INIT
+Ammo.Num=4
+AmmoTrigger.Range=4,4
+AmmoTrigger.Num=1
+AmmoTrigger.Action=SUB
+AmmoTrigger.AttachEffects=KAmmo
+Info.Ammo.Mode=TEXT
+Info.Rate=3
+[KAmmo]
+Mark.Names=loaded
+[KDenied]
+NoMoneyNoTalk=2000000
+Duration=3
+[KHit]
+Mark.Names=impacted
+[KDeploy]
+Mark.Names=deployed
+[KShot]
+Mark.Names=fired
+[KRef]
+AttachEffectTypes=KDenied\n",
+        &[
+            (
+                "[HTNK]",
+                "AttachEffectTypes=KBase\nSelect.Disappear=yes\nPaintball.Color=50,100,150\nAmmo=5\nDeployToAttachEffects=KDeploy",
+            ),
+            ("[AP]", "AttachEffectTypes=KHit"),
+            ("[120mm]", "Feedback0.AttachEffects=KShot"),
+        ],
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    t.phase();
+    t.phase();
+    let entity = t.entity(a);
+    assert!(entity.kratos_deselected() && entity.kratos_unpickable());
+    assert!(!t.sim().object_is_selectable(a, t.rules()));
+    assert_eq!(entity.kratos_tint(), Some((0x326496, ONE, false)));
+    assert_eq!(entity.ammo().unwrap().current(), 3);
+    assert_eq!(entity.kratos_info(), Some(3));
+    assert!(listed(&t.holder(a).marks, "LOADED"));
+    t.shoot(a, b);
+    t.damage(b, a, 15, "AP");
+    let rt = &mut t.world.runtime;
+    rt.simulation.kratos_deploy(&rt.resources.rules, a, a, true);
+    t.grant(a, a, "KDenied");
+    t.phase();
+    assert!(listed(&t.holder(b).marks, "IMPACTED"));
+    assert!(listed(&t.holder(a).marks, "FIRED"));
+    assert!(listed(&t.holder(a).marks, "DEPLOYED"));
+    assert!(t.entity(a).module_weapons_disabled());
+    t.tick(5);
+    assert!(!t.entity(a).module_weapons_disabled());
+}
+
+#[test]
+fn kratos_wasm_real_fire_modes_free_and_charged_supers() {
+    use crate::sim::combat::combat_weapon;
+    let Some(mut t) = scene(
+        "[KBindings]
+AttachEffectTypes=KOverride,KAuto,KExtra,KFree,KCharged
+[KOverride]
+OverrideWeapon.Types=105mm
+OverrideWeapon.Index=0
+[KAuto]
+AutoWeapon.WeaponIndex=0
+AutoWeapon.FireToTarget=yes
+[KExtra]
+ExtraFire.Primary=105mm
+ExtraFire.TriggeredTimes=1
+[KFree]
+FireSuperWeapon.Types=IronCurtainSpecial
+FireSuperWeapon.ToTarget=yes
+FireSuperWeapon.RealLaunch=no
+FireSuperWeapon.InitDelay=2
+[KCharged]
+FireSuperWeapon.Types=IronCurtainSpecial
+FireSuperWeapon.RealLaunch=yes
+FireSuperWeapon.ToTarget=no\n",
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    t.grant(a, a, "KOverride");
+    t.phase();
+    let actor = t.entity(a);
+    let obj = entity_object_type(&t.sim().interner, actor, t.rules()).unwrap();
+    let weapon = combat_weapon::get_weapon(
+        actor,
+        obj,
+        0,
+        t.sim().entities(),
+        t.rules(),
+        &t.sim().interner,
+    )
+    .unwrap();
+    assert!(weapon.id.eq_ignore_ascii_case("105mm"), "{}", weapon.id);
+    let rof = weapon.rof;
+    t.aim(a, b);
+    t.grant(a, a, "KAuto");
+    t.phase();
+    assert_eq!(t.bullets().len(), 1);
+    assert_eq!(t.holder(a).effects[1].clocks[0].ready, rof);
+    t.phase();
+    assert_eq!(t.bullets().len(), 1);
+    for name in ["KExtra", "KFree", "KCharged"] {
+        assert!(t.grant(a, a, name));
+    }
+    t.phase();
+    t.shoot(a, b);
+    let n = t.bullets().len();
+    assert_eq!(n, 2);
+    t.phase();
+    assert_eq!(t.bullets().len(), n + 1);
+    assert!(t.entity(b).invulnerability.is_none());
+    assert!(t.entity(a).invulnerability.is_none());
+    t.tick(4);
+    assert!(t.entity(b).invulnerability.is_some(), "scripted free super");
+    assert!(
+        t.entity(a).invulnerability.is_none(),
+        "real launch requires charge"
+    );
+}
+
+#[test]
+fn kratos_wasm_real_interception_deflection_and_projectile_ownership() {
+    use crate::sim::projectile::ProjectileTarget;
+    let Some(mut t) = scene(
+        "[KBindings]
+AttachEffectTypes=KFeedback,KIntercept
+[KFeedback]
+ECM.Feedback=yes
+ECM.Chance=100%
+ECM.RangeMax=8
+[KIntercept]
+AntiMissile.Enable=yes
+AntiMissile.Range=8
+AntiMissile.ScanAll=yes
+AntiMissile.OneShotOneKill=yes\n",
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    t.shoot(a, b);
+    let incoming = *t.bullets().first().expect("an admitted tank shot");
+    assert_eq!(
+        t.sim().projectiles.get(incoming).unwrap().target(),
+        ProjectileTarget::Entity(b)
+    );
+    t.grant(b, b, "KFeedback");
+    t.phase();
+    assert_eq!(
+        t.sim().projectiles.get(incoming).unwrap().target(),
+        ProjectileTarget::Entity(a)
+    );
+    t.shoot(b, a);
+    t.grant(b, b, "KIntercept");
+    t.phase();
+    assert!(!t.bullets().contains(&incoming));
+    assert_eq!(t.bullets().len(), 1);
+    t.tick(2);
+}
+
+#[test]
+fn kratos_wasm_real_area_motion_spins_and_summons() {
+    let Some(mut t) = scene(
+        "[KBindings]
+AttachEffectTypes=KTurn,KCall,KPull,KScatter,KTeleport,KVector,KHost
+[KTurn]
+BodySpin.Speed=2
+TurretSpin.Speed=3
+[KCall]
+AttackBeacon.Types=MTNK
+AttackBeacon.AffectsEnemies=yes
+AttackBeacon.Force=yes
+AttackBeacon.RangeMax=4\nAttackBeacon.TriggeredTimes=1
+[KPull]
+BlackHole.Range=4
+BlackHole.CaptureSpeed=30
+BlackHole.ClearTarget=yes
+BlackHole.Damage=6
+BlackHole.TriggeredTimes=1
+[KScatter]
+Scatter.MoveToFLH=256,0,0
+[KTeleport]
+Teleport.MoveTo=0,256,0
+Teleport.TriggeredTimes=1
+[KVector]
+Vector.MoveTo=48,0,0
+Vector.TriggeredTimes=1
+[KHost]
+Host.Types=E1
+Host.Nums=2
+Host.TriggeredTimes=1\n",
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    let frame = t.sim().session.binary_frame();
+    let body = t.entity(a).body_facing.current(frame);
+    let turret = t.entity(a).barrel_facing.as_ref().unwrap().current(frame);
+    t.grant(a, a, "KTurn");
+    t.grant(a, a, "KCall");
+    t.phase();
+    assert_eq!(
+        t.entity(a).body_facing.current(frame),
+        body.wrapping_add(512)
+    );
+    assert_eq!(
+        t.entity(a).barrel_facing.as_ref().unwrap().current(frame),
+        turret.wrapping_add(768)
+    );
+    assert_eq!(
+        t.entity(b).attack_target.target(),
+        Some(TargetKind::Entity(a))
+    );
+    let before = t.entity(b).health.current();
+    t.grant(a, a, "KPull");
+    t.phase();
+    assert!(t.entity(b).health.current() < before);
+    assert_eq!(t.entity(b).attack_target.target(), None);
+    t.grant(b, b, "KScatter");
+    t.phase();
+    assert!(
+        t.entity(b).navigation.nav_com().is_some()
+            || t.entity(b).mission.effective().known() == Some(MissionType::Move)
+    );
+    let old = t.pose(a);
+    t.grant(a, a, "KVector");
+    t.phase();
+    t.tick(2);
+    assert_ne!(t.pose(a)[0], old[0]);
+    let n = t.sim().entities().values_sorted().len();
+    t.grant(a, a, "KHost");
+    t.phase();
+    assert!(t.sim().entities().values_sorted().len() >= n + 2);
+    let from = t.entity(a).position.ry();
+    t.grant(a, a, "KTeleport");
+    t.phase();
+    // Teleport goes through the native locomotor and its delay.
+    for _ in 0..90 {
+        if t.entity(a).position.ry() == from + 1 {
+            break;
+        }
+        t.tick(1);
+    }
+    assert_eq!(t.entity(a).position.ry(), from + 1);
+}
+
+#[test]
+fn kratos_wasm_real_pump_lands_and_revenge_terminates() {
+    let Some(mut t) = scene(
+        "[KBindings]
+AttachEffectTypes=KLaunch,KReturn
+[KLaunch]
+Pump.Range=1
+Pump.Gravity=8
+[KReturn]
+Revenge.DamageEnemyPercent=50%\n",
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    for id in [a, b] {
+        t.grant(id, id, "KReturn");
+    }
+    t.phase();
+    let hp = t.entity(b).health.current();
+    t.damage(a, b, 60, "AP");
+    t.phase();
+    assert!(t.entity(b).health.current() < hp);
+    assert!(t.sim().ext_modules.kratos.commands.is_empty());
+    let start = t.pose(a);
+    t.grant(a, b, "KLaunch");
+    t.phase();
+    assert!(t.sim().ext_modules.kratos.flights.contains_key(&a));
+    t.tick(4);
+    assert!(t.pose(a)[2] > start[2]);
+    t.tick(7);
+    assert_eq!(t.pose(a)[2], start[2]);
+    assert!(!t.sim().ext_modules.kratos.flights.contains_key(&a));
+}
+
+#[test]
+fn kratos_wasm_real_anim_cleanup_death_and_gift() {
+    let Some(mut t) = scene(
+        "[KBindings]
+AttachEffectTypes=KIdle,KEnd
+[KIdle]
+Animation=EXPLOSML
+Duration=3
+[KEnd]
+DestroyAnim.Types=EXPLOSML
+GiftBox.Types=E1
+GiftBox.OpenWhenDestroyed=yes
+GiftBox.Nums=2
+GiftBox.Remove=no\n",
+    ) else {
+        return;
+    };
+    let a = t.a;
+    t.grant(a, a, "KIdle");
+    t.phase();
+    let key = t.holder(a).effects[0].clocks[0].child;
+    assert!(key > 0);
+    assert!(
+        t.sim()
+            .substrate
+            .anims
+            .iter()
+            .any(|(&id, v)| id == key && v.owner_entity() == Some(a))
+    );
+    t.tick(5);
+    assert!(!t.sim().substrate.anims.iter().any(|(&id, _)| id == key));
+    t.grant(a, a, "KEnd");
+    t.phase();
+    t.damage(a, t.b, 12000, "AP");
+    assert!(
+        t.sim()
+            .ext_modules
+            .kratos
+            .commands
+            .iter()
+            .any(|c| c.operation == op::ANIM)
+    );
+    let count = t.sim().substrate.anims.iter().count();
+    let children = |t: &Scene| {
+        t.sim()
+            .entities()
+            .values_sorted()
+            .filter(|u| t.sim().interner.resolve(u.type_ref()) == "E1")
+            .count()
+    };
+    let n = children(&t);
+    t.phase();
+    assert_eq!(children(&t), n + 2);
+    assert!(t.sim().substrate.anims.iter().count() > count);
+}
+
+#[test]
+fn kratos_wasm_real_ledger_hash_and_failed_cut() {
+    let fragment = "[KBindings]
+AttachEffectTypes=KGuard,KCut,KCycle
+[KGuard]
+Counter.Mark=hits
+Counter.Num=8
+Duration=4
+[KCut]
+Copy.From=Source
+Copy.AttachTo=Me
+Copy.Cut=yes
+Copy.Watch=KGuard
+Copy.TriggeredTimes=1
+[KCycle]
+Mark.Names=repeat
+Duration=2
+Next=KCycle\n";
+    let (Some(mut left), Some(mut right)) = (scene(fragment), scene(fragment)) else {
+        return;
+    };
+    let initial = left.sim().state_hash();
+    assert_eq!(initial, right.sim().state_hash());
+    left.grant(left.a, left.a, "KGuard");
+    assert_ne!(
+        initial,
+        left.sim().state_hash(),
+        "ledger participates in lockstep"
+    );
+    right.grant(right.a, right.a, "KGuard");
+    for t in [&mut left, &mut right] {
+        t.grant(t.b, t.b, "KGuard");
+        t.grant(t.b, t.a, "KCut");
+        t.grant(t.a, t.a, "KCycle");
+        t.phase();
+        t.phase();
+        assert_eq!(
+            t.holder(t.a).counters["HITS"],
+            8,
+            "rejected cut retained source"
+        );
+    }
+    for frame in 0..40 {
+        left.tick(1);
+        right.tick(1);
+        assert_eq!(
+            left.sim().state_hash(),
+            right.sim().state_hash(),
+            "frame {frame}"
+        );
+    }
+    for id in [left.a, left.b] {
+        assert!(!left.holder(id).counters.contains_key("HITS"));
+    }
+}
+
+#[test]
+fn kratos_wasm_current_match_snapshot_keeps_cooldowns_and_pending_actions() {
+    use crate::sim::snapshot::GameSnapshot;
+    let Some(mut t) = scene(
+        "[KBindings]
+AttachEffectTypes=KWatch
+[KWatch]
+Counter.Mark=hp
+Counter.Num=MAXHP
+Status.SpeedMultiplier=70%
+FireSuperWeapon.Types=IronCurtainSpecial
+FireSuperWeapon.InitDelay=20\n",
+    ) else {
+        return;
+    };
+    t.grant(t.a, t.a, "KWatch");
+    t.phase();
+    t.shoot(t.a, t.b);
+    t.phase();
+    let before = &t.sim().ext_modules.kratos;
+    assert!(!before.commands.is_empty());
+    assert_eq!(t.holder(t.a).counters["HP"], t.entity(t.a).health.current());
+    let data = GameSnapshot::save(t.sim(), 0, 0, "current AE match", 0);
+    let restored = GameSnapshot::load(&data)
+        .unwrap()
+        .restore_references_for_test()
+        .unwrap();
+    assert_eq!(restored.ext_modules.kratos.checksum(), before.checksum());
+    assert_eq!(
+        restored
+            .entities()
+            .get(t.a)
+            .unwrap()
+            .effect_speed_multiplier(),
+        0.7
+    );
+}

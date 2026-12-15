@@ -242,7 +242,11 @@ impl Catalog {
     pub fn id(&self, name: &str) -> Option<usize> {
         self.ids.get(name).copied()
     }
-    pub fn read(ini: &IniFile) -> Self {
+    pub fn read(
+        ini: &IniFile,
+        objects: &[super::object_type::ObjectType],
+        bullets: &[super::projectile_type::ProjectileType],
+    ) -> Self {
         let general = ini.section_or_empty("General");
         if !super::kratos_switch::kratos_read(|| general.read_bool("KratosWasm", false)) {
             return Self::default();
@@ -319,9 +323,82 @@ impl Catalog {
             }
             result.bindings.insert(name.to_ascii_uppercase(), binding);
         }
+        // State effectors may be declared directly on the owner. Restrict
+        // this pass to registered types: an arbitrary AE section is not a unit.
+        // Never inherit a projectile's Duration or a building's Power as AE data.
+        for (name, bullet) in objects
+            .iter()
+            .map(|o| (&o.id, false))
+            .chain(bullets.iter().map(|o| (&o.id, true)))
+        {
+            if result.definitions.len() >= MAX_DEFINITIONS {
+                break;
+            }
+            let owner = name.to_ascii_uppercase();
+            let Some(s) = sections.get(&owner).and_then(|id| ini.section(id)) else {
+                continue;
+            };
+            if !read::has_state(s) {
+                continue;
+            }
+            let mut effects = read::effects(s);
+            effects.retain(|e| e.kind >= abi::kind::ANTI_BULLET);
+            if effects.is_empty() {
+                continue;
+            }
+            let key = format!("@KRATOS.{}.{owner}", if bullet { "P" } else { "T" });
+            if sections.contains_key(&key) || result.ids.contains_key(&key) {
+                continue;
+            }
+            let binding = result.bindings.entry(owner).or_default();
+            if binding.attach.len() >= MAX_LINKS {
+                continue;
+            }
+            for e in &effects {
+                todo.extend(e.attach.iter().cloned());
+            }
+            binding.chances.resize(binding.attach.len(), ONE);
+            binding.attach.push(key.clone());
+            binding.chances.push(ONE);
+            result.ids.insert(key.clone(), result.definitions.len());
+            result.definitions.push(Definition {
+                name: key,
+                duration: -1,
+                delay: [0; 2],
+                initial: [0; 2],
+                next: vec![],
+                once: true,
+                group: String::new(),
+                replace: false,
+                cumulative: 0,
+                max: 1,
+                refresh: false,
+                powered: false,
+                buildup: false,
+                discard_entry: false,
+                discard_transform: true,
+                discard_selling: false,
+                receiver_own: true,
+                penetrates: true,
+                min_health: 0,
+                max_health: ONE,
+                need_money: 0,
+                from_money: 0,
+                conflicts: vec![],
+                filter: Filter {
+                    classes: [true; 4],
+                    houses: [true; 4],
+                    airborne: true,
+                    projectile: bullet,
+                    techno: !bullet,
+                    ..Filter::default()
+                },
+                effects,
+            });
+        }
         let mut seen = BTreeSet::new();
         while let Some(name) = todo.pop_first() {
-            if seen.len() >= MAX_DEFINITIONS {
+            if seen.len() >= MAX_DEFINITIONS || result.definitions.len() >= MAX_DEFINITIONS {
                 log::warn!("Kratos WASM definition limit reached");
                 break;
             }
@@ -383,7 +460,7 @@ mod tests {
     #[test]
     fn kratos_wasm_is_opt_in_and_respects_master_switch() {
         let ini = IniFile::from_str(&ALL.replace("KratosWasm=yes", ""));
-        assert!(Catalog::read(&ini).definitions.is_empty());
+        assert!(Catalog::read(&ini, &[], &[]).definitions.is_empty());
         let ini = IniFile::from_str(&ALL.replace("KratosWasm=yes", "Kratos=no\nKratosWasm=yes"));
         assert!(!RuleSet::from_ini(&ini).unwrap().kratos());
     }
@@ -392,7 +469,7 @@ mod tests {
         let ini = IniFile::from_str(
             "[General]\nKratosWasm=yes\n[U]\nAttachEffectTypes=A,B,C,D\n[A]\nNext=A\nFreeze.Enable=yes\n[B]\nDuration=0\nMark.Names=A\n[C]\nUnknown.Enable=yes\n[D]\nCountTrigger.Watch=x\nCountTrigger0.Range=1,2\nCountTrigger1.Range=4,5\n",
         );
-        let c = Catalog::read(&ini);
+        let c = Catalog::read(&ini, &[], &[]);
         assert_eq!(c.definitions.len(), 2);
         assert_eq!(c.definitions[c.id("D").unwrap()].effects.len(), 2);
     }

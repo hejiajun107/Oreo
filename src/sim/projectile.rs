@@ -2309,6 +2309,36 @@ impl ProjectileStore {
         }
     }
 
+    /// Replace the target, previous homing sample and velocity together.
+    /// Using get_mut also updates the pointer-expiry index.
+    pub(crate) fn kratos_redirect(
+        &mut self,
+        id: u64,
+        target: ProjectileTarget,
+        dest: ProjectileCoord,
+    ) {
+        let Some(b) = self.get_mut(id) else { return };
+        let pos = b.position;
+        let delta = [
+            dest.x.saturating_sub(pos.x),
+            dest.y.saturating_sub(pos.y),
+            dest.z.saturating_sub(pos.z),
+        ];
+        let length = delta
+            .into_iter()
+            .map(|d| d as i128 * d as i128)
+            .sum::<i128>()
+            .isqrt()
+            .max(1);
+        let [vx, vy, vz] =
+            delta.map(|v| (v as i128 * b.speed_leptons_per_frame as i128 / length) as i32);
+        b.velocity = ProjectileVelocity::new(vx, vy, vz);
+        b.target = target;
+        b.last_target_position = dest;
+        b.tracks_target = matches!(target, ProjectileTarget::Entity(_));
+        b.proximity_reference = dest;
+        b.last_distance_half = (length / 2).min(i32::MAX as i128) as i32;
+    }
     /// `BulletClass::Construct @ 0x004664C0`'s Owner (`+0xB0`) on a re-fired
     /// bullet.
     pub(crate) fn set_owner(&mut self, id: u64, owner: u64) {

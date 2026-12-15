@@ -643,6 +643,7 @@ pub(crate) fn custom_tint(
         let (effect_word, effect_intensity) = attach_effect_tint(entity, simulation, rules);
         (base.0 | effect_word, base.1 + effect_intensity)
     };
+    let base = with_module_tint(base, entity.kratos_paint());
     let base = with_module_tint(base, entity.module_tint());
     with_module_tint(base, entity.local_look().tint)
 }

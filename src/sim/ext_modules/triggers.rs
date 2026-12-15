@@ -514,6 +514,14 @@ impl Simulation {
         frame_effects: &mut FrameEffects<'_>,
         event: ModuleEvent,
     ) {
+        if event.kind == vera20k_wasm_ext::triggers::EVENT_DEPLOYED {
+            let receiver = if event.other == 0 {
+                event.subject
+            } else {
+                event.other
+            };
+            self.kratos_deploy(rules, event.subject, receiver, event.value != 0);
+        }
         if !self.trigger_runtime.module_listens(event.kind) {
             return;
         }

@@ -258,6 +258,9 @@ pub fn object_is_selectable(
     let Some(entity) = entities.get(stable_id) else {
         return false;
     };
+    if entity.kratos_deselected() {
+        return false;
+    }
     if entity.category() != crate::map::entities::EntityCategory::Structure
         && entity.lift.swap_active()
     {

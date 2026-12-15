@@ -1302,9 +1302,10 @@ pub(crate) fn visit_without_target(
             infantry_fire_without_target(&mut *entity_store, id);
             true
         }
-        FireVisit::Building { .. } | FireVisit::Direct { .. } | FireVisit::AircraftStrike(_) => {
-            false
-        }
+        FireVisit::Building { .. }
+        | FireVisit::Direct { .. }
+        | FireVisit::Effect { .. }
+        | FireVisit::AircraftStrike(_) => false,
     }
 }
 
@@ -3583,6 +3584,13 @@ pub(super) fn emit_admitted_fire(
     // Wasm module `Fire` on the shooter and `AttackedBy` on the target
     // object (RFC 0001 appendix 4.3): after the shot completes, for a FireAt
     // that launched its bullet.
+    world.kratos_fire(
+        rules,
+        snap.stable_id,
+        snap.target,
+        selected.index,
+        selected.weapon_id,
+    );
     let fire = world
         .trigger_runtime
         .module_listens(vera20k_wasm_ext::triggers::EVENT_FIRE);
@@ -4120,6 +4128,13 @@ pub enum FireVisit {
     /// Infantry51BF59 dispatches Fire_At_Target5206B0, including Stage admission.
     InfantryTarget(u64),
     /// A mission already checked GetFireError and calls FireAt directly.
+    /// An AE names a weapon that need not occupy either normal slot.
+    Effect {
+        id: u64,
+        target: TargetKind,
+        weapon_index: i32,
+        weapon: u32,
+    },
     Direct {
         id: u64,
         target: TargetKind,
@@ -4204,6 +4219,10 @@ pub(crate) fn visit_fire(
     let mut unit_tail = None;
     let mut infantry_tail = None;
     let fog_enabled = fog_enabled_in(&world.receiver_fixture);
+    let effect_weapon = match &visit {
+        FireVisit::Effect { weapon, .. } => Some(*weapon),
+        _ => None,
+    };
     match visit {
         FireVisit::Building { id, shot } => {
             let snapshot = world.substrate.entities.get(id).map(|actor| {
@@ -4275,7 +4294,13 @@ pub(crate) fn visit_fire(
                 infantry_tail = reach.infantry_fire_frame.then_some(id);
             }
         }
-        FireVisit::Direct {
+        FireVisit::Effect {
+            id,
+            target,
+            weapon_index,
+            ..
+        }
+        | FireVisit::Direct {
             id,
             target,
             weapon_index,
@@ -4284,14 +4309,26 @@ pub(crate) fn visit_fire(
             // Legality and dispatch cadence belong to the calling mission.
             let shot = world.substrate.entities.get(id).and_then(|actor| {
                 let obj = world.interner.object_type(actor.type_ref(), rules)?;
-                let selected = combat_weapon::resolve_weapon_index(
-                    rules,
-                    actor,
-                    obj,
-                    weapon_index,
-                    &world.substrate.entities,
-                    &world.interner,
-                )?;
+                let selected = if let Some(index) = effect_weapon {
+                    let weapon = rules.weapon_at(index)?;
+                    combat_weapon::SelectedWeapon {
+                        weapon_id: &weapon.id,
+                        weapon,
+                        warhead: rules.weapon_warhead(weapon)?,
+                        slot: combat_weapon::WeaponSlot::from_index(weapon_index),
+                        index: weapon_index,
+                        air_garrison: None,
+                    }
+                } else {
+                    combat_weapon::resolve_weapon_index(
+                        rules,
+                        actor,
+                        obj,
+                        weapon_index,
+                        &world.substrate.entities,
+                        &world.interner,
+                    )?
+                };
                 let coords = resolve_target_coords(
                     &target,
                     &world.substrate.entities,

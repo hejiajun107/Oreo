@@ -78,7 +78,7 @@ use vera20k_wasm_ext::{
     TABLE_ACTION, TABLE_NAME_KIND, TABLE_PROPERTY, TABLE_SCOPE, property_name,
 };
 
-mod actions;
+pub(crate) mod actions;
 mod cells;
 mod chains;
 mod claims;
@@ -492,6 +492,7 @@ pub struct ExtModules {
     // Local diagnostics only. Excluded from saves, hashes and presentation clones.
     sync_trace: sync_trace::Trace,
     slots: Vec<Slot>,
+    pub(crate) kratos: crate::sim::kratos::Manager,
     modifiers: ModifierStore,
     vars: VarStore,
     /// Timed conversions and forbidden types actions left ([`held`]).
@@ -558,6 +559,8 @@ pub struct ExtModules {
 /// (the declarations come back from the module bytes).
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedExtModules {
+    #[serde(default)]
+    kratos: crate::sim::kratos::Manager,
     slots: Vec<SavedSlot>,
     modifiers: ModifierStore,
     vars: VarValues,
@@ -599,6 +602,7 @@ impl serde::Serialize for ExtModules {
             })
             .collect();
         SavedExtModules {
+            kratos: self.kratos.clone(),
             slots,
             modifiers: self.modifiers.clone(),
             vars: self.vars.values.clone(),
@@ -620,6 +624,7 @@ impl<'de> serde::Deserialize<'de> for ExtModules {
         let saved = SavedExtModules::deserialize(deserializer)?;
         let mut modules = Self {
             pending: saved.slots,
+            kratos: saved.kratos,
             modifiers: saved.modifiers,
             rules_ini: saved.rules_ini,
             held: saved.held,
@@ -645,6 +650,7 @@ impl Clone for ExtModules {
     fn clone(&self) -> Self {
         Self {
             vars: self.vars.declarations_only(),
+            kratos: self.kratos.clone(),
             ..Self::default()
         }
     }
@@ -800,6 +806,7 @@ impl ExtModules {
             .chain(projectiles)
             .chain(motions)
             .chain(messages)
+            .chain(self.kratos.checksum())
     }
 
     /// The modifiers and declared-variable values as checksum bytes.
@@ -856,6 +863,10 @@ impl ExtModules {
             // shares (RFC 15.1, item 7).
             slot.digests.hash(hasher);
             slot.orders.hash(hasher);
+        }
+        if !self.kratos.is_empty() {
+            b"kratos-ae-v1".hash(hasher);
+            self.kratos.hash(hasher);
         }
         self.modifiers.hash(hasher);
         self.vars.values.hash(hasher);

@@ -584,6 +584,18 @@ impl RuleSet {
     /// [`Self::weapon`] of `id`, through `resolved` when this set resolved
     /// it from `id`; debug builds compare the handle with the name's.
     #[inline]
+    pub(crate) fn kratos_weapon(&self, id: &str) -> Option<(&str, ResolvedWeapon)> {
+        let handle = self.weapon_handle(id)?;
+        Some((
+            &self.weapon_by_handle(handle).id,
+            ResolvedWeapon {
+                rules_serial: self.serial,
+                handle: Some(handle),
+            },
+        ))
+    }
+
+    #[inline]
     pub(crate) fn resolved_weapon(
         &self,
         id: &str,

@@ -207,7 +207,14 @@ fn evaluate(p: &mut Packet) {
                 for i in 0..2 {
                     let phase = triangle(p.age.saturating_add(a[9 + i]), a[4]);
                     let factor = lerp(a[5 + i * 2], a[6 + i * 2], (phase + ONE) / 2);
-                    p.out[i] = scale(p.out[i], factor).clamp(100, 10 * ONE)
+                    // Width acts on the footprint, height on Z.
+                    if i == 0 {
+                        for axis in 0..2 {
+                            p.out[axis] = scale(p.out[axis], factor).clamp(100, 10 * ONE);
+                        }
+                    } else {
+                        p.out[2] = scale(p.out[2], factor).clamp(100, 10 * ONE);
+                    }
                 }
             }
             p.op = op::SCALE;
@@ -230,6 +237,10 @@ fn evaluate(p: &mut Packet) {
                 ev::END | ev::DEATH => 3,
                 _ => return,
             };
+            if index == 3 && p.facts & f::CHILD != 0 && a[3] == 0 {
+                p.op = op::DETACH;
+                return;
+            }
             if a[index] != 0 && (index != 1 || p.facts & f::CHILD == 0) {
                 p.op = op::ANIM;
                 p.out[0] = index as i32
@@ -275,7 +286,7 @@ fn evaluate(p: &mut Packet) {
             } else {
                 a[2]
             };
-            let num = if a[3] != 0 { p.stacks } else { a[0] };
+            let num = if a[4] != 0 { p.stacks } else { a[0] };
             p.out[0] = apply(base, num, p.mode).clamp(a[1].min(max), max);
             p.op = if ammo {
                 op::WRITE_AMMO

@@ -1983,6 +1983,7 @@ impl RuleSet {
             &parse_registry(ini, "AIPersonalities"),
         );
 
+        let kratos_ae = crate::rules::kratos_ae::Catalog::read(ini, &object_list, &projectile_types);
         let mut rules = RuleSet {
             object_list,
             object_index,
@@ -2079,7 +2080,7 @@ impl RuleSet {
             ares_kept_off: false,
             phobos: false,
             kratos: false,
-            kratos_ae: crate::rules::kratos_ae::Catalog::read(ini),
+            kratos_ae,
             npatch: false,
             npatch_fixes: false,
             #[cfg(any(test, feature = "test-support"))]

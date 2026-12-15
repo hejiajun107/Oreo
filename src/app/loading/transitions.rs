@@ -360,6 +360,7 @@ pub(crate) fn install_world_presentation(
     match_state.match_presentation.terrain_objects = map.terrain_objects;
     match_state.match_presentation.overlay_names = assets.overlay_names;
     match_state.match_presentation.overlay_radar_colors = assets.overlay_radar_colors;
+    match_state.sim_runtime.set_effect_house_colors(&assets.house_color_map);
     match_state.match_presentation.house_color_map = assets.house_color_map;
     // VERA relation and team colours start each scenario off, in the player
     // colours; the launch team cache belongs to the match that just ended.

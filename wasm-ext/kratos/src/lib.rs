@@ -402,7 +402,14 @@ fn evaluate(p: &mut Packet) {
         DAMAGE_CONTROL | DAMAGE_REACTION if hit && filter => {
             p.out[0] = match p.mode {
                 1 => 0,
+                2 if p.kind == DAMAGE_CONTROL => p.damage.saturating_sub(a[0]).max(0),
                 2 => scale(p.damage, a[0]),
+                3 if p.kind == DAMAGE_CONTROL => {
+                    if !compare(p.damage, a[0], a[3]) {
+                        return;
+                    }
+                    apply(p.damage, a[2], a[4]).max(0)
+                }
                 3 => {
                     if p.damage <= a[0] {
                         return;

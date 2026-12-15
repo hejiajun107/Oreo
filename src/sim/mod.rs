@@ -41,6 +41,7 @@ pub(crate) mod ares_transports; // Ares InitialPayload (10043C10), Hospital evic
 pub(crate) mod ares_tunnel; // Ares building tunnels (TunnelTypes.cpp, 100097D0)
 pub(crate) mod ares_veterancy; // Ares UpdateVeterancy 10046AF0 and academies
 pub mod attach_effect;
+pub(crate) mod kratos;
 pub(crate) mod base_plan;
 pub(crate) mod base_plan_generation;
 pub mod bomb;

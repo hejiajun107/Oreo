@@ -19,7 +19,9 @@ def build():
             "rustc", "--edition=2024", "--target=wasm32-unknown-unknown",
             "--crate-name=kratos", "--crate-type=cdylib", "-Cpanic=abort",
             "-Copt-level=s", "-Ctarget-cpu=mvp", "-Cstrip=symbols", "-Cdebuginfo=0",
-            "-Clink-arg=--export=__heap_base", "-Clink-arg=--stack-first", "-Clink-arg=-zstack-size=32768",
+            # Strip padded call_indirect table operands rejected by the
+            # simulation sandbox's MVP (no reference-types) validator.
+            "-Clink-arg=--compress-relocations", "-Clink-arg=--export=__heap_base", "-Clink-arg=--stack-first", "-Clink-arg=-zstack-size=32768",
             "-Clink-arg=--initial-memory=131072", "-Clink-arg=--max-memory=131072",
             "src/lib.rs", "-o", str(output)
         ], cwd=ROOT, check=True)

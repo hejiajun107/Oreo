@@ -1048,6 +1048,8 @@ pub struct RuleSet {
     /// processed rules and projection made by `rules::kratos_switch`. Read
     /// through [`Self::kratos`].
     kratos: bool,
+    /// Optional, projected from the final layered rules alongside the master switch.
+    pub(crate) kratos_ae: crate::rules::kratos_ae::Catalog,
     /// Whether NPatch plays in this game, decided once from the reads its
     /// processed rules and projection made by `rules::npatch_switch`. Read
     /// through [`Self::npatch`]. Individual NPatch keys may turn this on so

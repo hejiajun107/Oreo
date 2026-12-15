@@ -2079,6 +2079,7 @@ impl RuleSet {
             ares_kept_off: false,
             phobos: false,
             kratos: false,
+            kratos_ae: crate::rules::kratos_ae::Catalog::read(ini),
             npatch: false,
             npatch_fixes: false,
             #[cfg(any(test, feature = "test-support"))]

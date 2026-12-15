@@ -58,7 +58,7 @@ const cases = [
     [23,"Vampire",{event:6},[4000],24,[20]],
     [24,"Copy",{},[1,2,0],25,[0,1,2,0]],
     [25,"Trace",{},[1,0,0],25,[1,1,0,0]],
-    [26,"DamageControl",{event:4,mode:3},[20],26,[20]],
+    [26,"DamageControl",{event:4,mode:3},[20,0,20,4,1],26,[20]],
     [27,"AntiBullet",{},[1,1],27,[1,1]],
     [28,"BlackHole",{},[32,2],28,[32,2]],
     [29,"DamageReaction",{event:4,mode:2},[6000],26,[30]],

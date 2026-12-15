@@ -62,6 +62,7 @@ fn multiplayer_build_identity() {
         "Cargo.toml",
         "Cargo.lock",
         "src/Cargo.toml",
+        "wasm-ext/kratos/kratos.wasm",
         "build.rs",
         "services/relay-protocol/Cargo.toml",
     ] {

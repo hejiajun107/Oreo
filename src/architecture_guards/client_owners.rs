@@ -695,6 +695,7 @@ const KEPT_STATICS: &[(&str, &str, usize, Why)] = &[
     ("render/gpu.rs", "Mutex", 1, PANIC_HOOK),
     ("render/gpu.rs", "OnceLock", 1, PANIC_HOOK),
     ("render/hd_switch.rs", "OnceLock", 2, PROCESS_INPUT),
+    ("render/model_mips.rs", "OnceLock", 1, BUILT_ONCE),
     ("render/overlay_assets.rs", "OnceLock", 2, PROCESS_INPUT),
     ("render/overlay_atlas.rs", "OnceLock", 1, PROCESS_INPUT),
     ("render/text_audit.rs", "LazyLock", 1, LOG_ONCE),

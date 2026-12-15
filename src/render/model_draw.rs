@@ -78,6 +78,10 @@ use crate::render::shroud_buffer::{layout_entry, texture_entry};
 use crate::render::sprite_atlas::SpriteAtlas;
 use crate::rules::voxel_asset_catalog::DeclaredModel;
 
+#[path = "model_mips.rs"]
+mod mips;
+use mips::mip_chain;
+
 #[path = "model_resolve.rs"]
 mod resolve;
 
@@ -283,24 +287,53 @@ struct PartLayout {
     clip: Option<usize>,
 }
 
+/// Bounded per model, independent of camera, facing and house colour.
+/// Keep frame zero (also used by shadows) when the visible pose advances.
+/// Both entries go away with the model layout, even across match changes.
+#[derive(Default)]
+struct PoseCache {
+    slots: [Option<SampledPose>; 2],
+}
+
+struct SampledPose {
+    clip: usize,
+    frame: u32,
+    world: Vec<[f32; 16]>,
+}
+
+impl PoseCache {
+    fn sample(&mut self, model: &Model, clip: usize, frame: u32) -> Option<&[[f32; 16]]> {
+        let slot = &mut self.slots[usize::from(frame != 0)];
+        if !slot
+            .as_ref()
+            .is_some_and(|s| (s.clip, s.frame) == (clip, frame))
+        {
+            let time = model.animations.get(clip)?.frame_time(frame);
+            *slot = Some(SampledPose {
+                clip,
+                frame,
+                world: model.animated_world_matrices(clip, time),
+            });
+        }
+        slot.as_ref().map(|s| s.world.as_slice())
+    }
+}
+
 impl PartLayout {
-    /// Each mesh node with its model matrix at HVA frame `frame`: at the key
-    /// the frame selects in the part's clip, else at rest. None draws the
-    /// rest pose whatever the clip, as a VXL drawn without its HVA.
+    /// Each mesh node with its model matrix at HVA frame `frame`.
+    /// A part without a clip or an HVA frame uses its rest matrices.
     fn posed<'a>(
         &'a self,
-        model: &'a Model,
+        model: &Model,
         frame: Option<u32>,
-    ) -> impl Iterator<Item = (&'a PartNode, Mat4)> {
-        let pose = self.clip.zip(frame).and_then(|(clip, frame)| {
-            let animation = model.animations.get(clip)?;
-            Some((clip, animation.frame_time(frame)))
-        });
+        cache: &'a mut PoseCache,
+    ) -> impl Iterator<Item = (&'a PartNode, Mat4)> + 'a {
+        let pose = self
+            .clip
+            .zip(frame)
+            .and_then(|(clip, frame)| cache.sample(model, clip, frame));
         self.nodes.iter().map(move |node| {
-            let world = match pose {
-                Some(pose) => Mat4::from_cols_array(&model.world_matrix_at(node.node, Some(pose))),
-                None => node.rest,
-            };
+            let world = pose.map_or(node.rest, |table| Mat4::from_cols_array(&table[node.node]));
             (node, world)
         })
     }
@@ -630,7 +663,7 @@ pub struct ModelFrame {
     shelf: Option<ShelfCursor>,
     placed: Vec<Placed>,
     keys: HashMap<PoseKey, ModelImage>,
-    layouts: HashMap<usize, Layout>,
+    layouts: HashMap<usize, (Layout, PoseCache)>,
     gpu: Option<Gpu>,
     models: HashMap<usize, GpuModel>,
     /// The models `layouts` and `models` are keyed by (their `Arc`
@@ -642,6 +675,47 @@ pub struct ModelFrame {
     /// The VPL's brightness per light page ([`vpl_page_brightness`]), read
     /// on the first frame that draws a model.
     vpl_curve: Option<[f32; 32]>,
+}
+
+// Loading a map must not eagerly put a whole mod on the GPU. Cover up to
+// one maximum-sized model's embedded pixel and vertex budgets. The separate
+// declaration cap also limits lookups of external sidecar files.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Default)]
+struct PreloadBudget {
+    models: usize,
+    pixels: u64,
+    vertices: usize,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl PreloadBudget {
+    fn admit(&mut self, model: &Model) -> bool {
+        use crate::assets::model_file::{MODEL_IMAGE_PIXELS_MAX, MODEL_VERTICES_MAX};
+        if self.models >= 4 {
+            return false;
+        }
+        let pixels = self.pixels
+            + model
+                .images
+                .iter()
+                .map(|img| u64::from(img.width) * u64::from(img.height))
+                .sum::<u64>();
+        let vertices = self.vertices
+            + model
+                .meshes
+                .iter()
+                .flat_map(|mesh| &mesh.primitives)
+                .map(|primitive| primitive.positions.len())
+                .sum::<usize>();
+        if pixels > MODEL_IMAGE_PIXELS_MAX || vertices > MODEL_VERTICES_MAX {
+            return false;
+        }
+        self.pixels = pixels;
+        self.vertices = vertices;
+        self.models += 1;
+        true
+    }
 }
 
 impl ModelFrame {
@@ -668,7 +742,8 @@ impl ModelFrame {
             .as_ref()
             .is_some_and(|page| atlas.model_page() == Some(page.index) && page.size == [texels; 2]);
         if !current {
-            let (mut texture, color, indices) = batch.create_render_target_page(device, texels, texels);
+            let (mut texture, color, indices) =
+                batch.create_render_target_page(device, texels, texels);
             let normals = super::batch::surface_page(device, texels, texels);
             texture.surface_normals = Some(normals.clone());
             let depth = device
@@ -751,6 +826,33 @@ impl ModelFrame {
         key
     }
 
+    /// Warm the same cache used by encode during match loading. Bound both
+    /// the number of declarations and the aggregate decoded embedded data
+    /// considered up front. Additional types still upload on demand.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn preload<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &AssetManager,
+        models: impl Iterator<Item = &'a Arc<DeclaredModel>>,
+    ) {
+        let mut budget = PreloadBudget::default();
+        for declared in models {
+            let key = Arc::as_ptr(declared) as usize;
+            if self.models.contains_key(&key) || !budget.admit(&declared.model) {
+                continue;
+            }
+            self.hold(declared);
+            self.layouts
+                .entry(key)
+                .or_insert_with(|| (Layout::of(declared), PoseCache::default()));
+            let gpu = self.gpu.get_or_insert_with(|| Gpu::new(device, queue));
+            let uploaded = GpuModel::upload(device, queue, gpu, declared, Some(assets));
+            self.models.insert(key, uploaded);
+        }
+    }
+
     /// This frame's image of `pose`, placing it on the page the first time
     /// the frame asks for it. None when the frame has no page, the pose draws
     /// nothing, or the page is full (the next frame's page is bigger).
@@ -784,10 +886,10 @@ impl ModelFrame {
         if let Some(image) = self.keys.get(&key) {
             return Some(*image);
         }
-        let layout = self
+        let (layout, cache) = self
             .layouts
             .entry(model)
-            .or_insert_with(|| Layout::of(&pose.model));
+            .or_insert_with(|| (Layout::of(&pose.model), PoseCache::default()));
         let mut extents = Extents::new();
         let mut draws = Vec::new();
         for (matrix, part, frame) in layout.drawn(nodes, pose.gun) {
@@ -806,7 +908,7 @@ impl ModelFrame {
             if !posed && let Some(bounds) = part.bounds {
                 extents.add(to_camera, bounds);
             }
-            for (node, world) in part.posed(&pose.model.model, frame) {
+            for (node, world) in part.posed(&pose.model.model, frame, cache) {
                 if posed && let Some(local) = node.local {
                     extents.add(to_camera * world, local);
                 }
@@ -843,13 +945,13 @@ impl ModelFrame {
         if let Some(image) = self.keys.get(&key) {
             return Some(*image);
         }
-        let layout = self
+        let (layout, cache) = self
             .layouts
             .entry(model)
-            .or_insert_with(|| Layout::of(&shadow.model));
+            .or_insert_with(|| (Layout::of(&shadow.model), PoseCache::default()));
         let (part, frame) = layout.shadow_of(shadow.nodes)?;
         let nodes: Vec<(usize, Mat4, Option<ModelBounds>)> = part
-            .posed(&shadow.model.model, frame)
+            .posed(&shadow.model.model, frame, cache)
             .map(|(node, world)| (node.node, layout.to_voxels * world, node.local))
             .collect();
         // The bottom face: the lowest voxel z of the nodes' boxes.
@@ -1124,6 +1226,7 @@ fn record_page_pass(
         multiview_mask: None,
     });
     let mut bound: Option<bool> = None;
+    let mut geometry = None;
     for (offset, key, primitive, [x, y, width, height], shadow) in draws {
         let Some(model) = models.get(&key) else {
             continue;
@@ -1142,9 +1245,12 @@ fn record_page_pass(
         if !shadow {
             pass.set_bind_group(1, &model.materials[primitive.material].bind_group, &[]);
         }
-        pass.set_vertex_buffer(0, primitive.vertices.slice(..));
-        pass.set_index_buffer(primitive.indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..primitive.count, 0, 0..1);
+        if geometry != Some(key) {
+            pass.set_vertex_buffer(0, model.vertices.slice(..));
+            pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+            geometry = Some(key);
+        }
+        pass.draw_indexed(primitive.indices.clone(), 0, 0..1);
     }
 }
 
@@ -1589,69 +1695,6 @@ fn rgba_texture(
         .create_view(&Default::default())
 }
 
-/// `rgba` (`width` x `height`) followed by each smaller mip level down to
-/// 1 x 1, and the level count. A level's texel is the mean of the up to four
-/// texels it covers in the level above, colour weighted by alpha.
-fn mip_chain(width: u32, height: u32, rgba: &[u8], srgb: bool) -> (Vec<u8>, u32) {
-    let to_linear = |byte: u8| {
-        if srgb {
-            srgb_to_linear(byte)
-        } else {
-            f32::from(byte) / 255.0
-        }
-    };
-    let to_byte = |value: f32| {
-        let value = value.clamp(0.0, 1.0);
-        let encoded = if !srgb {
-            value
-        } else if value <= 0.003_130_8 {
-            value * 12.92
-        } else {
-            1.055 * value.powf(1.0 / 2.4) - 0.055
-        };
-        (encoded * 255.0).round() as u8
-    };
-    let mut chain = rgba.to_vec();
-    let mut level: Vec<u8> = rgba.to_vec();
-    let (mut w, mut h) = (width.max(1), height.max(1));
-    let mut levels = 1;
-    while w > 1 || h > 1 {
-        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut next = vec![0u8; (nw * nh * 4) as usize];
-        for y in 0..nh {
-            for x in 0..nw {
-                let mut sum = [0f32; 3];
-                let mut alpha = 0f32;
-                let mut count = 0f32;
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let (sx, sy) = ((x * 2 + dx).min(w - 1), (y * 2 + dy).min(h - 1));
-                    let at = ((sy * w + sx) * 4) as usize;
-                    let a = f32::from(level[at + 3]) / 255.0;
-                    for (c, total) in sum.iter_mut().enumerate() {
-                        *total += to_linear(level[at + c]) * a;
-                    }
-                    alpha += a;
-                    count += 1.0;
-                }
-                let at = ((y * nw + x) * 4) as usize;
-                for (c, total) in sum.iter().enumerate() {
-                    next[at + c] = if alpha > 0.0 {
-                        to_byte(total / alpha)
-                    } else {
-                        0
-                    };
-                }
-                next[at + 3] = (alpha / count * 255.0).round() as u8;
-            }
-        }
-        chain.extend_from_slice(&next);
-        level = next;
-        (w, h) = (nw, nh);
-        levels += 1;
-    }
-    (chain, levels)
-}
-
 /// One material's values and textures.
 struct GpuMaterial {
     base_color: [f32; 4],
@@ -1664,15 +1707,16 @@ struct GpuMaterial {
 }
 
 struct GpuPrimitive {
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
-    count: u32,
+    indices: std::ops::Range<u32>,
     /// An index into [`GpuModel::materials`]; the last is the default.
     material: usize,
 }
 
 /// A model's meshes and textures on the GPU, uploaded on its first draw.
 struct GpuModel {
+    // One buffer pair per model, including models with many small primitives.
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
     primitives: Vec<GpuPrimitive>,
     /// Each mesh's primitives, as indices into `primitives`.
     meshes: Vec<Vec<usize>>,
@@ -1725,55 +1769,26 @@ impl GpuModel {
             .unwrap_or_else(|| gpu.black.clone());
         // Normal maps hold vectors, not colours: read linear.
         let normals_sidecar = sidecar("normals.png", wgpu::TextureFormat::Rgba8Unorm);
-        let images: Vec<wgpu::TextureView> = model
-            .images
-            .iter()
-            .enumerate()
-            .map(|(index, image)| {
+        // Upload each requested image/format pair just once. A normal map
+        // alone needs no colour copy, and sidecars can override embedded maps.
+        let mut textures = HashMap::new();
+        let mut image = |texture: Option<TextureRef>, format: wgpu::TextureFormat| {
+            let index = texture?.image;
+            let source = model.images.get(index)?;
+            let view = textures.entry((index, format)).or_insert_with(|| {
                 rgba_texture(
                     device,
                     queue,
                     &format!("{} image {index}", declared.decl.file),
-                    image.width,
-                    image.height,
-                    &image.rgba,
-                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    source.width,
+                    source.height,
+                    &source.rgba,
+                    format,
                 )
-            })
-            .collect();
-        let image = |texture: Option<TextureRef>| {
-            texture
-                .and_then(|texture| images.get(texture.image))
-                .cloned()
+            });
+            Some(view.clone())
         };
-        // The images materials name as normal textures, again in a linear
-        // format, each once.
-        let mut linear: HashMap<usize, wgpu::TextureView> = HashMap::new();
-        if normals_sidecar.is_none() {
-            for texture in model.materials.iter().filter_map(|m| m.normal_texture) {
-                let Some(source) = model.images.get(texture.image) else {
-                    continue;
-                };
-                linear.entry(texture.image).or_insert_with(|| {
-                    rgba_texture(
-                        device,
-                        queue,
-                        &format!("{} normals {}", declared.decl.file, texture.image),
-                        source.width,
-                        source.height,
-                        &source.rgba,
-                        wgpu::TextureFormat::Rgba8Unorm,
-                    )
-                });
-            }
-        }
-        let normals = |texture: Option<TextureRef>| {
-            normals_sidecar.clone().or_else(|| {
-                texture
-                    .and_then(|texture| linear.get(&texture.image))
-                    .cloned()
-            })
-        };
+        let srgb = wgpu::TextureFormat::Rgba8UnormSrgb;
         let material = |base: wgpu::TextureView,
                         emissive: wgpu::TextureView,
                         normal: Option<wgpu::TextureView>,
@@ -1824,13 +1839,16 @@ impl GpuModel {
             .map(|source| {
                 let base = base_sidecar
                     .clone()
-                    .or_else(|| image(source.base_color_texture))
+                    .or_else(|| image(source.base_color_texture, srgb))
                     .unwrap_or_else(|| gpu.white.clone());
-                let emissive = image(source.emissive_texture).unwrap_or_else(|| gpu.white.clone());
+                let emissive =
+                    image(source.emissive_texture, srgb).unwrap_or_else(|| gpu.white.clone());
                 material(
                     base,
                     emissive,
-                    normals(source.normal_texture),
+                    normals_sidecar
+                        .clone()
+                        .or_else(|| image(source.normal_texture, wgpu::TextureFormat::Rgba8Unorm)),
                     source.base_color_factor,
                     source.emissive_factor,
                     source.alpha_mode,
@@ -1843,12 +1861,14 @@ impl GpuModel {
         materials.push(material(
             base_sidecar.clone().unwrap_or_else(|| gpu.white.clone()),
             gpu.white.clone(),
-            normals(None),
+            normals_sidecar,
             [1.0; 4],
             [0.0; 3],
             AlphaMode::Opaque,
             0.5,
         ));
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
         let mut primitives = Vec::new();
         let meshes = model
             .meshes
@@ -1858,25 +1878,9 @@ impl GpuModel {
                     .iter()
                     .filter(|primitive| !primitive.indices.is_empty())
                     .map(|primitive| {
-                        let vertices = vertex_data(primitive);
+                        let range = append_geometry(primitive, &mut vertices, &mut indices);
                         primitives.push(GpuPrimitive {
-                            vertices: device.create_buffer_init(
-                                &wgpu::util::BufferInitDescriptor {
-                                    label: Some("Model vertices"),
-                                    contents: &vertices,
-                                    usage: wgpu::BufferUsages::VERTEX,
-                                },
-                            ),
-                            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                label: Some("Model indices"),
-                                contents: &primitive
-                                    .indices
-                                    .iter()
-                                    .flat_map(|index| index.to_le_bytes())
-                                    .collect::<Vec<u8>>(),
-                                usage: wgpu::BufferUsages::INDEX,
-                            }),
-                            count: primitive.indices.len() as u32,
+                            indices: range,
                             material: primitive
                                 .material
                                 .filter(|&material| material < default_material)
@@ -1888,6 +1892,16 @@ impl GpuModel {
             })
             .collect();
         Self {
+            vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Model vertices"),
+                contents: &vertices,
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Model indices"),
+                contents: &indices,
+                usage: wgpu::BufferUsages::INDEX,
+            }),
             primitives,
             meshes,
             materials,
@@ -1897,9 +1911,23 @@ impl GpuModel {
 
 /// A primitive's vertices: position, normal, UV and colour. Missing normals
 /// are the area-weighted sum of the faces' at each vertex.
-fn vertex_data(primitive: &crate::assets::model_file::ModelPrimitive) -> Vec<u8> {
+/// Rebase the indices here so even devices without base-vertex support can
+/// keep both buffers bound. The decoder bounds total vertices and indices.
+fn append_geometry(
+    primitive: &crate::assets::model_file::ModelPrimitive,
+    out: &mut Vec<u8>,
+    indices: &mut Vec<u8>,
+) -> std::ops::Range<u32> {
+    let base = (out.len() / (VERTEX_FLOATS * 4)) as u32;
+    let first = (indices.len() / 4) as u32;
+    for &index in &primitive.indices {
+        indices.extend_from_slice(&(base + index).to_le_bytes());
+    }
     let positions = &primitive.positions;
-    let normals = primitive.normals.clone().unwrap_or_else(|| {
+    let generated;
+    let normals = if let Some(normals) = &primitive.normals {
+        normals
+    } else {
         let mut normals = vec![[0.0_f32; 3]; positions.len()];
         for triangle in primitive.indices.chunks_exact(3) {
             let corner = |k: usize| Vec3::from(positions[triangle[k] as usize]);
@@ -1909,9 +1937,9 @@ fn vertex_data(primitive: &crate::assets::model_file::ModelPrimitive) -> Vec<u8>
                 *normal = (Vec3::from(*normal) + face).to_array();
             }
         }
-        normals
-    });
-    let mut out = Vec::with_capacity(positions.len() * VERTEX_FLOATS * 4);
+        generated = normals;
+        &generated
+    };
     for (index, position) in positions.iter().enumerate() {
         let uv = primitive
             .uvs
@@ -1930,12 +1958,98 @@ fn vertex_data(primitive: &crate::assets::model_file::ModelPrimitive) -> Vec<u8>
             out.extend_from_slice(&value.to_le_bytes());
         }
     }
-    out
+    first..(indices.len() / 4) as u32
 }
 
 #[cfg(all(test, tests_render_a_r))]
 mod tests {
     use super::*;
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn preload_defers_excess_maps_without_consuming_a_slot() {
+        let glb = crate::assets::model_file::test_glb::box_model(1., 1., 1., &[]);
+        let mut model = Model::from_glb(&glb).unwrap();
+        let mut budget = PreloadBudget::default();
+        model.images.push(crate::assets::model_file::ModelImage {
+            width: 4096,
+            height: 4096,
+            rgba: Vec::new(),
+        });
+        assert!(budget.admit(&model));
+        assert!(budget.admit(&model));
+        assert!(!budget.admit(&model));
+        model.images.clear();
+        assert!(budget.admit(&model));
+        assert!(budget.admit(&model));
+        assert!(!budget.admit(&model));
+    }
+
+    #[test]
+    fn packed_primitives_index_their_own_vertices() {
+        let glb = crate::assets::model_file::test_glb::box_model(1., 1., 1., &[]);
+        let model = Model::from_glb(&glb).unwrap();
+        let mut primitive = model.meshes[0].primitives[0].clone();
+        let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+        assert_eq!(
+            append_geometry(&primitive, &mut vertices, &mut indices),
+            0..3
+        );
+        primitive.indices.reverse();
+        primitive.normals = Some(vec![[1., 0., 0.]; 3]);
+        assert_eq!(
+            append_geometry(&primitive, &mut vertices, &mut indices),
+            3..6
+        );
+        assert_eq!(vertices.len(), 6 * VERTEX_FLOATS * 4);
+        let absolute: Vec<_> = indices
+            .chunks_exact(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(absolute, [0, 1, 2, 5, 4, 3]);
+    }
+
+    #[test]
+    fn pose_cache_keeps_zero_and_distinguishes_clips_and_frames() {
+        use crate::assets::model_file::{
+            AnimationChannel, AnimationPath, Interpolation, ModelAnimation,
+        };
+        let glb = crate::assets::model_file::test_glb::box_model(1., 1., 1., &[]);
+        let mut model = Model::from_glb(&glb).unwrap();
+        for x in [1., 5.] {
+            model.animations.push(ModelAnimation {
+                name: None,
+                duration: 1.,
+                channels: vec![AnimationChannel {
+                    node: 0,
+                    path: AnimationPath::Translation,
+                    interpolation: Interpolation::Linear,
+                    times: vec![0., 1.],
+                    values: vec![[x, 0., 0., 0.], [x + 1., 0., 0., 0.]],
+                }],
+            });
+        }
+        let mut cache = PoseCache::default();
+        for (clip, frame, x) in [
+            (0, 0, 1.),
+            (0, 1, 2.),
+            (1, 1, 6.),
+            (0, 0, 1.),
+            (1, 0, 5.),
+            (0, 3, 2.),
+        ] {
+            assert_eq!(cache.sample(&model, clip, frame).unwrap()[0][12], x);
+        }
+        let part = PartLayout {
+            nodes: part_nodes(&model, 0),
+            bounds: None,
+            clip: Some(0),
+        };
+        assert_eq!(
+            part.posed(&model, None, &mut cache).next().unwrap().1,
+            Mat4::IDENTITY
+        );
+    }
 
     #[test]
     fn shp_profile_is_separate_from_building_and_diffuse_lighting() {

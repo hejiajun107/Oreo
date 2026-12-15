@@ -72,6 +72,12 @@ const POOL_ENTRY_PINS: &[(&str, usize, &str)] = &[
         "never looks a cell up: a read-ahead thread touches a mapped file's pages",
     ),
     (
+        "assets/model_file.rs",
+        1,
+        "independent embedded PNG decodes read only their model image slices; \
+         no map or cell lookup, and indexed collection retains source order",
+    ),
+    (
         "map/rmg/build.rs",
         1,
         "never looks a cell up: Fair Starts' candidate maps generate on random-map \

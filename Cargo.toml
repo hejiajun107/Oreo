@@ -217,6 +217,8 @@ image = { version = "0.25", default-features = false, features = ["png", "ico"] 
 rodio = { version = "0.22", default-features = false, features = ["playback"] }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+# Parallel filtering of large GLB texture levels on the existing native worker pool.
+rayon = "1.11"
 # Identify a selected save even through a hard link or symlink.
 same-file = "1.0.6"
 # Stage a replay and its map before publishing the directory.

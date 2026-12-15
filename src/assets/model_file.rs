@@ -290,6 +290,15 @@ pub struct AnimationChannel {
 }
 
 impl AnimationChannel {
+    fn apply(&self, trs: &mut Trs, time: f32) {
+        let value = self.sample(time);
+        match self.path {
+            AnimationPath::Translation => trs.translation = [value[0], value[1], value[2]],
+            AnimationPath::Rotation => trs.rotation = value,
+            AnimationPath::Scale => trs.scale = [value[0], value[1], value[2]],
+        }
+    }
+
     /// The channel's value at `time` seconds, held at the first and last
     /// keys outside their range.
     pub fn sample(&self, time: f32) -> [f32; 4] {
@@ -483,6 +492,36 @@ impl Model {
         world
     }
 
+    /// Evaluate a whole pose in node order. Scan the clip once, then compose
+    /// each child from its parent's finished matrix. Include off-scene roots:
+    /// like world_matrix_at, named parts can be outside the default scene.
+    pub fn animated_world_matrices(&self, clip: usize, time: f32) -> Vec<[f32; 16]> {
+        let mut local: Vec<_> = self.nodes.iter().map(|node| node.transform).collect();
+        if let Some(animation) = self.animations.get(clip) {
+            for channel in &animation.channels {
+                if let Some(NodeTransform::Trs(trs)) = local.get_mut(channel.node) {
+                    channel.apply(trs, time);
+                }
+            }
+        }
+        let identity = Trs::default().matrix();
+        let mut world = vec![identity; self.nodes.len()];
+        // The loader rejects cycles, multiple parents and invalid indices.
+        // A stack keeps even the deepest accepted chain off the call stack.
+        let mut pending: Vec<_> = self
+            .parents
+            .iter()
+            .enumerate()
+            .filter_map(|(i, parent)| parent.is_none().then_some(i))
+            .collect();
+        while let Some(i) = pending.pop() {
+            let parent = self.parents[i].map_or(&identity, |p| &world[p]);
+            world[i] = mul_matrix(parent, &local[i].matrix());
+            pending.extend_from_slice(&self.nodes[i].children);
+        }
+        world
+    }
+
     /// The rest-pose bounds of `node`'s meshes and its descendants' in model
     /// space, leaving out descendants that are other parts (a turret under the
     /// body) and their subtrees. `None` when they hold no vertex.
@@ -581,12 +620,7 @@ impl Model {
         };
         let animation = self.animations.get(animation)?;
         for channel in animation.channels.iter().filter(|c| c.node == node) {
-            let value = channel.sample(time);
-            match channel.path {
-                AnimationPath::Translation => trs.translation = [value[0], value[1], value[2]],
-                AnimationPath::Rotation => trs.rotation = value,
-                AnimationPath::Scale => trs.scale = [value[0], value[1], value[2]],
-            }
+            channel.apply(&mut trs, time);
         }
         Some(trs)
     }
@@ -868,7 +902,8 @@ fn component_size(component_type: u32) -> Result<usize, ModelError> {
 
 fn read_images(doc: &Doc, reader: &Reader<'_>) -> Result<Vec<ModelImage>, ModelError> {
     let mut pixels_total: u64 = 0;
-    let mut images = Vec::with_capacity(doc.images.len());
+    // Bound the aggregate decoded size before starting any workers.
+    let mut sources = Vec::with_capacity(doc.images.len());
     for image in &doc.images {
         if image.mime_type.as_deref() == Some("image/ktx2") {
             return Err(ModelError::Basisu);
@@ -903,19 +938,30 @@ fn read_images(doc: &Doc, reader: &Reader<'_>) -> Result<Vec<ModelImage>, ModelE
                 max: MODEL_IMAGE_PIXELS_MAX,
             });
         }
+        sources.push(bytes);
+    }
+    fn decode(bytes: &[u8]) -> Result<ModelImage, ModelError> {
         let decoded = PictureFrames::decode(bytes)?;
         let rgba = decoded
             .frames
             .into_iter()
             .next()
             .ok_or(PictureError::NoFrames)?;
-        images.push(ModelImage {
+        Ok(ModelImage {
             width: decoded.width,
             height: decoded.height,
             rgba,
-        });
+        })
     }
-    Ok(images)
+    // Decode independent large embedded maps during admission. Indexed
+    // collection preserves texture indices and file-order error reporting.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    if sources.len() > 1 && pixels_total >= 1 << 20 {
+        use rayon::prelude::*;
+        let decoded: Vec<_> = sources.into_par_iter().map(decode).collect();
+        return decoded.into_iter().collect();
+    }
+    sources.into_iter().map(decode).collect()
 }
 
 fn read_materials(doc: &Doc, image_count: usize) -> Result<Vec<ModelMaterial>, ModelError> {
@@ -1512,6 +1558,79 @@ mod tests {
                 max: [2.0, 3.0, 2.0],
             })
         );
+    }
+
+    #[test]
+    fn large_embedded_maps_keep_file_order_and_obey_total_pixel_budget() {
+        let mut bin = Vec::new();
+        let mut views = Vec::new();
+        for value in [201u8, 17] {
+            let offset = bin.len();
+            {
+                let mut encoder = png::Encoder::new(&mut bin, 1024, 512);
+                encoder.set_color(png::ColorType::Grayscale);
+                let mut writer = encoder.write_header().unwrap();
+                writer.write_image_data(&vec![value; 1024 * 512]).unwrap();
+            }
+            views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":bin.len()-offset}));
+        }
+        let mut doc: Doc = serde_json::from_value(json!({
+            "asset":{"version":"2.0"},
+            "buffers":[{"byteLength":bin.len()}],
+            "bufferViews":views,
+            "images":[{"bufferView":0},{"bufferView":1}]
+        }))
+        .unwrap();
+        let images = read_images(&doc, &Reader::new(&doc, &bin).unwrap()).unwrap();
+        assert_eq!(&images[0].rgba[..4], &[201, 201, 201, 255]);
+        assert_eq!(&images[1].rgba[..4], &[17, 17, 17, 255]);
+        doc.images = serde_json::from_value(json!(vec![json!({"bufferView":0}); 65])).unwrap();
+        assert!(matches!(
+            read_images(&doc, &Reader::new(&doc, &bin).unwrap()),
+            Err(ModelError::TooLarge {
+                what: "image pixels",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn whole_pose_matches_individual_chains_including_hidden_roots() {
+        let mut builder = GlbBuilder::default();
+        let times = builder.floats(&[0.0, 2.0], "SCALAR", 1);
+        let xyz = builder.floats(&[1., 2., 3., 4., 5., 6.], "VEC3", 3);
+        let rotations = builder.floats(&[0., 0., 0., 1., 0., 1., 0., 0.], "VEC4", 4);
+        let glb = builder.build(json!({
+            "scenes": [{"nodes":[3]}],
+            "nodes":[
+                {"translation":[2,1,0]},
+                {"matrix":[1,0,0,0, 0,1,0,0, 0,0,1,0, 3,4,5,1], "children":[0,2]},
+                {"scale":[2,1,1]},
+                {"children":[1]},
+                {"translation":[1,2,3]}
+            ],
+            "animations":[{
+                "channels":[
+                    {"sampler":0,"target":{"node":3,"path":"translation"}},
+                    {"sampler":1,"target":{"node":3,"path":"rotation"}},
+                    {"sampler":2,"target":{"node":2,"path":"scale"}},
+                    {"sampler":0,"target":{"node":1,"path":"translation"}},
+                    {"sampler":0,"target":{"node":4,"path":"scale"}}
+                ],
+                "samplers":[
+                    {"input":times,"output":xyz},
+                    {"input":times,"output":rotations},
+                    {"input":times,"output":xyz,"interpolation":"STEP"}
+                ]
+            }]
+        }));
+        let model = Model::from_glb(&glb).unwrap();
+        for time in [-1., 0., 0.5, 1., 2., 3.] {
+            let world = model.animated_world_matrices(0, time);
+            for (node, matrix) in world.iter().enumerate() {
+                assert_eq!(*matrix, model.world_matrix_at(node, Some((0, time))));
+            }
+        }
     }
 
     #[test]

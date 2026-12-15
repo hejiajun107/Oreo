@@ -452,10 +452,12 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::rules::ruleset::RuleSet;
-    const ALL: &str = include_str!("../../wasm-ext/kratos/fixtures/catalog.ini");
+    fn catalog_ini() -> &'static str {
+        crate::test_fixture::text("wasm-ext/kratos/fixtures/catalog.ini")
+    }
     #[test]
     fn kratos_wasm_catalog_covers_all_registered_effectors() {
-        let ini = IniFile::from_str(ALL);
+        let ini = IniFile::from_str(catalog_ini());
         let rules = RuleSet::from_ini(&ini).unwrap();
         assert!(rules.kratos());
         let c = &rules.kratos_ae;
@@ -470,9 +472,11 @@ mod tests {
     }
     #[test]
     fn kratos_wasm_is_opt_in_and_respects_master_switch() {
-        let ini = IniFile::from_str(&ALL.replace("KratosWasm=yes", ""));
+        let ini = IniFile::from_str(&catalog_ini().replace("KratosWasm=yes", ""));
         assert!(Catalog::read(&ini, &[], &[]).definitions.is_empty());
-        let ini = IniFile::from_str(&ALL.replace("KratosWasm=yes", "Kratos=no\nKratosWasm=yes"));
+        let ini = IniFile::from_str(
+            &catalog_ini().replace("KratosWasm=yes", "Kratos=no\nKratosWasm=yes"),
+        );
         assert!(!RuleSet::from_ini(&ini).unwrap().kratos());
     }
     #[test]

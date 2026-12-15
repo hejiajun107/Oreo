@@ -153,19 +153,19 @@ impl Scene {
         let runtime = &mut self.world.runtime;
         let rules = &runtime.resources.rules;
         let sim = &mut runtime.simulation;
-        let to = Subject::read(sim, rules, id).unwrap();
+        let to = Subject::read(sim.kratos_inputs(), rules, id).unwrap();
         let g = Grant::direct(from, sim.entities().get(from).unwrap().owner());
-        let mut m = std::mem::take(&mut sim.ext_modules.kratos);
+        let mut m = std::mem::take(sim.ext_modules.kratos_mut());
         let index = rules
             .kratos_ae
             .id(&ae.to_ascii_uppercase())
             .expect("registered test definition");
-        let ok = m.grant(sim, rules, to, index, g);
-        sim.ext_modules.kratos = m;
+        let ok = m.grant(sim.kratos_inputs(), rules, to, index, g);
+        *sim.ext_modules.kratos_mut() = m;
         ok
     }
     fn holder(&self, id: u64) -> &Holder {
-        &self.sim().ext_modules.kratos.holders[&id]
+        &self.sim().ext_modules.kratos().holders[&id]
     }
     fn damage(&mut self, id: u64, source: u64, value: i64, wh: &str) {
         let runtime = &mut self.world.runtime;
@@ -244,7 +244,7 @@ Mark.Names=Cycle\n",
     assert_eq!(e.effect_speed_multiplier(), 0.8);
     assert_eq!(e.module_range_terms(), Some((1.0, 256)));
     assert!(e.effect_cloakable() && e.module_weapons_disabled() && e.kratos_deselected());
-    assert_eq!(e.kratos_tint(), Some((0xff4020, ONE, false)));
+    assert_eq!(e.kratos_tint(), Some((0xff4020, ONE, None)));
     assert_eq!(e.kratos_scale(), Some([12500, ONE, ONE]));
     assert!(t.holder(id).marks.contains(&"KLIGHT".to_string()));
     t.tick(4);
@@ -435,7 +435,7 @@ DestroySelf.Peaceful=yes\n",
     assert_eq!(
         t.sim()
             .ext_modules
-            .kratos
+            .kratos()
             .holders
             .iter()
             .filter(|(id, h)| h.depth == 1
@@ -552,14 +552,28 @@ AttachEffectTypes=KDenied\n",
     let entity = t.entity(a);
     assert!(entity.kratos_deselected() && entity.kratos_unpickable());
     assert!(!t.sim().object_is_selectable(a, t.rules()));
-    assert_eq!(entity.kratos_tint(), Some((0x326496, ONE, false)));
+    assert_eq!(entity.kratos_tint(), Some((0x326496, ONE, None)));
     assert_eq!(entity.ammo().unwrap().current(), 3);
     assert_eq!(entity.kratos_info(), Some(3));
     assert!(listed(&t.holder(a).marks, "LOADED"));
     t.shoot(a, b);
     t.damage(b, a, 15, "AP");
     let rt = &mut t.world.runtime;
-    rt.simulation.kratos_deploy(&rt.resources.rules, a, a, true);
+    rt.simulation.ext_modules.kratos_mut().kratos_deploy(
+        crate::sim::kratos::Inputs::new(
+            &rt.simulation.substrate,
+            &rt.simulation.interner,
+            &rt.simulation.houses,
+            &rt.simulation.house_alliances,
+            &rt.simulation.projectiles,
+            &rt.simulation.power_states,
+            rt.simulation.session.binary_frame(),
+        ),
+        &rt.resources.rules,
+        a,
+        a,
+        true,
+    );
     t.grant(a, a, "KDenied");
     t.phase();
     assert!(listed(&t.holder(b).marks, "IMPACTED"));
@@ -687,7 +701,7 @@ AntiMissile.OneShotOneKill=yes\n",
     assert!(
         t.sim()
             .ext_modules
-            .kratos
+            .kratos()
             .deflected_until
             .contains_key(&incoming)
     );
@@ -700,7 +714,7 @@ AntiMissile.OneShotOneKill=yes\n",
     assert!(
         !t.sim()
             .ext_modules
-            .kratos
+            .kratos()
             .deflected_until
             .contains_key(&incoming)
     );
@@ -793,7 +807,7 @@ Host.TriggeredTimes=1\n",
     let live_spawns = t
         .sim()
         .ext_modules
-        .kratos
+        .kratos()
         .holders
         .iter()
         .filter(|(id, h)| {
@@ -830,16 +844,16 @@ Revenge.DamageEnemyPercent=50%\n",
     t.damage(a, b, 60, "AP");
     t.phase();
     assert!(t.entity(b).health.current() < hp);
-    assert!(t.sim().ext_modules.kratos.commands.is_empty());
+    assert!(t.sim().ext_modules.kratos().commands.is_empty());
     let start = t.pose(a);
     t.grant(a, b, "KLaunch");
     t.phase();
-    assert!(t.sim().ext_modules.kratos.flights.contains_key(&a));
+    assert!(t.sim().ext_modules.kratos().flights.contains_key(&a));
     t.tick(4);
     assert!(t.pose(a)[2] > start[2]);
     t.tick(7);
     assert_eq!(t.pose(a)[2], start[2]);
-    assert!(!t.sim().ext_modules.kratos.flights.contains_key(&a));
+    assert!(!t.sim().ext_modules.kratos().flights.contains_key(&a));
 }
 
 #[test]
@@ -879,7 +893,7 @@ GiftBox.Remove=no\n",
     assert!(
         t.sim()
             .ext_modules
-            .kratos
+            .kratos()
             .commands
             .iter()
             .any(|c| c.operation == op::ANIM)
@@ -973,7 +987,7 @@ FireSuperWeapon.InitDelay=20\n",
     t.phase();
     t.shoot(t.a, t.b);
     t.phase();
-    let before = &t.sim().ext_modules.kratos;
+    let before = t.sim().ext_modules.kratos();
     assert!(!before.commands.is_empty());
     assert_eq!(t.holder(t.a).counters["HP"], t.entity(t.a).health.current());
     let data = GameSnapshot::save(t.sim(), 0, 0, "current AE match", 0);
@@ -981,7 +995,7 @@ FireSuperWeapon.InitDelay=20\n",
         .unwrap()
         .restore_references_for_test()
         .unwrap();
-    assert_eq!(restored.ext_modules.kratos.checksum(), before.checksum());
+    assert_eq!(restored.ext_modules.kratos().checksum(), before.checksum());
     assert_eq!(
         restored
             .entities()
@@ -1044,7 +1058,12 @@ DamageSelf.IgnoreArmor=no\n",
 fn kratos_wasm_real_without_lua_movement_and_crush_level() {
     use crate::sim::movement::bump_crush::{CrushCapability, CrushTarget, can_crush_with_effects};
     let Some(mut t) = patched_with_lua(
-        "[KBindings]\nAttachEffectTypes=KDozer,KResist,KVector
+        "[KBindings]\nAttachEffectTypes=KDozer,KResist,KVector,KSourceColor,KLocalColor
+[KSourceColor]
+Paintball.IsHouseColor=yes
+[KLocalColor]
+ReceiverOwn=yes
+Paintball.IsHouseColor=yes
 [KDozer]
 Status.CrushLevel=1
 [KResist]
@@ -1076,7 +1095,16 @@ Vector.TriggeredTimes=1\n",
     };
     assert!(!crush(&t, false, false));
     assert!(t.grant(a, a, "KDozer"));
+    assert!(t.grant(a, b, "KSourceColor"));
+    assert!(t.grant(b, a, "KLocalColor"));
     t.phase();
+    assert_ne!(t.entity(a).owner(), t.entity(b).owner());
+    for id in [a, b] {
+        assert_eq!(
+            t.entity(id).kratos_tint().unwrap().2,
+            Some(t.entity(b).owner())
+        );
+    }
     assert!(crush(&t, false, false));
     assert!(!crush(&t, true, false));
     assert!(!crush(&t, false, true));
@@ -1131,7 +1159,7 @@ Transform.Type=MTNK\n",
         depth: 0,
         age: 0,
     };
-    let m = &mut t.world.runtime.simulation.ext_modules.kratos;
+    let m = t.world.runtime.simulation.ext_modules.kratos_mut();
     m.commands.resize(MAX_PENDING, pending);
     for id in [a, b] {
         m.holders.get_mut(&id).unwrap().effects[0].discard = true;
@@ -1154,8 +1182,8 @@ Transform.Type=MTNK\n",
             .get(stand)
             .is_none_or(|v| !v.is_alive() || v.in_limbo())
     );
-    assert!(t.sim().ext_modules.kratos.releases.is_empty());
-    assert_eq!(t.sim().ext_modules.kratos.commands.len(), MAX_PENDING);
+    assert!(t.sim().ext_modules.kratos().releases.is_empty());
+    assert_eq!(t.sim().ext_modules.kratos().commands.len(), MAX_PENDING);
     t.tick(2);
     assert!(t.sim().substrate.anims.get(anim).is_none());
 }
@@ -1211,7 +1239,7 @@ fn kratos_wasm_real_deployment_changes_receiver_without_external_modules() {
     let yard = *t
         .sim()
         .ext_modules
-        .kratos
+        .kratos()
         .holders
         .iter()
         .find(|(_, h)| listed(&h.marks, "YARD"))
@@ -1233,7 +1261,7 @@ fn kratos_wasm_real_deployment_changes_receiver_without_external_modules() {
     let truck = *t
         .sim()
         .ext_modules
-        .kratos
+        .kratos()
         .holders
         .iter()
         .find(|(_, h)| listed(&h.marks, "TRUCK"))
@@ -1245,10 +1273,11 @@ fn kratos_wasm_real_deployment_changes_receiver_without_external_modules() {
 
 #[test]
 fn kratos_wasm_real_weighted_spawning_and_override() {
-    assert_eq!(weighted(2, &[0, 0], 1), None);
+    let mut guest = Guest::default();
+    assert_eq!(weighted(&mut guest, 2, &[0, 0], 1), None);
     let mut weights = [0; 64];
     weights[60] = i32::MAX;
-    assert_eq!(weighted(64, &weights, u32::MAX), Some(60));
+    assert_eq!(weighted(&mut guest, 64, &weights, u32::MAX), Some(60));
     let Some(mut t) = patched_with_lua(
         "[KBindings]\nAttachEffectTypes=KGifts,KSelect,KSameCell
 [KSameCell]
@@ -1299,7 +1328,7 @@ OverrideWeapon.Index=0\n",
     let children = |t: &Scene| {
         t.sim()
             .ext_modules
-            .kratos
+            .kratos()
             .holders
             .iter()
             .filter_map(|(&id, h)| (h.depth > 0).then_some(id))

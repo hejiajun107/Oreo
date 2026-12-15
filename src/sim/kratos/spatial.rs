@@ -176,7 +176,8 @@ impl Apply<'_, '_> {
                 let dest = if v[0] != 0 {
                     Some(shifted(c.cell, v[1], v[2]))
                 } else {
-                    nav.or(c.target).and_then(|t| cell_of(self.sim, t))
+                    nav.or(c.target)
+                        .and_then(|t| cell_of(self.sim.entities(), t))
                 };
                 let Some(dest) = dest else { return };
                 let mut dest = shifted(dest, v[4], v[5]);
@@ -207,8 +208,8 @@ impl Apply<'_, '_> {
                 ) {
                     return;
                 }
-                let origin =
-                    cell_of(self.sim, TargetKind::Entity(c.source)).filter(|&cell| cell != c.cell);
+                let origin = cell_of(self.sim.entities(), TargetKind::Entity(c.source))
+                    .filter(|&cell| cell != c.cell);
                 let range = v[0].clamp(0, 8192);
                 let frames = (range / 32).clamp(4, 96);
                 let (aim, amount) = match origin {
@@ -216,7 +217,7 @@ impl Apply<'_, '_> {
                     _ => (shifted(c.cell, 512, 0), range),
                 };
                 if self.push(c, c.id, aim, amount, frames) {
-                    self.sim.ext_modules.kratos.flights.insert(
+                    self.sim.ext_modules.kratos_mut().flights.insert(
                         c.id,
                         Flight {
                             start: self.sim.session.binary_frame(),
@@ -229,7 +230,7 @@ impl Apply<'_, '_> {
             op::MOVE => {
                 let (dx, dy) = (v[0], v[1]);
                 let to = if v[4] != 0 {
-                    c.target.and_then(|t| cell_of(self.sim, t))
+                    c.target.and_then(|t| cell_of(self.sim.entities(), t))
                 } else {
                     let largest = dx.saturating_abs().max(dy.saturating_abs()).max(1);
                     let dir = |d: i32| (d as i64 * 2048 / largest as i64) as i32;
@@ -272,17 +273,20 @@ impl Apply<'_, '_> {
             if !inside(d, e.range) {
                 continue;
             }
-            let Some(unit) = Subject::read(self.sim, self.rules, id) else {
+            let Some(unit) = Subject::read(self.sim.kratos_inputs(), self.rules, id) else {
                 continue;
             };
             let marks = self
                 .sim
                 .ext_modules
-                .kratos
+                .kratos()
                 .holders
                 .get(&id)
                 .map_or(&[][..], |h| h.marks.as_slice());
-            if !e.filter.accepts(self.sim, unit, c.owner, marks) {
+            if !e
+                .filter
+                .accepts(self.sim.kratos_inputs(), unit, c.owner, marks)
+            {
                 continue;
             }
             if e.kind == ATTACK_BEACON
@@ -316,7 +320,7 @@ impl Apply<'_, '_> {
                 ..Packet::default()
             };
             p.args[..3].copy_from_slice(&[e.range[0], e.range[1], limit]);
-            if decide(p).op != op::APPLY {
+            if self.sim.ext_modules.kratos_mut().guest.decide(p).op != op::APPLY {
                 break;
             }
             match c.operation {
@@ -359,7 +363,7 @@ impl Apply<'_, '_> {
                 && self
                     .sim
                     .ext_modules
-                    .kratos
+                    .kratos()
                     .deflected_until
                     .get(&id)
                     .is_some_and(|&until| until > frame)
@@ -372,17 +376,20 @@ impl Apply<'_, '_> {
                 continue;
             }
             if !direct {
-                let Some(subject) = Subject::read(self.sim, self.rules, id) else {
+                let Some(subject) = Subject::read(self.sim.kratos_inputs(), self.rules, id) else {
                     continue;
                 };
                 let marks = self
                     .sim
                     .ext_modules
-                    .kratos
+                    .kratos()
                     .holders
                     .get(&id)
                     .map_or(&[][..], |h| h.marks.as_slice());
-                if !e.filter.accepts(self.sim, subject, c.owner, marks) {
+                if !e
+                    .filter
+                    .accepts(self.sim.kratos_inputs(), subject, c.owner, marks)
+                {
                     continue;
                 }
             }
@@ -477,7 +484,7 @@ impl Apply<'_, '_> {
                     if c.operation == op::DEFLECT && c.values[1] > 0 {
                         self.sim
                             .ext_modules
-                            .kratos
+                            .kratos_mut()
                             .deflected_until
                             .insert(id, frame.saturating_add(c.values[1] as u32));
                     }

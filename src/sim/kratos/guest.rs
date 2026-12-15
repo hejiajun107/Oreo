@@ -3,7 +3,6 @@
 //! The pinned guest has no imports (test.mjs checks this), no static mutable
 //! state and no private PRNG. Game state, including cooldowns, is in the sim.
 use crate::rules::kratos_ae::abi::{ABI, Packet};
-use std::cell::RefCell;
 use vera20k_wasm_ext::{
     ActionParams, FindPage, Invalid, Limits, Query, SimHost, SimModule, Status,
     decide::{DECIDE_BUDGET, DecideRecord, ResultArea},
@@ -11,71 +10,85 @@ use vera20k_wasm_ext::{
 };
 const CODE: &[u8] = include_bytes!("../../../wasm-ext/kratos/kratos.wasm");
 
-thread_local! {
-    // The module has no effects across calls. Reusing its compilation on the
-    // simulation thread avoids a compilation per entity, match or snapshot.
-    static GUEST:RefCell<Result<SimModule,String>>=RefCell::new(
-        SimModule::load(CODE,Limits::MAP).map_err(|e|e.to_string()));
+// The host never imports mutable state into this module. Only a match may
+// reuse its compiled instance, scratch space and recent exact decisions.
+// These are reproducible caches: a clone or restored match starts cold.
+#[derive(Default)]
+pub(super) struct Guest(Option<Box<Compiled>>);
+impl Clone for Guest {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
-
-// Only memoize import-free decisions with exactly equal packets. One slot
-// per common operation bounds memory even with thousands of distinct effects.
-// No rule ID, entity ID, timer or RNG cursor is ever cached by reference.
-type Cached = Option<(Packet, Packet)>;
-thread_local! {
-    static RECENT:RefCell<[Cached;7]>=const {RefCell::new([const {None};7])};
+impl std::fmt::Debug for Guest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KratosGuest")
+    }
 }
-
-pub(super) fn decide(packet: Packet) -> Packet {
-    use crate::rules::kratos_ae::abi::{event as ev, kind::*};
-    let slot = match (packet.kind, packet.event) {
-        (MANAGER, ev::LIFE) => 0,
-        (CRATE_BUFF, ev::TICK) => 1,
-        (IMMUNE, ev::TICK) => 2,
-        (MARK, ev::TICK) => 3,
-        (DESELECT, ev::TICK) => 4,
-        (FREEZE, ev::TICK) => 5,
-        (PAINTBALL, ev::TICK) => 6,
-        _ => return invoke(packet),
-    };
-    RECENT.with(|recent| {
-        let mut cache = recent.borrow_mut();
-        if let Some((key, result)) = &cache[slot]
+impl std::hash::Hash for Guest {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+struct Compiled {
+    vm: Result<SimModule, String>,
+    area: ResultArea,
+    recent: [Option<(Packet, Packet)>; 7],
+}
+impl Guest {
+    fn compiled(&mut self) -> &mut Compiled {
+        self.0.get_or_insert_with(|| {
+            Box::new(Compiled {
+                vm: SimModule::load(CODE, Limits::MAP).map_err(|e| e.to_string()),
+                area: ResultArea {
+                    cap: Packet::SIZE,
+                    bytes: vec![0; Packet::SIZE],
+                },
+                recent: Default::default(),
+            })
+        })
+    }
+    pub(super) fn decide(&mut self, packet: Packet) -> Packet {
+        use crate::rules::kratos_ae::abi::{event as ev, kind::*};
+        let vm = self.compiled();
+        let slot = match (packet.kind, packet.event) {
+            (MANAGER, ev::LIFE) => 0,
+            (CRATE_BUFF, ev::TICK) => 1,
+            (IMMUNE, ev::TICK) => 2,
+            (MARK, ev::TICK) => 3,
+            (DESELECT, ev::TICK) => 4,
+            (FREEZE, ev::TICK) => 5,
+            (PAINTBALL, ev::TICK) => 6,
+            _ => return vm.invoke(packet),
+        };
+        if let Some((key, result)) = &vm.recent[slot]
             && key == &packet
         {
             return result.clone();
         }
-        let result = invoke(packet.clone());
+        let result = vm.invoke(packet.clone());
         if result.op != 0 {
-            cache[slot] = Some((packet, result.clone()));
+            vm.recent[slot] = Some((packet, result.clone()));
         }
         result
-    })
+    }
 }
-
-fn invoke(mut packet: Packet) -> Packet {
-    GUEST.with(|guest| {
-        let mut vm = guest.borrow_mut();
+impl Compiled {
+    fn invoke(&mut self, mut packet: Packet) -> Packet {
         let record = DecideRecord {
             event: EventRecord::empty(packet.event),
             native: ABI,
             previous: 0,
         };
-        let mut area = ResultArea {
-            cap: Packet::SIZE,
-            bytes: vec![0; Packet::SIZE],
-        };
-        packet.encode(&mut area.bytes);
-        let result = vm.as_mut().map_err(|e| e.clone()).and_then(|module| {
+        self.area.bytes.resize(Packet::SIZE, 0);
+        packet.encode(&mut self.area.bytes);
+        let result = self.vm.as_mut().map_err(|e| e.clone()).and_then(|module| {
             module
-                .decide(&record, &mut area, DECIDE_BUDGET, &mut NoImports)
+                .decide(&record, &mut self.area, DECIDE_BUDGET, &mut NoImports)
                 .map_err(|e| format!("{e:?}"))
         });
         match result {
-            Ok((Some(ABI), _)) => Packet::decode(&area.bytes).unwrap_or_default(),
+            Ok((Some(ABI), _)) => Packet::decode(&self.area.bytes).unwrap_or_default(),
             other => {
-                // The binary is part of the multiplayer build, not arbitrary
-                // map input. Never fall through to an unmetered host port.
+                // Do not run an unmetered host fallback on a guest error.
                 #[cfg(test)]
                 eprintln!("Kratos WASM decision failed: {other:?}");
                 log::error!("Kratos WASM decision failed: {other:?}");
@@ -83,7 +96,7 @@ fn invoke(mut packet: Packet) -> Packet {
                 packet
             }
         }
-    })
+    }
 }
 
 struct NoImports;
@@ -136,6 +149,7 @@ mod tests {
     use crate::rules::kratos_ae::abi::{ONE, event, fact, kind, op};
     #[test]
     fn kratos_wasm_cache_never_reuses_a_different_packet() {
+        let mut guest = Guest::default();
         for k in [
             kind::CRATE_BUFF,
             kind::IMMUNE,
@@ -160,10 +174,10 @@ mod tests {
             p.args[1] = ONE;
             for n in [40, 40, 10, 40, 0, 0] {
                 p.args[0] = n;
-                let actual = decide(p.clone());
-                assert_eq!(actual, invoke(p.clone()));
+                let actual = guest.decide(p.clone());
+                assert_eq!(actual, guest.compiled().invoke(p.clone()));
                 if k != kind::MANAGER {
-                    let variant = invoke(Packet {
+                    let variant = guest.compiled().invoke(Packet {
                         age: 7,
                         used: 6,
                         limit: 1,
@@ -180,6 +194,7 @@ mod tests {
     }
     #[test]
     fn kratos_wasm_real_sandbox_reduces_only_incoming_damage() {
+        let mut guest = Guest::default();
         let p = Packet {
             kind: kind::DAMAGE_REACTION,
             mode: 2,
@@ -196,19 +211,20 @@ mod tests {
             },
             ..Packet::default()
         };
-        let result = decide(p.clone());
+        let result = guest.decide(p.clone());
         assert_eq!(
             (result.op, result.out[0], result.used, result.ready),
             (op::RECEIVE, 21, 1, 15)
         );
         assert_eq!(
-            decide(Packet {
-                event: event::TICK,
-                ..p.clone()
-            })
-            .op,
+            guest
+                .decide(Packet {
+                    event: event::TICK,
+                    ..p.clone()
+                })
+                .op,
             op::NONE
         );
-        assert_eq!(decide(p), result);
+        assert_eq!(guest.decide(p), result);
     }
 }

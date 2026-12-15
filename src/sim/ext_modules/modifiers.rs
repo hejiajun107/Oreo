@@ -581,7 +581,7 @@ impl GameEntity {
     pub(crate) fn effect_cloakable(&self) -> bool {
         self.with_module_flag(
             Stat::Cloakable,
-            self.phobos_cloakable() || self.kratos_terms().is_some_and(|t| t.cloak),
+            self.phobos_cloakable() || self.kratos_cloakable(),
         )
     }
 
@@ -590,7 +590,7 @@ impl GameEntity {
     pub(crate) fn effect_force_decloak(&self) -> bool {
         self.with_module_flag(
             Stat::ForceDecloak,
-            self.phobos_force_decloak() || self.kratos_terms().is_some_and(|t| t.decloak),
+            self.phobos_force_decloak() || self.kratos_force_decloak(),
         )
     }
 
@@ -604,7 +604,7 @@ impl GameEntity {
     pub(crate) fn module_weapons_disabled(&self) -> bool {
         self.with_module_flag(
             Stat::DisableWeapons,
-            self.kratos_terms().is_some_and(|t| t.disarm || t.freeze),
+            self.kratos_disarmed(),
         )
     }
 
@@ -612,17 +612,14 @@ impl GameEntity {
     /// the gate's own answer, unless a module override sets the mask.
     pub(crate) fn module_immune(&self, bit: Immunity, native: bool) -> bool {
         let native = native
-            || self.kratos_terms().is_some_and(|t| {
-                let mask = match bit {
-                    Immunity::MindControl => 1,
-                    Immunity::Psychic => 2,
-                    Immunity::Radiation => 4,
-                    Immunity::Poison => 8,
-                    Immunity::Emp => 16,
-                    Immunity::Chrono => 64,
-                    Immunity::Berserk => 0,
-                };
-                t.immunity & mask != 0
+            || self.kratos_immune(match bit {
+                Immunity::MindControl => 1,
+                Immunity::Psychic => 2,
+                Immunity::Radiation => 4,
+                Immunity::Poison => 8,
+                Immunity::Emp => 16,
+                Immunity::Chrono => 64,
+                Immunity::Berserk => 0,
             });
         match self
             .module_terms()
@@ -693,9 +690,8 @@ impl GameEntity {
     /// The module range terms: the multiplier and the extra leptons, or
     /// `None` when no modifier touches either.
     pub(crate) fn module_range_terms(&self) -> Option<(f64, i32)> {
-        let kratos = self.kratos_terms();
         let factor = self.kratos_factor(4);
-        let cells = kratos.map_or(0, |t| t.range);
+        let cells = self.kratos_range_delta();
         let terms = self.module_terms();
         let multiplier = terms
             .and_then(|t| t.applied(Stat::RangeMultiplier, factor))

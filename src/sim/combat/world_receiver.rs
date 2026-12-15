@@ -1607,8 +1607,16 @@ fn commit_entity(
         .and_then(|ask| world.decide(rules, ask).answer)
         .and_then(|answer| i32::try_from(answer).ok());
         let decided_incoming = if !scenario_no_damage && rules.kratos_ae_enabled() {
-            world
-                .kratos_incoming(
+            world.ext_modules.kratos_mut().kratos_incoming(
+                    crate::sim::kratos::Inputs::new(
+                        &world.substrate,
+                        &world.interner,
+                        &world.houses,
+                        &world.house_alliances,
+                        &world.projectiles,
+                        &world.power_states,
+                        world.session.binary_frame(),
+                    ),
                     rules,
                     target_id,
                     attacker_id,
@@ -1809,7 +1817,16 @@ fn commit_entity(
         // Object Tags, Kill and Destroy have already returned, followed by
         // the immediate live-owner House anger update at Techno701E68.
         if let Some(before) = kratos_before {
-            world.kratos_hit(
+            world.ext_modules.kratos_mut().kratos_hit(
+                crate::sim::kratos::Inputs::new(
+                    &world.substrate,
+                    &world.interner,
+                    &world.houses,
+                    &world.house_alliances,
+                    &world.projectiles,
+                    &world.power_states,
+                    world.session.binary_frame(),
+                ),
                 rules,
                 target_id,
                 attacker_id,

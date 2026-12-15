@@ -19,13 +19,13 @@ pub(super) fn shifted(cell: (u16, u16), x: i32, y: i32) -> (u16, u16) {
     };
     (coord(cell.0, x), coord(cell.1, y))
 }
-pub(super) fn cell_of(sim: &Simulation, target: TargetKind) -> Option<(u16, u16)> {
+pub(super) fn cell_of(
+    entities: &crate::sim::entity_store::EntityStore,
+    target: TargetKind,
+) -> Option<(u16, u16)> {
     match target {
         TargetKind::Cell(x, y) => Some((x, y)),
-        TargetKind::Entity(id) => sim
-            .entities()
-            .get(id)
-            .map(|e| (e.position.rx(), e.position.ry())),
+        TargetKind::Entity(id) => entities.get(id).map(|e| (e.position.rx(), e.position.ry())),
     }
 }
 impl Simulation {
@@ -49,16 +49,21 @@ impl Simulation {
             || c.operation == op::SPAWN && e.kind == STAND
             || c.operation == op::ANIM && e.kind == ANIMATION && c.values[0] == 1;
         if acquires
-            && !self.ext_modules.kratos.holders.get(&c.id).is_some_and(|h| {
-                h.effects.iter().any(|a| {
-                    a.serial == c.serial
-                        && a.active
-                        && !a.discard
-                        && a.clocks
-                            .get(c.effect)
-                            .is_some_and(|clock| clock.child == 0 && clock.previous.is_none())
+            && !self
+                .ext_modules
+                .kratos()
+                .holders
+                .get(&c.id)
+                .is_some_and(|h| {
+                    h.effects.iter().any(|a| {
+                        a.serial == c.serial
+                            && a.active
+                            && !a.discard
+                            && a.clocks
+                                .get(c.effect)
+                                .is_some_and(|clock| clock.child == 0 && clock.previous.is_none())
+                    })
                 })
-            })
         {
             return;
         }
@@ -177,10 +182,10 @@ impl Apply<'_, '_> {
         from: u64,
         initial: u64,
     ) -> bool {
-        let Some(unit) = Subject::read(self.sim, self.rules, to) else {
+        let Some(unit) = Subject::read(self.sim.kratos_inputs(), self.rules, to) else {
             return false;
         };
-        let mut m = std::mem::take(&mut self.sim.ext_modules.kratos);
+        let mut m = std::mem::take(self.sim.ext_modules.kratos_mut());
         let owner = self
             .sim
             .entities()
@@ -191,8 +196,15 @@ impl Apply<'_, '_> {
             ..Grant::direct(from, owner)
         };
         m.remove(to, self.rules, remove);
-        let changed = m.attach(self.sim, self.rules, unit, names, chances, g);
-        self.sim.ext_modules.kratos = m;
+        let changed = m.attach(
+            self.sim.kratos_inputs(),
+            self.rules,
+            unit,
+            names,
+            chances,
+            g,
+        );
+        *self.sim.ext_modules.kratos_mut() = m;
         changed
     }
     fn transfer(&mut self, c: Command, e: &Effect) {
@@ -213,7 +225,7 @@ impl Apply<'_, '_> {
         }
         let origin = party(e.args[3]).unwrap_or(c.id);
         let mut list = vec![];
-        if let Some(h) = self.sim.ext_modules.kratos.holders.get(&from) {
+        if let Some(h) = self.sim.ext_modules.kratos().holders.get(&from) {
             for a in h
                 .effects
                 .iter()
@@ -250,7 +262,7 @@ impl Apply<'_, '_> {
             self.attach(c, to, &e.attach, &e.chances, &[], origin, c.initial);
             self.sim
                 .ext_modules
-                .kratos
+                .kratos_mut()
                 .remove(from, self.rules, &e.remove);
         } else if from != to {
             for (serial, name) in list {
@@ -259,7 +271,7 @@ impl Apply<'_, '_> {
                 // rejected roll, filter or existing stack must not lose a buff.
                 if self.attach(c, to, single, &[], &[], origin, c.initial)
                     && c.values[3] != 0
-                    && let Some(holder) = self.sim.ext_modules.kratos.holders.get_mut(&from)
+                    && let Some(holder) = self.sim.ext_modules.kratos_mut().holders.get_mut(&from)
                     && let Some(item) = holder.effects.iter_mut().find(|a| a.serial == serial)
                 {
                     item.discard = true;
@@ -412,9 +424,9 @@ impl Apply<'_, '_> {
             return;
         };
         if e.kind == ANIMATION && slot == 1 {
-            if self.sim.ext_modules.kratos.clock(c).is_some()
+            if self.sim.ext_modules.kratos_mut().clock(c).is_some()
                 && let Some(anim) = self.sim.kratos_hold_anim(c.id, id, self.rules)
-                && let Some(clock) = self.sim.ext_modules.kratos.clock(c)
+                && let Some(clock) = self.sim.ext_modules.kratos_mut().clock(c)
             {
                 clock.child = anim
             }
@@ -500,7 +512,7 @@ impl Apply<'_, '_> {
     }
     fn super_weapon(&mut self, c: Command, e: &Effect) {
         let Some(cell) = (if c.values[0] != 0 {
-            c.target.and_then(|t| cell_of(self.sim, t))
+            c.target.and_then(|t| cell_of(self.sim.entities(), t))
         } else {
             Some(c.cell)
         }) else {
@@ -575,7 +587,7 @@ impl Apply<'_, '_> {
             )
             .is_some()
             && c.operation == op::CHANGE
-            && let Some(clock) = self.sim.ext_modules.kratos.clock(c)
+            && let Some(clock) = self.sim.ext_modules.kratos_mut().clock(c)
         {
             clock.previous = Some(current);
         }
@@ -614,10 +626,13 @@ impl Apply<'_, '_> {
         c.cell
     }
     fn spawn(&mut self, c: Command, e: &Effect) {
-        if c.depth >= MAX_DEPTH || c.values[0] <= 0 || self.sim.ext_modules.kratos.spawn_left == 0 {
+        if c.depth >= MAX_DEPTH
+            || c.values[0] <= 0
+            || self.sim.ext_modules.kratos_mut().spawn_left == 0
+        {
             return;
         }
-        if e.kind == STAND && self.sim.ext_modules.kratos.clock(c).is_none() {
+        if e.kind == STAND && self.sim.ext_modules.kratos_mut().clock(c).is_none() {
             return;
         }
         let mut types = e.types.clone();
@@ -632,13 +647,14 @@ impl Apply<'_, '_> {
         }
         let total = c.values[0]
             .min(64)
-            .min(self.sim.ext_modules.kratos.spawn_left as i32);
-        let parent = Subject::read(self.sim, self.rules, c.id);
+            .min(self.sim.ext_modules.kratos().spawn_left as i32);
+        let parent = Subject::read(self.sim.kratos_inputs(), self.rules, c.id);
         let mut spawned = false;
         let mut selected = Vec::with_capacity(total as usize);
         if e.kind != STAND && e.args[11] != 0 {
             for i in 0..total {
                 if let Some(slot) = weighted(
+                    &mut self.sim.ext_modules.kratos_mut().guest,
                     types.len(),
                     &e.weights,
                     draw(c.serial, c.id, c.frame, 100 + i as u32),
@@ -701,19 +717,19 @@ impl Apply<'_, '_> {
                 continue;
             };
             spawned = true;
-            self.sim.ext_modules.kratos.spawn_left -= 1;
+            self.sim.ext_modules.kratos_mut().spawn_left -= 1;
             self.sim
                 .ext_modules
-                .kratos
+                .kratos_mut()
                 .holders
                 .entry(id)
                 .or_default()
                 .depth = c.depth + 1;
             if e.kind == STAND {
-                if let Some(clock) = self.sim.ext_modules.kratos.clock(c) {
+                if let Some(clock) = self.sim.ext_modules.kratos_mut().clock(c) {
                     clock.child = id
                 }
-            } else if let Some(unit) = Subject::read(self.sim, self.rules, id) {
+            } else if let Some(unit) = Subject::read(self.sim.kratos_inputs(), self.rules, id) {
                 let health = if e.args[14] != 0 && parent.is_some_and(|p| p.health > 0) {
                     parent.map_or(unit.strength, |p| p.health)
                 } else if e.args[8] > 0 {

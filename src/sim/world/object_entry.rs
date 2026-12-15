@@ -1649,7 +1649,7 @@ fn plain_occupied_entry(
         if b.fully_cloaked() {
             entry_result = 1;
         } else if !mover.infantry
-            && (mover.crusher || mover.e.kratos_terms().is_some_and(|t| t.crush > 0))
+            && (mover.crusher || mover.e.kratos_crush_level() > 0)
             && bump_crush::can_crush_with_effects(
                 CrushCapability::new(mover.crusher, mover.obj.omni_crusher),
                 b.crush(),
@@ -2348,7 +2348,7 @@ fn full_foot_entry<'a>(
                 continue;
             }
             if !infantry
-                && (crusher || e.kratos_terms().is_some_and(|t| t.crush > 0))
+                && (crusher || e.kratos_crush_level() > 0)
                 && bump_crush::can_crush_with_effects(
                     capability, b.crush(), e,
                     live.rules.kratos_ae_enabled().then(|| live.entities.get(blocker_id)).flatten(),

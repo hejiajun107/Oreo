@@ -520,7 +520,18 @@ impl Simulation {
             } else {
                 event.other
             };
-            self.kratos_deploy(rules, event.subject, receiver, event.value != 0);
+            self.ext_modules.kratos_mut().kratos_deploy(
+                crate::sim::kratos::Inputs::new(
+                    &self.substrate,
+                    &self.interner,
+                    &self.houses,
+                    &self.house_alliances,
+                    &self.projectiles,
+                    &self.power_states,
+                    self.session.binary_frame(),
+                ),
+                rules, event.subject, receiver, event.value != 0,
+            );
         }
         if !self.trigger_runtime.module_listens(event.kind) {
             return;

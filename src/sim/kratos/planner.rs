@@ -64,7 +64,8 @@ fn active_count(catalog: &Catalog, items: &[Instance], key: &str) -> i32 {
 }
 
 struct Plan<'a> {
-    sim: &'a Simulation,
+    guest: &'a mut Guest,
+    sim: Inputs<'a>,
     rules: &'a RuleSet,
     unit: Subject,
     commands: &'a mut VecDeque<Command>,
@@ -146,7 +147,7 @@ impl Plan<'_> {
                     Some("GE") => 5,
                     _ => 0,
                 };
-                if (decide(test).op == op::CHAIN) != and {
+                if (self.guest.decide(test).op == op::CHAIN) != and {
                     matched = !and;
                     break;
                 }
@@ -165,7 +166,6 @@ impl Plan<'_> {
         if clock.child != 0
             && if e.kind == ANIMATION {
                 self.sim
-                    .substrate
                     .anims
                     .get(clock.child)
                     .is_some_and(|a| a.owner_entity() == Some(unit.id))
@@ -249,6 +249,7 @@ impl Plan<'_> {
         }
         if e.kind == OVERRIDE_WEAPON && !e.weights.is_empty() {
             let Some(index) = weighted(
+                self.guest,
                 e.types.len(),
                 &e.weights,
                 draw(
@@ -297,7 +298,7 @@ impl Plan<'_> {
                 ..Packet::default()
             }
         };
-        let p = decide(packet);
+        let p = self.guest.decide(packet);
         let item = &mut h.effects[index];
         let clock = &mut item.clocks[effect_index];
         if matches!(e.kind, ANIMATION | STAND) && facts & f::CHILD == 0 {
@@ -363,7 +364,10 @@ impl Plan<'_> {
                 return;
             }
             op::TINT => {
-                self.terms.tint = Some((out[0], out[1], out[2] != 0));
+                // Retain the original owner even if the giver is no longer alive.
+                // ReceiverOwn has already been resolved at grant time.
+                self.terms.tint =
+                    Some((out[0], out[1], (out[2] != 0).then_some(item.source_house)));
                 return;
             }
             op::SCALE => {
@@ -413,14 +417,14 @@ impl Plan<'_> {
                             return None;
                         }
                         let entity = self.sim.entities().get(unit.id)?;
-                        let object = entity_object_type(&self.sim.interner, entity, self.rules)?;
+                        let object = entity_object_type(self.sim.interner, entity, self.rules)?;
                         crate::sim::combat::combat_weapon::get_weapon(
                             entity,
                             object,
                             e.args[1].clamp(0, 1),
                             self.sim.entities(),
                             self.rules,
-                            &self.sim.interner,
+                            self.sim.interner,
                         )
                     })
                     .map_or(1, |w| w.rof.max(1));
@@ -468,7 +472,9 @@ impl Plan<'_> {
             // Delay counts from a successful shot. Snapshot the target cell
             // now so a disappearing target cannot cancel a scheduled strike.
             if out[0] != 0 {
-                let Some(cell) = target.and_then(|t| super::actions::cell_of(self.sim, t)) else {
+                let Some(cell) =
+                    target.and_then(|t| super::actions::cell_of(self.sim.entities(), t))
+                else {
                     return;
                 };
                 command.target = Some(TargetKind::Cell(cell.0, cell.1));
@@ -539,7 +545,7 @@ impl Plan<'_> {
                 d.min_health,
                 d.powered as i32,
             ]);
-            let operation = decide(p).op;
+            let operation = self.guest.decide(p).op;
             let had = a.active;
             let active = operation == op::ACTIVATE;
             if had && !active {
@@ -638,14 +644,22 @@ impl Manager {
                 own: true,
                 ..Grant::direct(id, owner)
             };
-            self.attach(sim, rules, unit, &binding.attach, &binding.chances, own);
+            self.attach(
+                sim.kratos_inputs(),
+                rules,
+                unit,
+                &binding.attach,
+                &binding.chances,
+                own,
+            );
         }
         let Some(h) = self.holders.get_mut(&id) else {
             return;
         };
         h.base = Some(unit.type_id);
         let mut plan = Plan {
-            sim,
+            guest: &mut self.guest,
+            sim: sim.kratos_inputs(),
             rules,
             unit,
             commands: &mut self.commands,
@@ -705,15 +719,23 @@ impl Manager {
             }
         }
         for (index, g) in next {
-            self.attach(sim, rules, unit, &catalog.definitions[index].next, &[], g);
+            self.attach(
+                sim.kratos_inputs(),
+                rules,
+                unit,
+                &catalog.definitions[index].next,
+                &[],
+                g,
+            );
         }
     }
 
-    fn event(&mut self, sim: &Simulation, rules: &RuleSet, unit: Subject, event: Event<'_>) -> i32 {
+    fn event(&mut self, sim: Inputs<'_>, rules: &RuleSet, unit: Subject, event: Event<'_>) -> i32 {
         let Some(h) = self.holders.get_mut(&unit.id) else {
             return event.damage;
         };
         let mut plan = Plan {
+            guest: &mut self.guest,
             sim,
             rules,
             unit,
@@ -730,7 +752,7 @@ impl Manager {
         }
         plan.event.damage
     }
-    fn death(&mut self, sim: &Simulation, rules: &RuleSet, unit: Subject) {
+    fn death(&mut self, sim: Inputs<'_>, rules: &RuleSet, unit: Subject) {
         self.event(sim, rules, unit, Event::new(ev::DEATH));
         self.holders.remove(&unit.id);
     }
@@ -774,11 +796,11 @@ impl Manager {
             }
         }
         for id in candidates {
-            let Some(unit) = Subject::read(sim, rules, id) else {
+            let Some(unit) = Subject::read(sim.kratos_inputs(), rules, id) else {
                 continue;
             };
             if unit.health <= 0 {
-                self.death(sim, rules, unit);
+                self.death(sim.kratos_inputs(), rules, unit);
                 if let Some(entity) = sim.substrate.entities.get_mut(id) {
                     entity.seldom.kratos_terms = None
                 }
@@ -833,20 +855,20 @@ impl Simulation {
         if !rules.kratos_ae_enabled() {
             return;
         }
-        let mut manager = std::mem::take(&mut self.ext_modules.kratos);
+        let mut manager = std::mem::take(self.ext_modules.kratos_mut());
         manager.fly(self, rules, effects);
         manager.advance(self, rules);
         let live_children = manager.holders.values().filter(|h| h.depth > 0).count();
         manager.spawn_left = MAX_SPAWN_PER_PHASE.min(MAX_SPAWN_ALIVE.saturating_sub(live_children));
-        self.ext_modules.kratos = manager;
-        let count = self.ext_modules.kratos.commands.len();
-        let releases = self.ext_modules.kratos.releases.len().min(MAX_COMMANDS);
+        *self.ext_modules.kratos_mut() = manager;
+        let count = self.ext_modules.kratos().commands.len();
+        let releases = self.ext_modules.kratos().releases.len().min(MAX_COMMANDS);
         let mut budget = MAX_COMMANDS - releases;
-        self.ext_modules.kratos.executing = true;
+        self.ext_modules.kratos_mut().executing = true;
         // Never reject an undo because an ordinary action queue filled up.
         // Keep the same per-frame work limit and process only this generation.
         for _ in 0..releases {
-            let Some(c) = self.ext_modules.kratos.releases.pop_front() else {
+            let Some(c) = self.ext_modules.kratos_mut().releases.pop_front() else {
                 break;
             };
             self.apply_kratos_command(c, rules, overlays, effects);
@@ -855,57 +877,56 @@ impl Simulation {
             if budget == 0 {
                 break;
             }
-            let Some(c) = self.ext_modules.kratos.commands.pop_front() else {
+            let Some(c) = self.ext_modules.kratos_mut().commands.pop_front() else {
                 break;
             };
             if c.operation == op::SUPER && c.frame > self.session.binary_frame() {
-                self.ext_modules.kratos.commands.push_back(c);
+                self.ext_modules.kratos_mut().commands.push_back(c);
                 continue;
             }
             self.apply_kratos_command(c, rules, overlays, effects);
             budget -= 1;
         }
-        self.ext_modules.kratos.spawn_left = 0;
-        self.ext_modules.kratos.executing = false;
+        self.ext_modules.kratos_mut().spawn_left = 0;
+        self.ext_modules.kratos_mut().executing = false;
     }
+}
 
+impl Manager {
     /// The normal module damage decision has already run at this point.
     pub(crate) fn kratos_incoming(
         &mut self,
+        sim: Inputs<'_>,
         rules: &RuleSet,
         id: u64,
         from: u64,
         wh: InternedId,
         damage: i32,
     ) -> Option<i32> {
-        if damage <= 0
-            || !rules.kratos_ae_enabled()
-            || !self.ext_modules.kratos.holders.contains_key(&id)
-        {
+        if damage <= 0 || !rules.kratos_ae_enabled() || !self.holders.contains_key(&id) {
             return None;
         }
-        let unit = Subject::read(self, rules, id)?;
+        let unit = Subject::read(sim, rules, id)?;
         if unit.health <= 0 || unit.protected {
             return None;
         }
-        let mut m = std::mem::take(&mut self.ext_modules.kratos);
-        let value = m.event(
-            self,
+        let value = self.event(
+            sim,
             rules,
             unit,
             Event {
                 kind: ev::INCOMING,
                 damage,
-                warhead: self.interner.try_resolve(wh).unwrap_or(""),
+                warhead: sim.interner.try_resolve(wh).unwrap_or(""),
                 other: Some(TargetKind::Entity(from)),
                 ..Event::default()
             },
         );
-        self.ext_modules.kratos = m;
         (value != damage).then_some(value)
     }
     pub(crate) fn kratos_hit(
         &mut self,
+        sim: Inputs<'_>,
         rules: &RuleSet,
         id: u64,
         from: u64,
@@ -916,16 +937,15 @@ impl Simulation {
         if !rules.kratos_ae_enabled() {
             return;
         }
-        let Some(unit) = Subject::read(self, rules, id) else {
+        let Some(unit) = Subject::read(sim, rules, id) else {
             return;
         };
         let actual = before.saturating_sub(unit.health.max(0)).max(0);
-        let mut manager = std::mem::take(&mut self.ext_modules.kratos);
-        let source = Subject::read(self, rules, from);
-        let name = self.interner.try_resolve(wh).unwrap_or("");
+        let source = Subject::read(sim, rules, from);
+        let name = sim.interner.try_resolve(wh).unwrap_or("");
         if actual > 0 {
-            manager.event(
-                self,
+            self.event(
+                sim,
                 rules,
                 unit,
                 Event {
@@ -940,8 +960,8 @@ impl Simulation {
                 && s.id != id
                 && s.health > 0
             {
-                manager.event(
-                    self,
+                self.event(
+                    sim,
                     rules,
                     s,
                     Event {
@@ -957,8 +977,8 @@ impl Simulation {
         if let Some(b) = rules.kratos_ae.binding(name) {
             let src = source.unwrap_or(unit);
             let receiver = if b.source { src } else { unit };
-            manager.attach(
-                self,
+            self.attach(
+                sim,
                 rules,
                 receiver,
                 &b.attach,
@@ -966,8 +986,8 @@ impl Simulation {
                 Grant::direct(src.id, src.owner),
             );
             if let Some(s) = source {
-                manager.attach(
-                    self,
+                self.attach(
+                    sim,
                     rules,
                     s,
                     &b.get,
@@ -976,33 +996,32 @@ impl Simulation {
                 );
             }
             if b.teleporter
-                && let Some(h) = manager.holders.get_mut(&id)
+                && let Some(h) = self.holders.get_mut(&id)
             {
                 h.teleporter = true
             }
         }
         if died || unit.health <= 0 {
-            manager.death(self, rules, unit)
+            self.death(sim, rules, unit)
         }
-        self.ext_modules.kratos = manager;
     }
     pub(crate) fn kratos_fire(
         &mut self,
+        sim: Inputs<'_>,
         rules: &RuleSet,
         id: u64,
         target: TargetKind,
         slot: i32,
         weapon: &str,
     ) {
-        if !rules.kratos_ae_enabled() || self.ext_modules.kratos.executing {
+        if !rules.kratos_ae_enabled() || self.executing {
             return;
         }
-        let Some(unit) = Subject::read(self, rules, id) else {
+        let Some(unit) = Subject::read(sim, rules, id) else {
             return;
         };
-        let mut m = std::mem::take(&mut self.ext_modules.kratos);
-        m.event(
-            self,
+        self.event(
+            sim,
             rules,
             unit,
             Event {
@@ -1012,10 +1031,10 @@ impl Simulation {
                 ..Event::default()
             },
         );
-        for name in [weapon, self.interner.resolve(unit.type_id)] {
+        for name in [weapon, sim.interner.resolve(unit.type_id)] {
             if let Some(b) = rules.kratos_ae.binding(name) {
-                m.attach(
-                    self,
+                self.attach(
+                    sim,
                     rules,
                     unit,
                     &b.feedback,
@@ -1024,10 +1043,10 @@ impl Simulation {
                 );
             }
         }
-        self.ext_modules.kratos = m;
     }
     pub(crate) fn kratos_deploy(
         &mut self,
+        sim: Inputs<'_>,
         rules: &RuleSet,
         id: u64,
         receiver: u64,
@@ -1036,25 +1055,23 @@ impl Simulation {
         if !rules.kratos_ae_enabled() {
             return;
         }
-        let Some(unit) = Subject::read(self, rules, receiver) else {
+        let Some(unit) = Subject::read(sim, rules, receiver) else {
             return;
         };
-        let base = self
+        let base = sim
             .entities()
             .get(id)
             .map_or(unit.type_id, GameEntity::type_ref);
-        if let Some(b) = rules.kratos_ae.binding(self.interner.resolve(base)) {
+        if let Some(b) = rules.kratos_ae.binding(sim.interner.resolve(base)) {
             let list = if deployed { &b.deploy } else { &b.undeploy };
-            let mut m = std::mem::take(&mut self.ext_modules.kratos);
-            m.attach(
-                self,
+            self.attach(
+                sim,
                 rules,
                 unit,
                 list,
                 &[],
                 Grant::direct(receiver, unit.owner),
             );
-            self.ext_modules.kratos = m;
         }
     }
 }

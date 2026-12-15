@@ -492,7 +492,7 @@ pub struct ExtModules {
     // Local diagnostics only. Excluded from saves, hashes and presentation clones.
     sync_trace: sync_trace::Trace,
     slots: Vec<Slot>,
-    pub(crate) kratos: crate::sim::kratos::Manager,
+    kratos: crate::sim::kratos::Manager,
     modifiers: ModifierStore,
     vars: VarStore,
     /// Timed conversions and forbidden types actions left ([`held`]).
@@ -657,6 +657,14 @@ impl Clone for ExtModules {
 }
 
 impl ExtModules {
+    pub(crate) fn kratos(&self) -> &crate::sim::kratos::Manager {
+        &self.kratos
+    }
+
+    pub(crate) fn kratos_mut(&mut self) -> &mut crate::sim::kratos::Manager {
+        &mut self.kratos
+    }
+
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }

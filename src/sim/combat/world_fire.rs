@@ -3584,7 +3584,16 @@ pub(super) fn emit_admitted_fire(
     // Wasm module `Fire` on the shooter and `AttackedBy` on the target
     // object (RFC 0001 appendix 4.3): after the shot completes, for a FireAt
     // that launched its bullet.
-    world.kratos_fire(
+    world.ext_modules.kratos_mut().kratos_fire(
+        crate::sim::kratos::Inputs::new(
+            &world.substrate,
+            &world.interner,
+            &world.houses,
+            &world.house_alliances,
+            &world.projectiles,
+            &world.power_states,
+            world.session.binary_frame(),
+        ),
         rules,
         snap.stable_id,
         snap.target,

@@ -594,8 +594,8 @@ pub(crate) fn can_crush_with_effects(
     victim: Option<&GameEntity>,
     allied: impl FnOnce(crate::sim::intern::InternedId) -> bool,
 ) -> bool {
-    let attack = crusher.kratos_terms().map_or(0, |t| t.crush);
-    let defense = victim.and_then(GameEntity::kratos_terms).map_or(0, |t| t.crushable);
+    let attack = crusher.kratos_crush_level();
+    let defense = victim.map_or(0, GameEntity::kratos_crushable_level);
     if attack == 0 && defense == 0 {
         return can_crush(capability, target, allied);
     }
@@ -698,7 +698,7 @@ pub fn crushes(
     let Some(crusher) = entities.get(crusher_id) else {
         return false;
     };
-    if !capability.can_crush_units() && !crusher.kratos_terms().is_some_and(|t| t.crush > 0) {
+    if !capability.can_crush_units() && crusher.kratos_crush_level() <= 0 {
         return false;
     }
     let crusher_owner = crusher.owner();

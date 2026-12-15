@@ -1861,7 +1861,7 @@ pub fn get_weapon<'r>(
 ) -> Option<&'r WeaponType> {
     if entity.category() != EntityCategory::Structure
         && index != BUNKER_AIR_WEAPON
-        && entity.kratos_terms().is_none_or(|terms| terms.weapon.is_none())
+        && entity.kratos_weapon_override().is_none()
     {
         return foot_weapon_type_for_index(obj, entity.veterancy.rank(), index, rules);
     }
@@ -1882,7 +1882,7 @@ pub fn get_weapon_against<'r>(
 ) -> Option<&'r WeaponType> {
     if entity.category() != EntityCategory::Structure
         && index != BUNKER_AIR_WEAPON
-        && entity.kratos_terms().is_none_or(|terms| terms.weapon.is_none())
+        && entity.kratos_weapon_override().is_none()
     {
         return foot_weapon_type_for_index(obj, entity.veterancy.rank(), index, rules);
     }
@@ -1987,8 +1987,8 @@ fn weapon_record_for_armor<'r>(
         }
     }
     let mut record = weapon_for_index(obj, entity.veterancy.rank(), index)?;
-    if let Some((slot, name)) = entity.kratos_terms().and_then(|t| t.weapon.as_ref())
-        && (*slot < 0 || *slot == index)
+    if let Some((slot, name)) = entity.kratos_weapon_override()
+        && (slot < 0 || slot == index)
         && let Some((id, resolved)) = rules.kratos_weapon(name)
     {
         record.weapon_id = Some(id);

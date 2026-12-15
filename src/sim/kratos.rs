@@ -22,7 +22,7 @@ use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::InternedId;
 use crate::sim::mission::MissionType;
 use crate::sim::world::{FrameEffects, Simulation, entity_object_type};
-use guest::decide;
+use guest::Guest;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -36,6 +36,8 @@ const MAX_SPAWN_ALIVE: usize = 4096;
 
 #[derive(Clone, Debug, Default, Hash, Serialize, Deserialize)]
 pub(crate) struct Manager {
+    #[serde(skip)]
+    guest: Guest,
     holders: BTreeMap<u64, Holder>,
     flights: BTreeMap<u64, spatial::Flight>,
     deflected_until: BTreeMap<u64, u32>,
@@ -126,8 +128,61 @@ struct Subject {
     airborne: bool,
     class: usize,
 }
+/// Only these read-only owners are visible to an effect decision. Changes to
+/// the world are scheduled separately, once the current event has returned.
+#[derive(Clone, Copy)]
+pub(crate) struct Inputs<'a> {
+    entities: &'a crate::sim::entity_store::EntityStore,
+    anims: &'a crate::sim::anim_class::AnimStore,
+    interner: &'a crate::sim::intern::StringInterner,
+    houses: &'a crate::sim::houses::Houses,
+    house_alliances: &'a crate::sim::house_diplomacy::HouseAlliances,
+    projectiles: &'a crate::sim::projectile::ProjectileStore,
+    power_states: &'a crate::sim::power_system::PowerStates,
+    frame: u32,
+}
+impl<'a> Inputs<'a> {
+    pub(crate) fn new(
+        substrate: &'a crate::sim::world::ObjectSubstrate,
+        interner: &'a crate::sim::intern::StringInterner,
+        houses: &'a crate::sim::houses::Houses,
+        house_alliances: &'a crate::sim::house_diplomacy::HouseAlliances,
+        projectiles: &'a crate::sim::projectile::ProjectileStore,
+        power_states: &'a crate::sim::power_system::PowerStates,
+        frame: u32,
+    ) -> Self {
+        Self {
+            entities: &substrate.entities,
+            anims: &substrate.anims,
+            interner,
+            houses,
+            house_alliances,
+            projectiles,
+            power_states,
+            frame,
+        }
+    }
+    fn entities(&self) -> &'a crate::sim::entity_store::EntityStore {
+        self.entities
+    }
+}
+
+impl Simulation {
+    fn kratos_inputs(&self) -> Inputs<'_> {
+        Inputs::new(
+            &self.substrate,
+            &self.interner,
+            &self.houses,
+            &self.house_alliances,
+            &self.projectiles,
+            &self.power_states,
+            self.session.binary_frame(),
+        )
+    }
+}
+
 impl Subject {
-    fn read(sim: &Simulation, rules: &RuleSet, id: u64) -> Option<Self> {
+    fn read(sim: Inputs<'_>, rules: &RuleSet, id: u64) -> Option<Self> {
         let Some(entity) = sim.entities().get(id) else {
             use crate::sim::projectile::ProjectileTarget;
             let bullet = sim.projectiles.get(id)?;
@@ -152,8 +207,8 @@ impl Subject {
                 strength: 1,
                 ammo: 0,
                 capacity: 0,
-                money: crate::sim::credit_income::available_money(&sim.houses, owner),
-                frame: sim.session.binary_frame(),
+                money: crate::sim::credit_income::available_money(sim.houses, owner),
+                frame: sim.frame,
                 powered: true,
                 protected: false,
                 building_up: false,
@@ -166,14 +221,14 @@ impl Subject {
             });
         };
         let owner = entity.owner();
-        let frame = sim.session.binary_frame();
+        let frame = sim.frame;
         let class = match entity.category() {
             EntityCategory::Unit => 0,
             EntityCategory::Infantry => 1,
             EntityCategory::Structure => 2,
             EntityCategory::Aircraft => 3,
         };
-        let object = entity_object_type(&sim.interner, entity, rules);
+        let object = entity_object_type(sim.interner, entity, rules);
         let mission = entity.mission.effective().known();
         Some(Self {
             id,
@@ -187,7 +242,7 @@ impl Subject {
                 .max(1),
             ammo: entity.ammo().map_or(0, |a| a.current()),
             capacity: entity.ammo().map_or(0, |a| a.max()),
-            money: crate::sim::credit_income::available_money(&sim.houses, owner),
+            money: crate::sim::credit_income::available_money(sim.houses, owner),
             frame,
             powered: !sim.power_states.get(&owner).is_some_and(|p| p.low_power()),
             protected: crate::sim::superweapon::invulnerability::is_invulnerable(
@@ -206,22 +261,22 @@ impl Subject {
 }
 #[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Terms {
-    pub stats: [i32; 5],
-    pub range: i32,
-    pub cloak: bool,
-    pub decloak: bool,
-    pub freeze: bool,
-    pub disarm: bool,
-    pub money_required: i32,
-    pub immunity: i32,
-    pub crush: i32,
-    pub crushable: i32,
-    pub unpickable: bool,
-    pub deselect: bool,
-    pub weapon: Option<(i32, String)>,
-    pub tint: Option<(i32, i32, bool)>,
-    pub scale: [i32; 3],
-    pub info: Option<i32>,
+    stats: [i32; 5],
+    range: i32,
+    cloak: bool,
+    decloak: bool,
+    freeze: bool,
+    disarm: bool,
+    money_required: i32,
+    immunity: i32,
+    crush: i32,
+    crushable: i32,
+    unpickable: bool,
+    deselect: bool,
+    weapon: Option<(i32, String)>,
+    tint: Option<(i32, i32, Option<InternedId>)>,
+    scale: [i32; 3],
+    info: Option<i32>,
 }
 
 impl Default for Terms {
@@ -247,7 +302,34 @@ impl Default for Terms {
     }
 }
 impl GameEntity {
-    pub(crate) fn kratos_terms(&self) -> Option<&Terms> {
+    pub(crate) fn kratos_weapon_override(&self) -> Option<(i32, &str)> {
+        self.kratos_terms()?
+            .weapon
+            .as_ref()
+            .map(|(i, name)| (*i, name.as_str()))
+    }
+    pub(crate) fn kratos_cloakable(&self) -> bool {
+        self.kratos_terms().is_some_and(|t| t.cloak)
+    }
+    pub(crate) fn kratos_force_decloak(&self) -> bool {
+        self.kratos_terms().is_some_and(|t| t.decloak)
+    }
+    pub(crate) fn kratos_disarmed(&self) -> bool {
+        self.kratos_terms().is_some_and(|t| t.disarm || t.freeze)
+    }
+    pub(crate) fn kratos_immune(&self, mask: i32) -> bool {
+        self.kratos_terms().is_some_and(|t| t.immunity & mask != 0)
+    }
+    pub(crate) fn kratos_range_delta(&self) -> i32 {
+        self.kratos_terms().map_or(0, |t| t.range)
+    }
+    pub(crate) fn kratos_crush_level(&self) -> i32 {
+        self.kratos_terms().map_or(0, |t| t.crush)
+    }
+    pub(crate) fn kratos_crushable_level(&self) -> i32 {
+        self.kratos_terms().map_or(0, |t| t.crushable)
+    }
+    fn kratos_terms(&self) -> Option<&Terms> {
         self.seldom.kratos_terms.as_deref()
     }
     pub(crate) fn kratos_factor(&self, slot: usize) -> f64 {
@@ -281,7 +363,7 @@ impl GameEntity {
         self.kratos_terms().is_some_and(|t| t.deselect)
     }
     /// RGB, fixed-point brightness (10,000 is 1.0), and the house-color switch.
-    pub fn kratos_tint(&self) -> Option<(i32, i32, bool)> {
+    pub fn kratos_tint(&self) -> Option<(i32, i32, Option<InternedId>)> {
         self.kratos_terms().and_then(|t| t.tint)
     }
     pub fn kratos_scale(&self) -> Option<[i32; 3]> {
@@ -314,7 +396,7 @@ fn choose(pair: [i32; 2], random: u32) -> u32 {
 }
 /// Roll a bounded ticket on the host. The guest chooses the type, even for
 /// lists longer than its fixed argument array.
-fn weighted(count: usize, weights: &[i32], random: u32) -> Option<usize> {
+fn weighted(guest: &mut Guest, count: usize, weights: &[i32], random: u32) -> Option<usize> {
     let weight = |ix: usize| weights.get(ix).copied().unwrap_or(1).clamp(0, 1_000_000);
     let count = count.min(MAX_LINKS + 2);
     let total = (0..count).map(weight).sum::<i32>();
@@ -332,7 +414,7 @@ fn weighted(count: usize, weights: &[i32], random: u32) -> Option<usize> {
         for (ix, w) in p.args.iter_mut().take(count - start).enumerate() {
             *w = weight(start + ix);
         }
-        let result = decide(p);
+        let result = guest.decide(p);
         if result.op == op::APPLY {
             let index = start + result.out[0].clamp(0, 15) as usize;
             return (index < count).then_some(index);
@@ -355,7 +437,7 @@ fn has_marks(filter: &[String], marks: &[String]) -> bool {
     filter.iter().any(|name| marks.contains(name))
 }
 impl Filter {
-    fn accepts(&self, sim: &Simulation, to: Subject, from: InternedId, marks: &[String]) -> bool {
+    fn accepts(&self, sim: Inputs<'_>, to: Subject, from: InternedId, marks: &[String]) -> bool {
         if (if to.class == 4 {
             !self.projectile
         } else {
@@ -376,7 +458,7 @@ impl Filter {
             .is_some_and(|h| h.multiplay_passive())
         {
             3
-        } else if sim.house_alliances.is_allied(&sim.interner, from, to.owner) {
+        } else if sim.house_alliances.is_allied(sim.interner, from, to.owner) {
             1
         } else {
             2
@@ -425,7 +507,7 @@ impl Manager {
     }
     fn grant(
         &mut self,
-        sim: &Simulation,
+        sim: Inputs<'_>,
         rules: &RuleSet,
         to: Subject,
         index: usize,
@@ -438,7 +520,7 @@ impl Manager {
             || !g.own && to.protected && !d.penetrates
             || !money_ok(to.money, d.need_money)
             || !money_ok(
-                crate::sim::credit_income::available_money(&sim.houses, g.owner),
+                crate::sim::credit_income::available_money(sim.houses, g.owner),
                 d.from_money,
             )
         {
@@ -498,7 +580,7 @@ impl Manager {
             d.refresh as i32,
             d.replace as i32,
         ]);
-        match decide(p).op {
+        match self.guest.decide(p).op {
             op::REFRESH => {
                 if let Some(item) = h.effects.iter_mut().find(|item| {
                     item.definition == index
@@ -555,7 +637,7 @@ impl Manager {
     }
     fn attach(
         &mut self,
-        sim: &Simulation,
+        sim: Inputs<'_>,
         rules: &RuleSet,
         to: Subject,
         list: &[String],

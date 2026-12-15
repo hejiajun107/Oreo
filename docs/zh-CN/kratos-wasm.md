@@ -112,7 +112,7 @@ AE 是普通 INI 段，名字应当唯一。只解析绑定能到达的定义，
 | 36 | GiftBox | `GiftBox.Types`、`Nums` 决定内容，`RandomType` 和 `RandomWeights` 支持加权抽取。可设置 `OpenWhenDestroyed`、`OpenWhenHealthPercent`、`RandomDelay`、`RandomRange`、`RandomToEmptyCell`、`Remove` 及 `AttachEffects`。 |
 | 37 | NoMoneyNoTalk | `NoMoneyNoTalk=2500` 或 `NoMoneyNoTalk.Money=2500` 设置开火资金条件。保留武器段 `DontNeedMoney=yes` 例外。 |
 | 38 | OverrideWeapon | `OverrideWeapon.Types`、`Index`、`Weights`、`Chance` 指定替换候选。一次挂载稳定选用一个候选。 |
-| 39 | Paintball | `Paintball.Color=R,G,B`、`IsHouseColor`、`BrightMultiplier` 控制染色和亮度。 |
+| 39 | Paintball | `Paintball.Color=R,G,B`、`IsHouseColor`、`BrightMultiplier` 控制染色和亮度。所属色默认取 AE 来源阵营，设置 `ReceiverOwn=yes` 后取接收者。 |
 | 40 | Pump | `Pump.Range`、`Gravity`、`PowerBySelf` 驱动地面载具或步兵抛起和回落。 |
 | 41 | Scatter | `Scatter.Enable=yes` 触发疏散，`MoveToFLH` 指定偏移，未指定时确定性选择方向。 |
 | 42 | Springy | `Springy.ScaleX`、`ScaleY`、`ScaleZ`、`TransitionFrames` 控制大小。`Mode=WAVE` 配合 `Rate`、`WidthMin/Max` 和 `HeightMin/Max` 做周期伸缩。 |

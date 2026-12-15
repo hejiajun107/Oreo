@@ -272,9 +272,11 @@ impl ModuleFacts {
             facts.info = entity.kratos_info();
             if let Some((packed, brightness, house)) = entity.kratos_tint() {
                 let [_, r, g, b] = packed.to_be_bytes();
-                let color = if house {
-                    let index = at.effect_house_colors
-                        .get(at.sim.interner().resolve(entity.owner()))
+                let color = if let Some(source_house) = house {
+                    let palette = at.effect_house_colors;
+                    let index = palette
+                        .get(at.sim.interner().resolve(source_house))
+                        .or_else(|| palette.get(at.sim.interner().resolve(entity.owner())))
                         .copied().unwrap_or_default();
                     crate::render::palette_light::house_color_rgb(&at.rules().house_color_ramps, index)
                 } else {

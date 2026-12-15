@@ -14,6 +14,11 @@ VERA20K 正在用 Rust 原生移植 [Kratos PP](https://github.com/ChrisLv-CN/Kr
 
 所有新对局固定启用已实现的 Kratos 功能。旧的启动配置 `[VERA] Kratos=` 和规则配置 `[General] Kratos=` 对新对局不生效。读取存档时采用存档记录的规则。
 
+## 附加效果
+
+使用 [Kratos WASM 效果器](kratos-wasm.md) 时，在规则的 `[General]` 段设置 `KratosWasm=yes`。
+这个开关默认关闭。配套的内置模块提供 44 类效果器的主要行为，可与 MOD、地图脚本同时使用。
+
 ## 卧倒射击点
 
 Kratos PP v0.2.4 会调整最终规则为 `Fearless=no` 的步兵的枪口坐标。下面三个键应写在步兵最终
@@ -73,8 +78,8 @@ NoMoneyNoTalk=1000
 Kratos 在 `TechnoStatus::CanFire_CheckWeapon` 里做这件事，运行于 `TechnoClass::CanFire`
 钩子（`0x6FC339`，拒绝返回 `0x6FCB7E` = ILLEGAL），并且它的 AE 也能提供该数值
 （`src/Ext/TechnoType/Status/CanFireCheck.cpp`）。VERA 在 `kratos_read` 里读取这两个武器键，
-并在 `sim::combat::fire_error` 中与同一钩子的其它分支并列判定。提供数值的 AttachEffect 尚未
-移植：只认武器自己写的键。
+并在 `sim::combat::fire_error` 中与同一钩子的其它分支并列判定。启用 Kratos WASM 后，
+附加效果也可以用 `NoMoneyNoTalk` 提供资金要求，武器的 `DontNeedMoney=yes` 仍然有效。
 
 ## 原作者与项目
 

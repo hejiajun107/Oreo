@@ -230,6 +230,33 @@ pub(crate) fn install_world_presentation(
     // Both voxel caches resolve model images through the replaced RuleSet,
     // and the declared models' GPU copies belong to it.
     renderer.unit_frame.reset();
+    // Prepare only models already represented in the incoming world. The
+    // browser intentionally keeps GLBs lazy, including their decoded images.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    if let Some(runtime) = match_state.sim_runtime.runtime()
+        && runtime.resources.rules.declares_models()
+        && let Some(manager) = process_assets.manager()
+    {
+        let rules = &runtime.resources.rules;
+        let sim = &runtime.simulation;
+        let mut seen = std::collections::HashSet::new();
+        let models = sim.entities().values().filter_map(|entity| {
+            let id = sim.interner().resolve(entity.type_ref());
+            if !seen.insert(id) {
+                return None;
+            }
+            rules
+                .loaded_voxel_model(id)
+                .and_then(|loaded| loaded.declared_model())
+                .or_else(|| rules.building_gun_model(id).flatten())
+        });
+        renderer.unit_frame.models().borrow_mut().preload(
+            renderer.gpu.device(),
+            renderer.gpu.queue(),
+            manager,
+            models,
+        );
+    }
     match_state.match_presentation.palette_set = assets.palette_set;
     match_state.match_presentation.surface_palette = Default::default();
     match_state.match_presentation.sprite_atlas = assets.sprite_atlas;

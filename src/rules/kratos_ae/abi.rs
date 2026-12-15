@@ -166,6 +166,7 @@ pub mod event {
     pub const END: i32 = 9;
     pub const SELECT: i32 = 10;
     pub const START: i32 = 11;
+    pub const PICK: i32 = 12;
 }
 pub mod fact {
     pub const TARGET: i32 = 1;

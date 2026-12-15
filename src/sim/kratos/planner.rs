@@ -68,6 +68,7 @@ struct Plan<'a> {
     rules: &'a RuleSet,
     unit: Subject,
     commands: &'a mut VecDeque<Command>,
+    releases: &'a mut VecDeque<Command>,
     terms: Terms,
     event: Event<'a>,
     reacting: bool,
@@ -93,6 +94,13 @@ impl Plan<'_> {
         let Some(clock) = item.clocks.get(effect_index) else {
             return;
         };
+        // Constant effects read only their own arguments on TICK. Omit the
+        // changing frame inputs so equal descriptors can reuse a guest decision.
+        let constant = event == ev::TICK
+            && matches!(
+                e.kind,
+                CRATE_BUFF | IMMUNE | MARK | DESELECT | FREEZE | PAINTBALL
+            );
         let age = unit.frame.saturating_sub(item.start).min(i32::MAX as u32) as i32;
         let target = self.event.other.or(unit.target);
         let watch = e.watch.first().map_or("", String::as_str);
@@ -107,6 +115,7 @@ impl Plan<'_> {
                 }
                 matches_warhead(e, self.event.warhead)
             }
+            HOST | GIFT_BOX => e.watch.is_empty() || has_marks(&e.watch, &h.marks),
             COUNTER => counter.is_some(),
             COUNT_TRIGGER => counter.is_some(),
             COPY | TRACE => {
@@ -154,12 +163,18 @@ impl Plan<'_> {
             facts |= f::WARHEAD
         }
         if clock.child != 0
-            && (e.kind == ANIMATION
-                || self
-                    .sim
+            && if e.kind == ANIMATION {
+                self.sim
+                    .substrate
+                    .anims
+                    .get(clock.child)
+                    .is_some_and(|a| a.owner_entity() == Some(unit.id))
+            } else {
+                self.sim
                     .entities()
                     .get(clock.child)
-                    .is_some_and(GameEntity::is_alive))
+                    .is_some_and(GameEntity::is_alive)
+            }
         {
             facts |= f::CHILD
         }
@@ -217,36 +232,80 @@ impl Plan<'_> {
                     ordinal
                 }),
         ) % ONE as u32) as i32;
-        let packet = Packet {
-            kind: e.kind,
-            event,
-            age,
-            frame: unit.frame as i32,
-            health: unit.health,
-            strength: unit.strength,
-            ammo: unit.ammo,
-            capacity: unit.capacity,
-            money: unit.money,
-            damage: self.event.damage,
-            counter: counter.unwrap_or(0),
-            stacks,
-            facts,
-            roll,
-            used: clock.used,
-            ready: clock.ready,
-            limit: e.limit,
-            chance: e.chance,
-            period: e.period,
-            delay: if event == ev::DEATH { 0 } else { e.delay },
-            mode: e.mode,
-            slot: self.event.slot,
-            args,
-            ..Packet::default()
+        let mut delay = e.delay;
+        let mut period = e.period;
+        if matches!(e.kind, HOST | GIFT_BOX) {
+            let pair = [args[12], args[13]];
+            let random = |n: u32| {
+                draw(
+                    item.serial,
+                    unit.id,
+                    item.start,
+                    (effect_index as u32).wrapping_mul(65537).wrapping_add(n),
+                )
+            };
+            delay = choose(pair, random(0)) as i32;
+            period = (choose(pair, random((clock.used as u32).wrapping_add(1))) as i32).max(1);
+        }
+        if e.kind == OVERRIDE_WEAPON && !e.weights.is_empty() {
+            let Some(index) = weighted(
+                e.types.len(),
+                &e.weights,
+                draw(
+                    item.serial,
+                    unit.id,
+                    item.start,
+                    0x1772u32 + effect_index as u32,
+                ),
+            ) else {
+                return;
+            };
+            args[2] = index as i32 + 1;
+        }
+        let packet = if constant {
+            Packet {
+                kind: e.kind,
+                event,
+                args,
+                ..Packet::default()
+            }
+        } else {
+            Packet {
+                kind: e.kind,
+                event,
+                age,
+                frame: unit.frame as i32,
+                health: unit.health,
+                strength: unit.strength,
+                ammo: unit.ammo,
+                capacity: unit.capacity,
+                money: unit.money,
+                damage: self.event.damage,
+                counter: counter.unwrap_or(0),
+                stacks,
+                facts,
+                roll,
+                used: clock.used,
+                ready: clock.ready,
+                limit: e.limit,
+                chance: e.chance,
+                period,
+                delay: if event == ev::DEATH { 0 } else { delay },
+                mode: e.mode,
+                slot: self.event.slot,
+                args,
+                ..Packet::default()
+            }
         };
         let p = decide(packet);
         let item = &mut h.effects[index];
         let clock = &mut item.clocks[effect_index];
-        clock.draws = clock.draws.wrapping_add(1);
+        if matches!(e.kind, ANIMATION | STAND) && facts & f::CHILD == 0 {
+            clock.child = 0;
+        }
+        if !constant {
+            clock.draws = clock.draws.wrapping_add(1);
+        }
         if p.op == op::NONE {
             if e.kind == INFO && event == ev::TICK && clock.display.is_some() {
                 self.terms.info = clock.display;
@@ -369,12 +428,23 @@ impl Plan<'_> {
             }
             _ => {}
         }
-        if self.commands.len() >= MAX_PENDING {
+        let release = match p.op {
+            op::UNDO => clock.previous.is_some(),
+            op::DETACH => clock.child != 0,
+            op::ANIM => e.kind == ANIMATION && out[0] == 3 && clock.child != 0,
+            _ => false,
+        };
+        if !release && (self.commands.len() >= MAX_PENDING || matches!(p.op, op::UNDO | op::DETACH))
+        {
             return;
         }
         let mut command = Command {
             id: unit.id,
-            owner: unit.owner,
+            owner: if matches!(e.kind, HOST | GIFT_BOX | STAND) {
+                item.source_house
+            } else {
+                unit.owner
+            },
             cell: unit.cell,
             target,
             source: item.source,
@@ -390,7 +460,11 @@ impl Plan<'_> {
             previous: clock.previous,
             depth: h.depth,
         };
-        if p.op == op::SUPER {
+        if release {
+            clock.child = 0;
+            clock.previous = None;
+            self.releases.push_back(command);
+        } else if p.op == op::SUPER {
             // Delay counts from a successful shot. Snapshot the target cell
             // now so a disappearing target cannot cancel a scheduled strike.
             if out[0] != 0 {
@@ -540,8 +614,7 @@ impl Manager {
         let owner = unit.owner;
         let id = unit.id;
         let catalog = &rules.kratos_ae;
-        let name = sim.interner.resolve(unit.type_id).to_ascii_uppercase();
-        let binding = catalog.bindings.get(&name);
+        let binding = catalog.binding(sim.interner.resolve(unit.type_id));
         if let Some(h) = self.holders.get_mut(&id) {
             if h.base.is_some_and(|old| old != unit.type_id) {
                 h.once.clear();
@@ -576,6 +649,7 @@ impl Manager {
             rules,
             unit,
             commands: &mut self.commands,
+            releases: &mut self.releases,
             terms: Terms::default(),
             event: Event::default(),
             reacting: false,
@@ -644,6 +718,7 @@ impl Manager {
             rules,
             unit,
             commands: &mut self.commands,
+            releases: &mut self.releases,
             terms: Terms::default(),
             event,
             reacting: self.executing,
@@ -663,6 +738,11 @@ impl Manager {
     fn advance(&mut self, sim: &mut Simulation, rules: &RuleSet) {
         // Stable IDs fix the relative order of simultaneous effects. Skip
         // types with no bindings before resolving more expensive owner state.
+        self.deflected_until.retain(|&id, until| {
+            *until > sim.session.binary_frame()
+                && sim.projectiles.get(id).is_some()
+                && !sim.object_is_pending_delete(id)
+        });
         let mut candidates: Vec<u64> = sim
             .entities()
             .iter_sorted()
@@ -674,12 +754,7 @@ impl Manager {
                     return None;
                 }
                 let name = sim.interner.resolve(entity.type_ref());
-                let b = rules.kratos_ae.bindings.get(name).or_else(|| {
-                    name.bytes()
-                        .any(|b| b.is_ascii_lowercase())
-                        .then(|| rules.kratos_ae.bindings.get(&name.to_ascii_uppercase()))
-                        .flatten()
-                });
+                let b = rules.kratos_ae.binding(name);
                 b.is_some_and(|b| !b.attach.is_empty()).then_some(id)
             })
             .collect();
@@ -691,8 +766,7 @@ impl Manager {
                 || p.payload().projectile_type().is_some_and(|name| {
                     rules
                         .kratos_ae
-                        .bindings
-                        .get(&sim.interner.resolve(name).to_ascii_uppercase())
+                        .binding(sim.interner.resolve(name))
                         .is_some_and(|b| !b.attach.is_empty())
                 })
             {
@@ -723,11 +797,8 @@ impl Manager {
                     continue;
                 };
                 for (slot, (effect, clock)) in d.effects.iter().zip(&item.clocks).enumerate() {
-                    if matches!(effect.kind, STAND | ANIMATION)
-                        && clock.child != 0
-                        && self.commands.len() < MAX_PENDING
-                    {
-                        self.commands.push_back(Command {
+                    if matches!(effect.kind, STAND | ANIMATION) && clock.child != 0 {
+                        self.releases.push_back(Command {
                             id,
                             owner: item.source_house,
                             cell: (0, 0),
@@ -769,9 +840,21 @@ impl Simulation {
         manager.spawn_left = MAX_SPAWN_PER_PHASE.min(MAX_SPAWN_ALIVE.saturating_sub(live_children));
         self.ext_modules.kratos = manager;
         let count = self.ext_modules.kratos.commands.len();
-        let mut budget = MAX_COMMANDS;
+        let releases = self.ext_modules.kratos.releases.len().min(MAX_COMMANDS);
+        let mut budget = MAX_COMMANDS - releases;
         self.ext_modules.kratos.executing = true;
+        // Never reject an undo because an ordinary action queue filled up.
+        // Keep the same per-frame work limit and process only this generation.
+        for _ in 0..releases {
+            let Some(c) = self.ext_modules.kratos.releases.pop_front() else {
+                break;
+            };
+            self.apply_kratos_command(c, rules, overlays, effects);
+        }
         for _ in 0..count {
+            if budget == 0 {
+                break;
+            }
             let Some(c) = self.ext_modules.kratos.commands.pop_front() else {
                 break;
             };
@@ -781,9 +864,6 @@ impl Simulation {
             }
             self.apply_kratos_command(c, rules, overlays, effects);
             budget -= 1;
-            if budget == 0 {
-                break;
-            }
         }
         self.ext_modules.kratos.spawn_left = 0;
         self.ext_modules.kratos.executing = false;
@@ -874,7 +954,7 @@ impl Simulation {
                 );
             }
         }
-        if let Some(b) = rules.kratos_ae.bindings.get(&name.to_ascii_uppercase()) {
+        if let Some(b) = rules.kratos_ae.binding(name) {
             let src = source.unwrap_or(unit);
             let receiver = if b.source { src } else { unit };
             manager.attach(
@@ -933,7 +1013,7 @@ impl Simulation {
             },
         );
         for name in [weapon, self.interner.resolve(unit.type_id)] {
-            if let Some(b) = rules.kratos_ae.bindings.get(&name.to_ascii_uppercase()) {
+            if let Some(b) = rules.kratos_ae.binding(name) {
                 m.attach(
                     self,
                     rules,
@@ -963,11 +1043,7 @@ impl Simulation {
             .entities()
             .get(id)
             .map_or(unit.type_id, GameEntity::type_ref);
-        if let Some(b) = rules
-            .kratos_ae
-            .bindings
-            .get(&self.interner.resolve(base).to_ascii_uppercase())
-        {
+        if let Some(b) = rules.kratos_ae.binding(self.interner.resolve(base)) {
             let list = if deployed { &b.deploy } else { &b.undeploy };
             let mut m = std::mem::take(&mut self.ext_modules.kratos);
             m.attach(

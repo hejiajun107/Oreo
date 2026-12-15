@@ -419,7 +419,6 @@ DestroySelf.Peaceful=yes\n",
         return;
     };
     let id = t.a;
-    let count = t.sim().entities().values_sorted().len();
     t.grant(id, id, "KStand");
     t.phase();
     let child = t.holder(id).effects[0].clocks[0].child;
@@ -433,7 +432,20 @@ DestroySelf.Peaceful=yes\n",
     );
     t.grant(id, id, "KGift");
     t.phase();
-    assert!(t.sim().entities().values_sorted().len() >= count + 2);
+    assert_eq!(
+        t.sim()
+            .ext_modules
+            .kratos
+            .holders
+            .iter()
+            .filter(|(id, h)| h.depth == 1
+                && t.sim()
+                    .entities()
+                    .get(**id)
+                    .is_some_and(|child| child.is_alive() && !child.in_limbo()))
+            .count(),
+        2
+    );
     let original = t.entity(id).type_ref();
     t.grant(id, id, "KTransform");
     t.phase();
@@ -636,9 +648,13 @@ fn kratos_wasm_real_interception_deflection_and_projectile_ownership() {
     use crate::sim::projectile::ProjectileTarget;
     let Some(mut t) = scene(
         "[KBindings]
-AttachEffectTypes=KFeedback,KIntercept
+AttachEffectTypes=KFeedback,KIntercept,KOther
 [KFeedback]
 ECM.Feedback=yes
+ECM.LockDuration=8
+ECM.Chance=100%
+ECM.RangeMax=8
+[KOther]
 ECM.Chance=100%
 ECM.RangeMax=8
 [KIntercept]
@@ -662,12 +678,32 @@ AntiMissile.OneShotOneKill=yes\n",
         t.sim().projectiles.get(incoming).unwrap().target(),
         ProjectileTarget::Entity(a)
     );
+    assert!(t.grant(b, b, "KOther"));
+    t.phase();
+    assert_eq!(
+        t.sim().projectiles.get(incoming).unwrap().target(),
+        ProjectileTarget::Entity(a)
+    );
+    assert!(
+        t.sim()
+            .ext_modules
+            .kratos
+            .deflected_until
+            .contains_key(&incoming)
+    );
     t.shoot(b, a);
     t.grant(b, b, "KIntercept");
     t.phase();
     assert!(!t.bullets().contains(&incoming));
     assert_eq!(t.bullets().len(), 1);
     t.tick(2);
+    assert!(
+        !t.sim()
+            .ext_modules
+            .kratos
+            .deflected_until
+            .contains_key(&incoming)
+    );
 }
 
 #[test]
@@ -739,10 +775,8 @@ Host.TriggeredTimes=1\n",
     t.phase();
     t.tick(2);
     assert_ne!(t.pose(a)[0], old[0]);
-    let n = t.sim().entities().values_sorted().len();
-    t.grant(a, a, "KHost");
-    t.phase();
-    assert!(t.sim().entities().values_sorted().len() >= n + 2);
+    // Teleport needs a free destination. Do this before the unit spawner
+    // can populate its neighboring cells with real infantry.
     let from = t.entity(a).position.ry();
     t.grant(a, a, "KTeleport");
     t.phase();
@@ -754,6 +788,24 @@ Host.TriggeredTimes=1\n",
         t.tick(1);
     }
     assert_eq!(t.entity(a).position.ry(), from + 1);
+    assert!(t.grant(a, a, "KHost"));
+    t.phase();
+    let live_spawns = t
+        .sim()
+        .ext_modules
+        .kratos
+        .holders
+        .iter()
+        .filter(|(id, h)| {
+            h.depth == 1
+                && t.sim().entities().get(**id).is_some_and(|child| {
+                    child.is_alive()
+                        && !child.in_limbo()
+                        && t.sim().interner.resolve(child.type_ref()) == "E1"
+                })
+        })
+        .count();
+    assert_eq!(live_spawns, 2);
 }
 
 #[test]
@@ -1035,4 +1087,252 @@ Vector.TriggeredTimes=1\n",
     assert!(!crush(&t, false, false));
     t.tick(2);
     assert_ne!(t.pose(a)[0], old[0]);
+}
+
+#[test]
+fn kratos_wasm_real_release_and_revert_survive_a_full_queue() {
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KLease,KAlter
+[KLease]
+Stand.Type=E1
+Stand.Offset=256,0,0
+Animation=EXPLOSML
+[KAlter]
+Transform.Type=MTNK\n",
+        &[],
+        false,
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    let original = t.entity(a).type_ref();
+    assert!(t.grant(a, a, "KAlter"));
+    assert!(t.grant(b, b, "KLease"));
+    t.phase();
+    let clocks = &t.holder(b).effects[0].clocks;
+    let (anim, stand) = (clocks[0].child, clocks[1].child);
+    assert_ne!(t.entity(a).type_ref(), original);
+    assert!(anim != 0 && stand != 0 && t.entity(stand).is_alive());
+    let pending = Command {
+        id: a,
+        owner: t.entity(a).owner(),
+        cell: (0, 0),
+        target: None,
+        source: a,
+        initial: a,
+        serial: 0,
+        definition: usize::MAX,
+        effect: 0,
+        operation: op::SUPER,
+        values: [0; 10],
+        frame: u32::MAX,
+        child: 0,
+        previous: None,
+        depth: 0,
+        age: 0,
+    };
+    let m = &mut t.world.runtime.simulation.ext_modules.kratos;
+    m.commands.resize(MAX_PENDING, pending);
+    for id in [a, b] {
+        m.holders.get_mut(&id).unwrap().effects[0].discard = true;
+    }
+    t.phase();
+    assert_eq!(t.entity(a).type_ref(), original);
+    // Native UnInit detaches the owner first. The destructor runs at the
+    // end of the logic frame, not inside the AE phase.
+    assert!(t.sim().object_is_pending_delete(anim));
+    assert!(
+        t.sim()
+            .substrate
+            .anims
+            .get(anim)
+            .is_none_or(|v| v.owner_entity() != Some(b))
+    );
+    assert!(
+        t.sim()
+            .entities()
+            .get(stand)
+            .is_none_or(|v| !v.is_alive() || v.in_limbo())
+    );
+    assert!(t.sim().ext_modules.kratos.releases.is_empty());
+    assert_eq!(t.sim().ext_modules.kratos.commands.len(), MAX_PENDING);
+    t.tick(2);
+    assert!(t.sim().substrate.anims.get(anim).is_none());
+}
+#[test]
+fn kratos_wasm_real_deployment_changes_receiver_without_external_modules() {
+    let Some(mut t) = patched_with_lua(
+        "[KYard]\nStartAfterBuildup=no\nMark.Names=yard\n[KTruck]\nMark.Names=truck\n",
+        &[
+            ("[AMCV]", "DeployToAttachEffects=KYard"),
+            ("[GACNST]", "UndeployToAttachEffects=KTruck"),
+        ],
+        false,
+    ) else {
+        return;
+    };
+    let runtime = &mut t.world.runtime;
+    let sim = &mut runtime.simulation;
+    let rules = &runtime.resources.rules;
+    let registry = Some(rules.overlay_registry());
+    let occupied: Vec<_> = sim
+        .entities()
+        .values_sorted()
+        .map(|e| (e.position.rx(), e.position.ry()))
+        .collect();
+    let (x, y) = (20..120u16)
+        .flat_map(|y| (20..120u16).map(move |x| (x, y)))
+        .find(|&(x, y)| {
+            let Some(grid) = sim.path_grid() else {
+                return false;
+            };
+            let Some(terrain) = sim.resolved_terrain() else {
+                return false;
+            };
+            let Some(level) = terrain.cell(x, y).map(|v| v.level) else {
+                return false;
+            };
+            (x - 3..=x + 3).all(|cx| {
+                (y - 3..=y + 3).all(|cy| {
+                    grid.cell(cx, cy).is_some_and(|v| v.ground_walkable)
+                        && terrain.cell(cx, cy).is_some_and(|v| v.level == level)
+                })
+            }) && occupied
+                .iter()
+                .all(|&(px, py)| px.abs_diff(x).max(py.abs_diff(y)) > 6)
+        })
+        .expect("flat deployment site");
+    let id = sim
+        .spawn_object("AMCV", "Americans", x, y, 128, rules)
+        .unwrap();
+    sim.resolve_type_handles(rules);
+    assert!(sim.deploy_mcv(id, rules, registry, &mut FrameEffects::default()));
+    t.phase();
+    let yard = *t
+        .sim()
+        .ext_modules
+        .kratos
+        .holders
+        .iter()
+        .find(|(_, h)| listed(&h.marks, "YARD"))
+        .expect("deployment mark")
+        .0;
+    assert_eq!(
+        t.sim().interner.resolve(t.entity(yard).type_ref()),
+        "GACNST"
+    );
+    let rt = &mut t.world.runtime;
+    let rules = &rt.resources.rules;
+    rt.simulation.finish_undeploy(
+        yard,
+        rules,
+        Some(rules.overlay_registry()),
+        &mut FrameEffects::default(),
+    );
+    t.phase();
+    let truck = *t
+        .sim()
+        .ext_modules
+        .kratos
+        .holders
+        .iter()
+        .find(|(_, h)| listed(&h.marks, "TRUCK"))
+        .expect("undeploy mark")
+        .0;
+    assert_eq!(t.sim().interner.resolve(t.entity(truck).type_ref()), "AMCV");
+    assert_ne!(truck, id);
+}
+
+#[test]
+fn kratos_wasm_real_weighted_spawning_and_override() {
+    assert_eq!(weighted(2, &[0, 0], 1), None);
+    let mut weights = [0; 64];
+    weights[60] = i32::MAX;
+    assert_eq!(weighted(64, &weights, u32::MAX), Some(60));
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KGifts,KSelect,KSameCell
+[KSameCell]
+GiftBox.Types=E2,E1
+GiftBox.RandomType=yes
+GiftBox.Nums=1,2
+GiftBox.RandomWeights=0,3
+GiftBox.Remove=no
+GiftBox.TriggeredTimes=1
+[KGifts]
+GiftBox.Types=E2,E1
+GiftBox.RandomType=yes
+GiftBox.Nums=1,2
+GiftBox.RandomWeights=0,3
+GiftBox.Remove=no
+GiftBox.RandomDelay=1,2
+GiftBox.RandomRange=1
+GiftBox.RandomToEmptyCell=yes
+GiftBox.TriggeredTimes=1
+GiftBox.HealthNumber=19
+GiftBox.AttachEffects=KParent
+GiftBox.AttachChances=100%
+[KParent]
+Mark.Names=Child
+[KSelect]
+OverrideWeapon.Types=120mm,105mm
+OverrideWeapon.Weights=0,1
+OverrideWeapon.Index=0\n",
+        &[],
+        false,
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    assert!(t.grant(a, b, "KGifts"));
+    assert!(t.grant(a, a, "KSelect"));
+    t.phase();
+    assert_eq!(
+        t.entity(a)
+            .kratos_terms()
+            .unwrap()
+            .weapon
+            .as_ref()
+            .unwrap()
+            .1,
+        "105MM"
+    );
+    let children = |t: &Scene| {
+        t.sim()
+            .ext_modules
+            .kratos
+            .holders
+            .iter()
+            .filter_map(|(&id, h)| (h.depth > 0).then_some(id))
+            .collect::<Vec<_>>()
+    };
+    assert!(children(&t).is_empty());
+    let mut seen = vec![];
+    for _ in 0..5 {
+        t.tick(1);
+        seen.push(children(&t).len());
+    }
+    let ids = children(&t);
+    assert_eq!(ids.len(), 3, "counts {seen:?}, {:?}", t.holder(a));
+    let cells: std::collections::BTreeSet<_> = ids
+        .iter()
+        .map(|id| (t.entity(*id).position.rx(), t.entity(*id).position.ry()))
+        .collect();
+    assert_eq!(cells.len(), 3);
+    assert!(!cells.contains(&(t.entity(a).position.rx(), t.entity(a).position.ry())));
+    for id in ids {
+        assert!(listed(&t.holder(id).marks, "CHILD"));
+        assert_eq!(t.sim().interner.resolve(t.entity(id).type_ref()), "E1");
+        assert_eq!(t.entity(id).health.current(), 19);
+        assert_eq!(t.entity(id).owner(), t.entity(b).owner());
+    }
+    // An enemy-owned gift without an explicit radius must still be able
+    // to use a free neighbor when the original placement is refused.
+    assert!(t.grant(a, b, "KSameCell"));
+    t.phase();
+    assert_eq!(
+        children(&t).len(),
+        6,
+        "same-cell creation: {:?}",
+        t.holder(a)
+    );
 }

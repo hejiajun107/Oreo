@@ -109,6 +109,19 @@ fn manager(p: &mut Packet) {
                 p.op = op::ACTIVATE
             }
         }
+        ev::PICK => {
+            // Carry the unspent ticket into the next chunk of up to 16 weights.
+            let mut ticket = p.roll.max(0);
+            for (ix, weight) in a.into_iter().enumerate() {
+                if ticket < weight {
+                    p.op = op::APPLY;
+                    p.out[0] = ix as i32;
+                    return;
+                }
+                ticket = ticket.saturating_sub(weight.max(0));
+            }
+            p.out[0] = ticket;
+        }
         ev::SELECT => {
             // A scan may visit many objects. Distance is measured in world leptons.
             if p.facts & f::FILTER != 0
@@ -207,7 +220,11 @@ fn evaluate(p: &mut Packet) {
             if p.roll < p.chance && a[0] > 0 {
                 p.op = op::REPLACE_SHOT;
                 p.out[0] = a[1];
-                p.out[1] = scale(a[0], p.roll).clamp(0, a[0] - 1)
+                p.out[1] = if a[2] > 0 {
+                    (a[2] - 1).min(a[0] - 1)
+                } else {
+                    scale(a[0], p.roll).clamp(0, a[0] - 1)
+                }
             }
             return;
         }
@@ -359,8 +376,9 @@ fn evaluate(p: &mut Packet) {
             p.out[1] = a[2];
             p.out[2] = a[3].clamp(1, 64)
         }
-        HOST if tick => {
+        HOST if tick && filter => {
             p.op = op::SPAWN;
+            p.out[3] = p.mode;
             p.out[0] = a[0].clamp(0, 64)
         }
         IMMUNE if hit && filter => {
@@ -497,6 +515,7 @@ fn evaluate(p: &mut Packet) {
             p.out[0] = a[0];
             p.out[1] = a[1].max(0)
         }
+        GIFT_BOX if !filter => return,
         GIFT_BOX
             if (death && a[1] != 0)
                 || (tick
@@ -506,6 +525,7 @@ fn evaluate(p: &mut Packet) {
                             <= p.strength.max(1) as i64 * a[2] as i64)) =>
         {
             p.op = op::SPAWN;
+            p.out[3] = p.mode;
             p.out[0] = a[0].clamp(0, 64);
             p.out[1] = (!death && a[3] != 0) as i32;
             p.out[2] = a[4]

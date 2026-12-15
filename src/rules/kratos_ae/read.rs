@@ -385,9 +385,22 @@ fn effect(s: &IniSection, kind: i32, p: &str) -> Option<Effect> {
             a[9] = i32::from(b("InheritTarget", true));
             a[10] = i("RandomRange", 0).clamp(0, 64);
             a[11] = flag("RandomType");
-            e.delay = i("Delay", 0).max(0);
-            e.period = e.delay.max(1);
+            e.mode = flag("RandomToEmptyCell");
+            let pair = super::delay(s, &key("Delay"), &key("RandomDelay"));
+            a[12..14].copy_from_slice(&pair);
+            a[14] = flag("InheritHealthNumber");
+            a[15] = flag("InheritAmmo");
+            e.grants = e.chances;
             e.chances = chances(s, &key("Chances"));
+            e.watch = list("OnlyOpenWhenMarks");
+            e.weights = integers(s, &key("RandomWeights"));
+            if a[11] != 0 {
+                a[0] = if e.nums.is_empty() {
+                    1
+                } else {
+                    e.nums.iter().map(|&v| v.clamp(0, 64)).sum()
+                };
+            }
             if kind == GIFT_BOX && a[3] != 0 {
                 e.limit = 1
             }
@@ -542,7 +555,10 @@ fn effect(s: &IniSection, kind: i32, p: &str) -> Option<Effect> {
             a[0] = flag("OneShotOneKill");
             a[1] = flag("Harmless");
             a[2] = flag("ScanAll");
-            a[3] = flag("Self")
+            if !b("Self", true) {
+                return None;
+            }
+            e.filter.projectile = b("AffectBullet", true);
         }
         BLACK_HOLE => {
             a[0] = i("CaptureSpeed", 12);
@@ -566,7 +582,7 @@ fn effect(s: &IniSection, kind: i32, p: &str) -> Option<Effect> {
             a[1] = flag("Random")
         }
         DESTROY_SELF => {
-            e.delay = i("Delay", s.read_int("DestroySelf", 0));
+            e.delay = i("Delay", s.read_int("DestroySelf", -1));
             if e.delay < 0 {
                 return None;
             }
@@ -582,6 +598,11 @@ fn effect(s: &IniSection, kind: i32, p: &str) -> Option<Effect> {
         ECM => {
             a[0] = flag("Feedback");
             a[1] = i("LockDuration", 0);
+            a[2] = flag("FeedbackToSourceTarget");
+            a[3] = r("ToTechnoChance", 0.0).clamp(0, ONE);
+            a[4] = flag("ForceRetarget");
+            e.filter.projectile = b("AffectBullet", true);
+            e.range[1] = distance("RangeMax", 1.0);
             e.period = i("Rate", 15).max(1);
             e.limit = i("TriggeredTimes", 1);
             e.chance = r("Chance", 0.0).clamp(0, ONE)
@@ -603,7 +624,7 @@ fn effect(s: &IniSection, kind: i32, p: &str) -> Option<Effect> {
             }
             a[0] = e.types.len() as i32;
             a[1] = i("Index", -1);
-            e.nums = integers(s, &key("Weights"))
+            e.weights = integers(s, &key("Weights"))
         }
         PAINTBALL => {
             let [red, green, blue] = s.read_color_rgb(&key("Color"), [0; 3], None);

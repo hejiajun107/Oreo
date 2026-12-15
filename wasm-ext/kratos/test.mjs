@@ -32,6 +32,11 @@ function run(kind, params = {}, args = []) {
 }
 
 // Effect id, name, input changes, parameters, expected primitive and values.
+assert.equal(run(0,{event:12,roll:0},[0,10,20]).out[0],1);
+assert.equal(run(0,{event:12,roll:10},[0,10,20]).out[0],2);
+assert.equal(run(0,{event:12,roll:32},[0,10,20]).out[0],2);
+assert.equal(run(0,{event:12,roll:32},[0,10,20]).op,0);
+assert.equal(run(38,{},[4,-1,4]).out[1],3);
 const cases = [
     [1,"Animation",{event:5},[1,1,1],6,[2]],
     [2,"AttackBeacon",{},[4,1],7,[4,1]],

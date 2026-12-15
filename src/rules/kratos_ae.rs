@@ -95,6 +95,8 @@ pub(crate) struct Effect {
     pub chances: Vec<i32>,
     pub remove: Vec<String>,
     pub nums: Vec<i32>,
+    pub weights: Vec<i32>,
+    pub grants: Vec<i32>,
     pub range: [i32; 2],
     pub filter: Filter,
     pub only: Vec<String>,
@@ -239,6 +241,15 @@ impl Definition {
     }
 }
 impl Catalog {
+    pub fn binding(&self, name: &str) -> Option<&Binding> {
+        self.bindings.get(name).or_else(|| {
+            if name.bytes().any(|b| b.is_ascii_lowercase()) {
+                self.bindings.get(&name.to_ascii_uppercase())
+            } else {
+                None
+            }
+        })
+    }
     pub fn id(&self, name: &str) -> Option<usize> {
         self.ids.get(name).copied()
     }

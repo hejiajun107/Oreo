@@ -581,8 +581,7 @@ impl RuleSet {
         &self.weapon_types[handle.0 as usize]
     }
 
-    /// [`Self::weapon`] of `id`, through `resolved` when this set resolved
-    /// it from `id`; debug builds compare the handle with the name's.
+    /// Use a verified canonical ID and handle when an AE overrides a slot.
     #[inline]
     pub(crate) fn kratos_weapon(&self, id: &str) -> Option<(&str, ResolvedWeapon)> {
         let handle = self.weapon_handle(id)?;
@@ -595,6 +594,8 @@ impl RuleSet {
         ))
     }
 
+    /// [`Self::weapon`] of `id`, through `resolved` when this set resolved
+    /// it from `id`; debug builds compare the handle with the name's.
     #[inline]
     pub(crate) fn resolved_weapon(
         &self,

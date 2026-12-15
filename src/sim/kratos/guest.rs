@@ -18,7 +18,42 @@ thread_local! {
         SimModule::load(CODE,Limits::MAP).map_err(|e|e.to_string()));
 }
 
-pub(super) fn decide(mut packet: Packet) -> Packet {
+// Only memoize import-free decisions with exactly equal packets. One slot
+// per common operation bounds memory even with thousands of distinct effects.
+// No rule ID, entity ID, timer or RNG cursor is ever cached by reference.
+type Cached = Option<(Packet, Packet)>;
+thread_local! {
+    static RECENT:RefCell<[Cached;7]>=const {RefCell::new([const {None};7])};
+}
+
+pub(super) fn decide(packet: Packet) -> Packet {
+    use crate::rules::kratos_ae::abi::{event as ev, kind::*};
+    let slot = match (packet.kind, packet.event) {
+        (MANAGER, ev::LIFE) => 0,
+        (CRATE_BUFF, ev::TICK) => 1,
+        (IMMUNE, ev::TICK) => 2,
+        (MARK, ev::TICK) => 3,
+        (DESELECT, ev::TICK) => 4,
+        (FREEZE, ev::TICK) => 5,
+        (PAINTBALL, ev::TICK) => 6,
+        _ => return invoke(packet),
+    };
+    RECENT.with(|recent| {
+        let mut cache = recent.borrow_mut();
+        if let Some((key, result)) = &cache[slot]
+            && key == &packet
+        {
+            return result.clone();
+        }
+        let result = invoke(packet.clone());
+        if result.op != 0 {
+            cache[slot] = Some((packet, result.clone()));
+        }
+        result
+    })
+}
+
+fn invoke(mut packet: Packet) -> Packet {
     GUEST.with(|guest| {
         let mut vm = guest.borrow_mut();
         let record = DecideRecord {
@@ -99,6 +134,50 @@ impl SimHost for NoImports {
 mod tests {
     use super::*;
     use crate::rules::kratos_ae::abi::{ONE, event, fact, kind, op};
+    #[test]
+    fn kratos_wasm_cache_never_reuses_a_different_packet() {
+        for k in [
+            kind::CRATE_BUFF,
+            kind::IMMUNE,
+            kind::MARK,
+            kind::DESELECT,
+            kind::FREEZE,
+            kind::PAINTBALL,
+            kind::MANAGER,
+        ] {
+            let mut p = Packet {
+                kind: k,
+                event: if k == kind::MANAGER {
+                    event::LIFE
+                } else {
+                    event::TICK
+                },
+                facts: fact::READY,
+                health: 1,
+                strength: 1,
+                ..Packet::default()
+            };
+            p.args[1] = ONE;
+            for n in [40, 40, 10, 40, 0, 0] {
+                p.args[0] = n;
+                let actual = decide(p.clone());
+                assert_eq!(actual, invoke(p.clone()));
+                if k != kind::MANAGER {
+                    let variant = invoke(Packet {
+                        age: 7,
+                        used: 6,
+                        limit: 1,
+                        roll: 42,
+                        health: 0,
+                        ready: 66,
+                        frame: 107,
+                        ..p.clone()
+                    });
+                    assert_eq!((variant.op, variant.out), (actual.op, actual.out));
+                }
+            }
+        }
+    }
     #[test]
     fn kratos_wasm_real_sandbox_reduces_only_incoming_damage() {
         let p = Packet {

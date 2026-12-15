@@ -42,6 +42,26 @@ impl Simulation {
         let Some(e) = d.effects.get(c.effect) else {
             return;
         };
+        // A delayed acquisition must still have a live attachment and an
+        // empty slot. A superseded/expired command must never create an
+        // orphan stand, leave an idle anim or permanently change an object.
+        let acquires = c.operation == op::CHANGE
+            || c.operation == op::SPAWN && e.kind == STAND
+            || c.operation == op::ANIM && e.kind == ANIMATION && c.values[0] == 1;
+        if acquires
+            && !self.ext_modules.kratos.holders.get(&c.id).is_some_and(|h| {
+                h.effects.iter().any(|a| {
+                    a.serial == c.serial
+                        && a.active
+                        && !a.discard
+                        && a.clocks
+                            .get(c.effect)
+                            .is_some_and(|clock| clock.child == 0 && clock.previous.is_none())
+                })
+            })
+        {
+            return;
+        }
         let mut apply = Apply {
             sim: self,
             rules,
@@ -102,9 +122,6 @@ impl Simulation {
                         apply.sim.kratos_stop_anim(c.child, rules)
                     } else if c.child != c.id {
                         apply.remove(c, c.child, out[0] == 0)
-                    }
-                    if let Some(clock) = apply.sim.ext_modules.kratos.clock(c) {
-                        clock.child = 0
                     }
                 }
             }
@@ -383,9 +400,6 @@ impl Apply<'_, '_> {
         };
         if e.kind == ANIMATION && slot == 3 && c.child != 0 {
             self.sim.kratos_stop_anim(c.child, self.rules);
-            if let Some(clock) = self.sim.ext_modules.kratos.clock(c) {
-                clock.child = 0
-            }
         }
         let Some(name) = e.types.get(slot).filter(|s| !s.is_empty()) else {
             return;
@@ -560,10 +574,44 @@ impl Apply<'_, '_> {
                 },
             )
             .is_some()
+            && c.operation == op::CHANGE
             && let Some(clock) = self.sim.ext_modules.kratos.clock(c)
         {
-            clock.previous = (c.operation == op::CHANGE).then_some(current);
+            clock.previous = Some(current);
         }
+    }
+    fn gift_position(&self, c: Command, radius: i32, roll: u32, empty: bool) -> (u16, u16) {
+        if radius == 0 {
+            return c.cell;
+        }
+        let side = (radius * 2 + 1) as u32;
+        let count = side * side;
+        // Search a bounded area in deterministic order with a random start.
+        // Placement still passes the normal native admission checks.
+        let offset = roll % count;
+        for i in 0..count {
+            let ix = (offset + i) % count;
+            let (x, y) = shifted(
+                c.cell,
+                ((ix % side) as i32 - radius) * 256,
+                ((ix / side) as i32 - radius) * 256,
+            );
+            if !empty
+                || self
+                    .sim
+                    .path_grid()
+                    .and_then(|g| g.cell(x, y))
+                    .is_some_and(|v| v.ground_walkable)
+                    && self.sim.substrate.occupancy.is_empty_on_layer(
+                        x,
+                        y,
+                        crate::sim::movement::locomotor::MovementLayer::Ground,
+                    )
+            {
+                return (x, y);
+            }
+        }
+        c.cell
     }
     fn spawn(&mut self, c: Command, e: &Effect) {
         if c.depth >= MAX_DEPTH || c.values[0] <= 0 || self.sim.ext_modules.kratos.spawn_left == 0 {
@@ -582,46 +630,52 @@ impl Apply<'_, '_> {
                 }
             }
         }
-        let mut remaining = c.values[0]
+        let total = c.values[0]
             .min(64)
             .min(self.sim.ext_modules.kratos.spawn_left as i32);
+        let parent = Subject::read(self.sim, self.rules, c.id);
         let mut spawned = false;
-        for (slot, name) in types.iter().enumerate() {
-            if remaining <= 0 {
-                break;
-            }
-            if e.kind != STAND
-                && e.args[11] != 0
-                && slot != draw(c.serial, c.id, c.frame, 99) as usize % types.len()
-            {
-                continue;
-            }
-            let Some(handle) = self.rules.type_handle(name) else {
-                continue;
-            };
-            let count = if e.kind == STAND {
-                1
-            } else {
-                e.nums.get(slot).copied().unwrap_or(1).clamp(0, remaining)
-            };
-            for _ in 0..count {
-                remaining -= 1;
-                let roll = draw(c.serial, c.id, c.frame, remaining as u32);
-                if (roll % ONE as u32) as i32 >= e.chances.get(slot).copied().unwrap_or(ONE) {
-                    continue;
+        let mut selected = Vec::with_capacity(total as usize);
+        if e.kind != STAND && e.args[11] != 0 {
+            for i in 0..total {
+                if let Some(slot) = weighted(
+                    types.len(),
+                    &e.weights,
+                    draw(c.serial, c.id, c.frame, 100 + i as u32),
+                ) {
+                    selected.push(slot);
                 }
-                let position = if e.kind == STAND {
-                    shifted(c.cell, e.offset[0], e.offset[1])
-                } else {
-                    let span = (e.args[10].clamp(0, 64) * 2 + 1) as u32;
-                    let delta = |n: u32| ((n % span) as i32 - (span / 2) as i32) * 256;
-                    shifted(c.cell, delta(roll), delta(roll.rotate_left(16)))
-                };
-                let Some(id) = self
+            }
+        } else {
+            for slot in 0..types.len() {
+                let count = e
+                    .nums
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(1)
+                    .clamp(0, total - selected.len() as i32);
+                selected.extend(std::iter::repeat_n(slot, count as usize));
+            }
+        }
+        for (ix, slot) in selected.into_iter().enumerate() {
+            let Some(handle) = self.rules.type_handle(&types[slot]) else {
+                continue;
+            };
+            let roll = draw(c.serial, c.id, c.frame, (total - 1 - ix as i32) as u32);
+            if (roll % ONE as u32) as i32 >= e.chances.get(slot).copied().unwrap_or(ONE) {
+                continue;
+            }
+            let position = if e.kind == STAND {
+                shifted(c.cell, e.offset[0], e.offset[1])
+            } else {
+                self.gift_position(c, e.args[10].clamp(0, 64), roll, c.values[3] != 0)
+            };
+            let place = |world: &mut Self, pos: (u16, u16)| {
+                world
                     .run(
                         c,
                         act::CREATE_OBJECT,
-                        cell_ref(position.0, position.1),
+                        cell_ref(pos.0, pos.1),
                         Params {
                             id: handle.0 as i32,
                             arg: 255,
@@ -629,40 +683,66 @@ impl Apply<'_, '_> {
                         },
                     )
                     .and_then(|n| (n > 0).then_some(n as u64))
-                else {
-                    continue;
-                };
-                spawned = true;
-                self.sim.ext_modules.kratos.spawn_left -= 1;
-                self.sim
-                    .ext_modules
-                    .kratos
-                    .holders
-                    .entry(id)
-                    .or_default()
-                    .depth = c.depth + 1;
+            };
+            let Some(id) = place(self, position).or_else(|| {
+                // Native placement can refuse a gift on top of a vehicle
+                // owned by a different house. Retry once on free ground,
+                // never force placement or change the assigned house.
                 if e.kind == STAND {
-                    if let Some(clock) = self.sim.ext_modules.kratos.clock(c) {
-                        clock.child = id
-                    }
-                } else if let Some(unit) = Subject::read(self.sim, self.rules, id) {
-                    let health = if e.args[8] > 0 {
-                        e.args[8]
-                    } else {
-                        (unit.strength as i64 * e.args[7] as i64 / ONE as i64)
-                            .clamp(1, unit.strength as i64) as i32
-                    };
-                    if let Some(child) = self.sim.substrate.entities.get_mut(id) {
-                        child.health.set(health.clamp(1, unit.strength))
+                    return None;
+                }
+                let alternative =
+                    self.gift_position(c, e.args[10].clamp(1, 64), roll.rotate_left(9), true);
+                if alternative == position {
+                    return None;
+                }
+                place(self, alternative)
+            }) else {
+                continue;
+            };
+            spawned = true;
+            self.sim.ext_modules.kratos.spawn_left -= 1;
+            self.sim
+                .ext_modules
+                .kratos
+                .holders
+                .entry(id)
+                .or_default()
+                .depth = c.depth + 1;
+            if e.kind == STAND {
+                if let Some(clock) = self.sim.ext_modules.kratos.clock(c) {
+                    clock.child = id
+                }
+            } else if let Some(unit) = Subject::read(self.sim, self.rules, id) {
+                let health = if e.args[14] != 0 && parent.is_some_and(|p| p.health > 0) {
+                    parent.map_or(unit.strength, |p| p.health)
+                } else if e.args[8] > 0 {
+                    e.args[8]
+                } else {
+                    (unit.strength as i64 * e.args[7] as i64 / ONE as i64)
+                        .clamp(1, unit.strength as i64) as i32
+                };
+                if let Some(child) = self.sim.substrate.entities.get_mut(id) {
+                    child.health.set(health.clamp(1, unit.strength));
+                    if e.args[15] != 0
+                        && let Some(src) = parent
+                        && let Some(ammo) = child.ammo_mut()
+                    {
+                        ammo.set_clamped(src.ammo as i64, ammo.max());
                     }
                 }
-                if (e.kind == STAND && e.args[3] & 1 != 0 || e.kind != STAND && e.args[9] != 0)
-                    && let Some(target) = c.target
-                {
-                    self.order(c, id, target, true)
-                }
-                self.attach(c, id, &e.attach, &[], &e.remove, c.id, c.initial);
             }
+            if (e.kind == STAND && e.args[3] & 1 != 0 || e.kind != STAND && e.args[9] != 0)
+                && let Some(target) = c.target
+            {
+                self.order(c, id, target, true)
+            }
+            let chances = if e.kind == STAND {
+                &e.chances
+            } else {
+                &e.grants
+            };
+            self.attach(c, id, &e.attach, chances, &e.remove, c.id, c.initial);
         }
         if e.kind == GIFT_BOX && spawned && c.values[1] != 0 {
             self.remove(c, c.id, c.values[2] == 0)

@@ -349,20 +349,20 @@ impl Apply<'_, '_> {
     fn projectiles(&mut self, c: Command, e: &Effect) {
         let mut targets = vec![];
         let direct = self.sim.projectiles.get(c.id).is_some();
+        let frame = self.sim.session.binary_frame();
         for (&id, bullet) in self.sim.projectiles.iter() {
             if direct && id != c.id || self.sim.object_is_pending_delete(id) {
                 continue;
             }
             let source = bullet.source_id();
-            let house = bullet
-                .firer_house()
-                .or_else(|| self.sim.entities().get(source).map(GameEntity::owner));
-            if !direct
-                && house.is_some_and(|owner| {
-                    self.sim
-                        .house_alliances
-                        .is_allied(&self.sim.interner, c.owner, owner)
-                })
+            if c.operation == op::DEFLECT
+                && self
+                    .sim
+                    .ext_modules
+                    .kratos
+                    .deflected_until
+                    .get(&id)
+                    .is_some_and(|&until| until > frame)
             {
                 continue;
             }
@@ -370,6 +370,21 @@ impl Apply<'_, '_> {
             let d = distance(center(c.cell), [pos.x, pos.y]);
             if !direct && !inside(d, e.range) {
                 continue;
+            }
+            if !direct {
+                let Some(subject) = Subject::read(self.sim, self.rules, id) else {
+                    continue;
+                };
+                let marks = self
+                    .sim
+                    .ext_modules
+                    .kratos
+                    .holders
+                    .get(&id)
+                    .map_or(&[][..], |h| h.marks.as_slice());
+                if !e.filter.accepts(self.sim, subject, c.owner, marks) {
+                    continue;
+                }
             }
             if c.operation == op::INTERCEPT
                 && e.args[2] == 0
@@ -395,8 +410,32 @@ impl Apply<'_, '_> {
                 op::DEFLECT | op::PULL => {
                     let aim = if c.operation == op::PULL {
                         Some(c.id)
+                    } else if c.values[0] != 0 && e.args[2] != 0 {
+                        self.sim
+                            .entities()
+                            .get(c.source)
+                            .and_then(|u| match u.attack_target.target() {
+                                Some(TargetKind::Entity(other)) => Some(other),
+                                _ => None,
+                            })
+                            .or(Some(source))
                     } else if c.values[0] != 0 {
                         Some(source)
+                    } else if (draw(c.serial, id, c.frame, 0xeded) % ONE as u32) < e.args[3] as u32
+                    {
+                        let old_target = self.sim.projectiles.get(id).map(|b| b.target());
+                        let choices: Vec<_> = self
+                            .targets(c, e)
+                            .into_iter()
+                            .filter_map(|(_, tid)| {
+                                (e.args[4] == 0
+                                    || old_target != Some(ProjectileTarget::Entity(tid)))
+                                .then_some(tid)
+                            })
+                            .collect();
+                        choices
+                            .get(draw(c.serial, id, c.frame, 0x1ad) as usize % choices.len().max(1))
+                            .copied()
                     } else {
                         None
                     };
@@ -435,6 +474,13 @@ impl Apply<'_, '_> {
                         )
                     });
                     self.sim.projectiles.kratos_redirect(id, target, pos);
+                    if c.operation == op::DEFLECT && c.values[1] > 0 {
+                        self.sim
+                            .ext_modules
+                            .kratos
+                            .deflected_until
+                            .insert(id, frame.saturating_add(c.values[1] as u32));
+                    }
                 }
                 op::AREA_ATTACH => {
                     if c.values[1] >= 0 && index >= c.values[1] as usize {

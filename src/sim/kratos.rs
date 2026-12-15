@@ -38,7 +38,11 @@ const MAX_SPAWN_ALIVE: usize = 4096;
 pub(crate) struct Manager {
     holders: BTreeMap<u64, Holder>,
     flights: BTreeMap<u64, spatial::Flight>,
+    deflected_until: BTreeMap<u64, u32>,
     commands: VecDeque<Command>,
+    // At most one release per successfully acquired handle. Each consumes
+    // its clock's handle immediately, so pressure cannot duplicate it.
+    releases: VecDeque<Command>,
     next: u64,
     #[serde(skip)]
     executing: bool,
@@ -308,6 +312,35 @@ fn choose(pair: [i32; 2], random: u32) -> u32 {
     let span = pair[1].saturating_sub(pair[0]).max(0) as u32;
     (pair[0].max(0) as u32).saturating_add(random % (span + 1))
 }
+/// Roll a bounded ticket on the host. The guest chooses the type, even for
+/// lists longer than its fixed argument array.
+fn weighted(count: usize, weights: &[i32], random: u32) -> Option<usize> {
+    let weight = |ix: usize| weights.get(ix).copied().unwrap_or(1).clamp(0, 1_000_000);
+    let count = count.min(MAX_LINKS + 2);
+    let total = (0..count).map(weight).sum::<i32>();
+    if total <= 0 {
+        return None;
+    }
+    let mut roll = (random % total as u32) as i32;
+    for start in (0..count).step_by(16) {
+        let mut p = Packet {
+            kind: MANAGER,
+            event: ev::PICK,
+            roll,
+            ..Packet::default()
+        };
+        for (ix, w) in p.args.iter_mut().take(count - start).enumerate() {
+            *w = weight(start + ix);
+        }
+        let result = decide(p);
+        if result.op == op::APPLY {
+            let index = start + result.out[0].clamp(0, 15) as usize;
+            return (index < count).then_some(index);
+        }
+        roll = result.out[0];
+    }
+    None
+}
 fn money_ok(money: i32, limit: i32) -> bool {
     if limit >= 0 {
         money >= limit
@@ -376,7 +409,9 @@ impl Manager {
     pub(crate) fn is_empty(&self) -> bool {
         self.holders.is_empty()
             && self.flights.is_empty()
+            && self.deflected_until.is_empty()
             && self.commands.is_empty()
+            && self.releases.is_empty()
             && self.next == 0
     }
     pub(crate) fn checksum(&self) -> Option<u32> {

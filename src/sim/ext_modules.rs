@@ -138,6 +138,7 @@ use crate::sim::rng::SimRng;
 use crate::sim::world::{FrameEffects, Simulation};
 
 mod triggers;
+mod sync_trace;
 use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::entity_store::EntityStore;
 use crate::sim::ext_modules::held::maintain_ext_module_anims;
@@ -488,6 +489,8 @@ fn page_digest(page: &[u8]) -> u32 {
 /// variables they own.
 #[derive(Default)]
 pub struct ExtModules {
+    // Local diagnostics only. Excluded from saves, hashes and presentation clones.
+    sync_trace: sync_trace::Trace,
     slots: Vec<Slot>,
     modifiers: ModifierStore,
     vars: VarStore,
@@ -1344,7 +1347,9 @@ impl SimHost for Host<'_, '_> {
     }
 
     fn random(&mut self, lo: i32, hi: i32) -> i32 {
-        self.rng.next_range_i32_inclusive(lo, hi)
+        let value = self.rng.next_range_i32_inclusive(lo, hi);
+        self.sim.ext_modules.sync_trace.random(self.source, lo, hi, value);
+        value
     }
 
     /// Appendix 1.1 `log`: a line in the in-game log. It goes to the game's

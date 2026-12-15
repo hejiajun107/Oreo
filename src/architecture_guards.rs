@@ -500,6 +500,8 @@ fn engine_platform_and_process_reads_have_pinned_files() {
             &[
                 // Tool and settings paths, and the log filter.
                 "assets/xcc_database.rs",
+                // The trace destination only selects a local diagnostic sink.
+                "sim/ext_modules/sync_trace.rs",
                 "sim/parity_digest.rs",
                 "util/config.rs",
                 "util/logging.rs",

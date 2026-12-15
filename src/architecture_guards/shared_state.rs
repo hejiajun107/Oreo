@@ -487,6 +487,12 @@ const SHARED_STATE_PINS: &[(&str, usize, &str)] = &[
          the digest and sizes the simulation reads are fixed at binding",
     ),
     (
+        "sim/ext_modules/sync_trace.rs",
+        3,
+        "the per-match diagnostic recorder serializes its file and call summaries \
+         at the read-only checksum boundary; no simulation, save or checksum reads them",
+    ),
+    (
         "sim/frame_profile.rs",
         4,
         "the opt-in frame profiler's clock for the running object pass; wall time \

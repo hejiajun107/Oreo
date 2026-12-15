@@ -957,6 +957,7 @@ impl Simulation {
             if batch.is_empty() {
                 break;
             }
+            self.ext_modules.sync_trace.events(source, &batch);
             delivered += batch.len();
             let used = self.with_ext_module(
                 rules,

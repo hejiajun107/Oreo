@@ -604,7 +604,7 @@ impl GameEntity {
     pub(crate) fn module_weapons_disabled(&self) -> bool {
         self.with_module_flag(
             Stat::DisableWeapons,
-            self.kratos_terms().is_some_and(|t| t.disarm),
+            self.kratos_terms().is_some_and(|t| t.disarm || t.freeze),
         )
     }
 

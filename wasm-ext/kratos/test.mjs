@@ -109,6 +109,14 @@ assert.equal(run(29,{event:4,mode:1,chance:2500}).op,0);
 assert.equal(run(36,{},[2,1]).op,0);
 assert.equal(run(37,{},[100]).op,0);
 assert.equal(run(44,{event:9}).op,40);
+// A shield may only absorb the part it has paid for. Hitpoint mode
+// spends the same counter without protecting the receiver.
+const shield = [0,0,-1,0,0,2,-1,5000,10000];
+assert.deepEqual(run(6,{event:4,counter:10,damage:50},shield).out.slice(0,2),[0,40]);
+assert.deepEqual(run(6,{event:4,counter:60,damage:50},shield).out.slice(0,2),[35,25]);
+shield[5] = 1;
+assert.deepEqual(run(6,{event:4,counter:60,damage:50},shield).out.slice(0,2),[35,50]);
+assert.equal(run(37,{money:100},[-100]).op,0);
 assert.equal(run(99999).op,0);
 header.setInt32(144,0,true);
 header.setInt32(152,4,true);

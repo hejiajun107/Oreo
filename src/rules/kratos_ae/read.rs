@@ -291,6 +291,21 @@ fn effect(s: &IniSection, kind: i32, p: &str) -> Option<Effect> {
                 "STRENGTH" | "MAXHP" => 4,
                 _ => 0,
             };
+            if kind == COUNTER {
+                a[5] = choice(
+                    &text("Reaction", "NORMAL"),
+                    &["NORMAL", "HITPOINT", "SHIELD"],
+                );
+                a[6] = i("Reaction.Limit", -1);
+                a[7] = r("Reaction.Protect", 1.0).clamp(0, ONE);
+                a[8] = r("Reaction.Percent", 1.0).max(0);
+                let bounds = integers(s, &key("RemoveWhenNum"));
+                a[9] = bounds.first().copied().unwrap_or(0);
+                a[10] = bounds.get(1).copied().unwrap_or(-1);
+                a[11] = i32::from(!b("AttachIfNotFound", true));
+                e.only = list("Reaction.OnlyReactionWarheads");
+                e.except = list("Reaction.NotReactionWarheads");
+            }
             e.limit = 1;
         }
         COUNT_TRIGGER | AMMO_TRIGGER => {
@@ -303,18 +318,23 @@ fn effect(s: &IniSection, kind: i32, p: &str) -> Option<Effect> {
             let range = integers(s, &key("Range"));
             a[0] = *range.first()?;
             a[1] = *range.get(1).unwrap_or(&a[0]);
-            a[2] = i("Num", 0);
+            e.mode = multiple(&text("Action", "ADD"));
+            a[2] = if matches!(e.mode, 3 | 4) {
+                r("Num", 1.0)
+            } else {
+                i("Num", 0)
+            };
             a[3] = flag("ResetNum");
             a[4] = flag("RemoveCounter");
-            e.mode = multiple(&text("Action", "ADD"));
         }
         DAMAGE_SELF => {
             a[0] = i("Damage", 1);
             a[1] = flag("Peaceful");
             e.period = i("ROF", 0).max(1);
             e.types = list("Warhead");
-            a[2] = flag("IgnoreArmor");
-            a[3] = i32::from(b("Decloak", true))
+            a[2] = i32::from(b("IgnoreArmor", true));
+            a[3] = i32::from(b("Decloak", true));
+            a[4] = flag("FirepowerMultiplier");
         }
         EXTRA_FIRE => {
             e.types = list("Primary");

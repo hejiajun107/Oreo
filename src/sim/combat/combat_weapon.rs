@@ -313,6 +313,7 @@ impl ParasiteVictimFacts {
                 && target.health.current() != 0
                 && target.parasite.eater().is_none()
                 && target_obj.parasiteable
+                && !target.kratos_resists_parasites()
                 && target.bunker.link().installed_in().is_none(),
             on_water_set,
         }

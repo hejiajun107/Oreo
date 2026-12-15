@@ -20,7 +20,10 @@ impl Event<'_> {
 }
 fn listens(kind: i32, event: i32) -> bool {
     match event {
-        ev::INCOMING => matches!(kind, IMMUNE | REVENGE | DAMAGE_REACTION | DAMAGE_CONTROL),
+        ev::INCOMING => matches!(
+            kind,
+            COUNTER | IMMUNE | REVENGE | DAMAGE_REACTION | DAMAGE_CONTROL
+        ),
         ev::HIT => kind == ANIMATION,
         ev::DEALT => kind == VAMPIRE,
         ev::FIRE => matches!(kind, EXTRA_FIRE | FIRE_SUPER),
@@ -98,6 +101,13 @@ impl Plan<'_> {
             IMMUNE | DAMAGE_CONTROL | DAMAGE_REACTION | REVENGE => {
                 matches_warhead(e, self.event.warhead)
             }
+            COUNTER if event == ev::INCOMING => {
+                if e.args[5] == 0 || counter.is_none() {
+                    return;
+                }
+                matches_warhead(e, self.event.warhead)
+            }
+            COUNTER => counter.is_some(),
             COUNT_TRIGGER => counter.is_some(),
             COPY | TRACE => {
                 resolve_party(e.args[0], unit.id, item.source, item.initial_source, target)
@@ -267,7 +277,11 @@ impl Plan<'_> {
                 return;
             }
             op::DISARM => {
-                self.terms.disarm = true;
+                if e.kind == NO_MONEY_NO_TALK {
+                    self.terms.money_required = e.args[0];
+                } else {
+                    self.terms.disarm = true;
+                }
                 return;
             }
             op::HIDE => {
@@ -313,6 +327,9 @@ impl Plan<'_> {
                     h.counters.insert(watch.to_string(), out[0]);
                 }
                 if p.op == op::WRITE_COUNTER {
+                    if event == ev::INCOMING {
+                        self.event.damage = out[1];
+                    }
                     return;
                 }
             }

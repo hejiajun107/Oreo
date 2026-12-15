@@ -208,6 +208,7 @@ pub(crate) struct Terms {
     pub decloak: bool,
     pub freeze: bool,
     pub disarm: bool,
+    pub money_required: i32,
     pub immunity: i32,
     pub crush: i32,
     pub crushable: i32,
@@ -228,6 +229,7 @@ impl Default for Terms {
             decloak: false,
             freeze: false,
             disarm: false,
+            money_required: 0,
             immunity: 0,
             crush: 0,
             crushable: 0,
@@ -250,6 +252,23 @@ impl GameEntity {
     }
     pub(crate) fn kratos_frozen(&self) -> bool {
         self.kratos_terms().is_some_and(|t| t.freeze)
+    }
+    pub(crate) fn kratos_resists_parasites(&self) -> bool {
+        self.kratos_terms()
+            .is_some_and(|terms| terms.immunity & (1 << 5) != 0)
+    }
+    pub(crate) fn kratos_resists_lift(&self) -> bool {
+        self.kratos_terms()
+            .is_some_and(|terms| terms.immunity & (1 << 7) != 0)
+    }
+    pub(crate) fn kratos_money_gate(&self, base: i32) -> i32 {
+        self.kratos_terms().map_or(base, |terms| {
+            if terms.money_required != 0 {
+                terms.money_required
+            } else {
+                base
+            }
+        })
     }
     pub fn kratos_unpickable(&self) -> bool {
         self.kratos_terms().is_some_and(|t| t.unpickable)

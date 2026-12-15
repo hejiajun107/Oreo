@@ -340,7 +340,7 @@ impl<'a> FireSubject<'a> {
             fire_in_transport: weapon.fire_in_transport,
             area_fire: weapon.area_fire,
             is_mag_beam: weapon.is_mag_beam,
-            no_money_no_talk: weapon.no_money_no_talk,
+            no_money_no_talk: self.firer.kratos_money_gate(weapon.no_money_no_talk),
             dont_need_money: weapon.dont_need_money,
             warhead: warhead.map(|warhead| WarheadFacts {
                 mind_control: warhead.mind_control,

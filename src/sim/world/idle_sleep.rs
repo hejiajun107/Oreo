@@ -662,7 +662,7 @@ pub(super) fn extension_ai_acts(
     if entity.seldom.ares.bounty_display.has_pending() {
         return true;
     }
-    if rules.kratos() && object.kratos_freeze().frozen() {
+    if rules.kratos() && (entity.kratos_frozen() || object.kratos_freeze().frozen()) {
         return true;
     }
     if !rules.ares() {

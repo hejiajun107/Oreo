@@ -51,7 +51,7 @@ impl Simulation {
         let out = c.values;
         match c.operation {
             op::ANIM => apply.anim(c, e),
-            op::HARM => apply.damage(c, c.id, c.source, out[0], e.types.first(), out[1] != 0),
+            op::HARM => apply.harm(c, e),
             op::HEAL => apply.heal(c, c.id, out[0]),
             op::REMOVE => apply.remove(c, c.id, out[0] != 0),
             op::SHOOT => apply.shoot(c, e),
@@ -281,6 +281,30 @@ impl Apply<'_, '_> {
             self.damage(c, id, c.id, amount.saturating_abs(), None, false)
         }
     }
+    fn harm(&mut self, c: Command, e: &Effect) {
+        let mut amount = c.values[0];
+        if c.values[4] != 0
+            && let Some(source) = self.sim.entities().get(c.source)
+        {
+            amount = (f64::from(amount) * source.effect_firepower_multiplier()) as i32;
+        }
+        if amount > 0
+            && c.values[3] != 0
+            && let Some(target) = self.sim.entities().get(c.id)
+            && let Some(obj) = entity_object_type(&self.sim.interner, target, self.rules)
+        {
+            let frame = self.sim.session.binary_frame() as i32;
+            self.sim.substrate.update_cloak(c.id, |cloak| {
+                cloak.start_uncloaking(
+                    frame,
+                    obj.cloaking_speed,
+                    obj.cloaking_stages(self.rules.general.cloaking_stages),
+                    false,
+                )
+            });
+        }
+        self.damage(c, c.id, c.source, amount, e.types.first(), c.values[1] != 0);
+    }
     pub(super) fn damage(
         &mut self,
         c: Command,
@@ -308,11 +332,36 @@ impl Apply<'_, '_> {
             self.rules.warhead_index(name)
         } else {
             self.rules
-                .warhead_index("C4")
+                .warhead_index(&self.rules.bridge_warheads.c4_name)
                 .or_else(|| self.rules.warhead_index("SA"))
                 .or_else(|| self.rules.warhead_at(0).map(|_| 0))
         };
         if let Some(index) = index {
+            let source = self.sim.entities().get(from).map(|e| (from, e.owner()));
+            if c.operation == op::HARM && c.values[2] != 0 {
+                let Some(wh) = self.rules.warhead_at(index) else {
+                    return;
+                };
+                let event = crate::sim::combat::EntityDamageEvent::direct_receiver(
+                    id,
+                    amount,
+                    0,
+                    source.map_or(crate::sim::combat::RAD_NO_ATTACKER, |s| s.0),
+                    source.map(|s| s.1),
+                    self.sim.interner.intern(&wh.id),
+                    crate::sim::combat::ReceiverCallFlags {
+                        ignore_defenses: true,
+                        arg6: false,
+                    },
+                );
+                self.sim.commit_direct_damage_receiver(
+                    self.rules,
+                    self.overlays,
+                    event,
+                    self.effects,
+                );
+                return;
+            }
             self.run(
                 c,
                 act::DAMAGE,
@@ -320,7 +369,7 @@ impl Apply<'_, '_> {
                 Params {
                     id: index as i32,
                     value: amount as i64,
-                    other: from as i64,
+                    other: source.map_or(0, |s| s.0 as i64),
                     ..Params::default()
                 },
             );

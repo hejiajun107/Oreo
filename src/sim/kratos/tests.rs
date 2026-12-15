@@ -16,6 +16,9 @@ fn scene(fragment: &str) -> Option<Scene> {
     patched(fragment, &[])
 }
 fn patched(fragment: &str, edits: &[(&str, &str)]) -> Option<Scene> {
+    patched_with_lua(fragment, edits, true)
+}
+fn patched_with_lua(fragment: &str, edits: &[(&str, &str)], with_lua: bool) -> Option<Scene> {
     let (retail, assets) = crate::rules::retail_ini_fixture::retail_assets()?;
     let scratch = tempfile::tempdir().expect("temporary Kratos mod folder");
     let rules = assets
@@ -53,7 +56,9 @@ fn patched(fragment: &str, edits: &[(&str, &str)]) -> Option<Scene> {
             &b"function on_start() vera.log('kratos-test-lua') end\n"[..],
         ),
     ] {
-        std::fs::write(scratch.path().join(name), content).unwrap()
+        if with_lua || name != "rules.lua" {
+            std::fs::write(scratch.path().join(name), content).unwrap()
+        }
     }
     let mut world = load_with_mod_folder(
         &retail,
@@ -548,9 +553,13 @@ AttachEffectTypes=KDenied\n",
     assert!(listed(&t.holder(b).marks, "IMPACTED"));
     assert!(listed(&t.holder(a).marks, "FIRED"));
     assert!(listed(&t.holder(a).marks, "DEPLOYED"));
-    assert!(t.entity(a).module_weapons_disabled());
+    assert_eq!(t.entity(a).kratos_money_gate(100), 2000000);
+    assert!(
+        !t.entity(a).module_weapons_disabled(),
+        "DontNeedMoney weapons retain their exception"
+    );
     t.tick(5);
-    assert!(!t.entity(a).module_weapons_disabled());
+    assert_eq!(t.entity(a).kratos_money_gate(100), 100);
 }
 
 #[test]
@@ -929,4 +938,101 @@ FireSuperWeapon.InitDelay=20\n",
             .effect_speed_multiplier(),
         0.7
     );
+}
+
+#[test]
+fn kratos_wasm_real_shield_depletes_and_damage_self_obeys_armor() {
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KPool,KRaw,KNormal,KPower
+[KPool]
+Counter.Mark=Guard
+Counter.Num=60
+Counter.Reaction=SHIELD
+Counter.Reaction.OnlyReactionWarheads=AP
+[KPower]
+Status.FirepowerMultiplier=150%
+[KRaw]
+DamageSelf.Damage=20
+DamageSelf.ROF=30
+DamageSelf.Warhead=SA
+DamageSelf.FirepowerMultiplier=yes
+[KNormal]
+DamageSelf.Damage=20
+DamageSelf.ROF=30
+DamageSelf.Warhead=SA
+DamageSelf.IgnoreArmor=no\n",
+        &[],
+        false,
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    assert!(t.sim().ext_modules.is_empty());
+    assert!(t.grant(a, a, "KPool"));
+    t.phase();
+    let hp = t.entity(a).health.current();
+    t.damage(a, b, 40, "AP");
+    assert_eq!(t.entity(a).health.current(), hp);
+    assert_eq!(t.holder(a).counters["GUARD"], 20);
+    t.damage(a, b, 40, "AP");
+    assert!(t.entity(a).health.current() < hp);
+    assert_eq!(t.holder(a).counters["GUARD"], 0);
+    assert!(t.grant(a, a, "KPower"));
+    t.phase();
+    let hp = t.entity(b).health.current();
+    assert!(t.grant(b, a, "KRaw"));
+    t.phase();
+    assert_eq!(hp - t.entity(b).health.current(), 30);
+    let hp = t.entity(b).health.current();
+    assert!(t.grant(b, b, "KNormal"));
+    t.phase();
+    assert!((1..20).contains(&(hp - t.entity(b).health.current())));
+}
+#[test]
+fn kratos_wasm_real_without_lua_movement_and_crush_level() {
+    use crate::sim::movement::bump_crush::{CrushCapability, CrushTarget, can_crush_with_effects};
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KDozer,KResist,KVector
+[KDozer]
+Status.CrushLevel=1
+[KResist]
+Status.CrushableLevel=1
+[KVector]
+Vector.MoveTo=48,0,0
+Vector.TriggeredTimes=1\n",
+        &[],
+        false,
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    let crush = |t: &Scene, ally, iron| {
+        can_crush_with_effects(
+            CrushCapability::new(true, false),
+            CrushTarget {
+                category: EntityCategory::Unit,
+                crushable: false,
+                deploy_crush_immune: false,
+                omni_crush_resistant: false,
+                iron_curtained: iron,
+                owner: t.entity(b).owner(),
+            },
+            t.entity(a),
+            Some(t.entity(b)),
+            |_| ally,
+        )
+    };
+    assert!(!crush(&t, false, false));
+    assert!(t.grant(a, a, "KDozer"));
+    t.phase();
+    assert!(crush(&t, false, false));
+    assert!(!crush(&t, true, false));
+    assert!(!crush(&t, false, true));
+    assert!(t.grant(b, b, "KResist"));
+    assert!(t.grant(a, a, "KVector"));
+    let old = t.pose(a);
+    t.phase();
+    assert!(!crush(&t, false, false));
+    t.tick(2);
+    assert_ne!(t.pose(a)[0], old[0]);
 }

@@ -141,6 +141,30 @@ fn evaluate(p: &mut Packet) {
     let end = p.event == ev::END;
     // Continuous state is rebuilt each tick, so detaching only removes its own contribution.
     match p.kind {
+        COUNTER if hit && filter && a[5] > 0 && p.counter > 0 && a[8] > 0 => {
+            // The counter is denominated in its own units. Only the amount
+            // actually paid by a shield can reduce damage, even on overkill.
+            let eligible = if a[6] >= 0 {
+                p.damage.min(a[6])
+            } else {
+                p.damage
+            };
+            let covered = scale(eligible, a[7].clamp(0, ONE));
+            let cost = scale(covered, a[8]).min(p.counter).max(0);
+            if cost == 0 {
+                return;
+            }
+            let absorbed = if a[5] == 2 {
+                narrow(i64::from(cost) * i64::from(ONE) / i64::from(a[8])).min(covered)
+            } else {
+                0
+            };
+            p.out[0] = p.counter - cost;
+            p.out[1] = p.damage.saturating_sub(absorbed);
+            p.out[2] = i32::from(a[10] > 0 && (a[9]..=a[10]).contains(&p.out[0]));
+            p.op = op::WRITE_COUNTER;
+            return;
+        }
         CRATE_BUFF if tick => {
             p.op = op::STATS;
             for i in 0..5 {
@@ -174,7 +198,7 @@ fn evaluate(p: &mut Packet) {
             return;
         }
         NO_MONEY_NO_TALK if tick => {
-            if (a[0] >= 0 && p.money < a[0]) || (a[0] < 0 && p.money >= a[0].saturating_abs()) {
+            if (a[0] >= 0 && p.money < a[0]) || (a[0] < 0 && p.money > a[0].saturating_abs()) {
                 p.op = op::DISARM
             }
             return;
@@ -278,6 +302,9 @@ fn evaluate(p: &mut Packet) {
         }
         COUNTER | AMMO if tick && p.used == 0 => {
             let ammo = p.kind == AMMO;
+            if !ammo && !filter && (a[11] != 0 || !matches!(p.mode, 0 | 1)) {
+                return;
+            }
             let base = if ammo { p.ammo } else { p.counter };
             let max = if ammo {
                 p.capacity.max(0)
@@ -288,6 +315,7 @@ fn evaluate(p: &mut Packet) {
             };
             let num = if a[4] != 0 { p.stacks } else { a[0] };
             p.out[0] = apply(base, num, p.mode).clamp(a[1].min(max), max);
+            p.out[2] = i32::from(!ammo && a[10] > 0 && (a[9]..=a[10]).contains(&p.out[0]));
             p.op = if ammo {
                 op::WRITE_AMMO
             } else {
@@ -300,7 +328,7 @@ fn evaluate(p: &mut Packet) {
             } else {
                 p.counter
             };
-            if value < a[0] || (a[1] >= 0 && value > a[1]) || !filter {
+            if (a[1] >= a[0] && !(a[0]..=a[1]).contains(&value)) || !filter {
                 return;
             }
             let new = apply(if a[3] != 0 { 0 } else { value }, a[2], p.mode);
@@ -316,7 +344,7 @@ fn evaluate(p: &mut Packet) {
         DAMAGE_SELF if tick && a[0] != 0 => {
             p.op = op::HARM;
             p.out[0] = a[0];
-            p.out[1] = a[1]
+            p.out[1..5].copy_from_slice(&a[1..5]);
         }
         EXTRA_FIRE if p.event == ev::FIRE && target => {
             p.out[0] = 1;

@@ -164,6 +164,8 @@ struct PageImage {
 }
 
 enum PagePixels {
+    /// Shared with the shatter cache across render frames in one logic tick.
+    Fragment { sprite: std::sync::Arc<VxlSprite>, written: bool },
     /// Rasterized on the CPU, and written to the texture once.
     Cpu { indices: Vec<u8>, surface: Vec<u8>, written: bool },
     /// Drawn by the GPU raster. A unit pose keeps its key and tilt, to be
@@ -267,8 +269,10 @@ fn image_model<'a>(
 }
 
 impl VxlPoseFrameCache {
-    pub(crate) fn place_fragment(&mut self, sprite: VxlSprite) -> Option<UnitSpriteEntry> {
-        place_sprite(&mut self.pages, sprite, None, false)
+    pub(crate) fn place_fragment(&mut self, sprite: std::sync::Arc<VxlSprite>) -> Option<UnitSpriteEntry> {
+        let size = [sprite.width, sprite.height];
+        let offset = [sprite.offset_x, sprite.offset_y];
+        place_on(&mut self.pages, PagePixels::Fragment { sprite, written: false }, size, offset, None, false, None)
     }
 
     pub(crate) fn fragment_vpl(&mut self, assets: &AssetManager) -> Option<&VplFile> {
@@ -329,6 +333,7 @@ impl VxlPoseFrameCache {
             }
             let rendered;
             let source = match &image.pixels {
+                PagePixels::Fragment { sprite, .. } => &sprite.palette_indices,
                 PagePixels::Cpu { indices, .. } => indices,
                 PagePixels::Gpu {
                     image: gpu @ GpuImage::Buffered { .. },
@@ -807,7 +812,15 @@ impl VxlPoseFrameCache {
                         }
                         true
                     }
-                    PagePixels::Cpu { .. } => false,
+                    PagePixels::Fragment { sprite, written } if !*written => {
+                        *written = true;
+                        write_padded(queue, texture.view.texture(), image.corner, image.size, &sprite.palette_indices);
+                        if let Some(view) = &texture.surface_normals {
+                            write_padded(queue, view.texture(), image.corner, image.size, &sprite.surface_normals);
+                        }
+                        true
+                    }
+                    PagePixels::Cpu { .. } | PagePixels::Fragment { .. } => false,
                     // Drawn afresh this frame, on a frame-local page.
                     PagePixels::Gpu { .. } => true,
                 };
@@ -833,7 +846,7 @@ impl VxlPoseFrameCache {
                         .iter()
                         .filter_map(|image| match &image.pixels {
                             PagePixels::Gpu { image: gpu, .. } => Some((image.corner, gpu)),
-                            PagePixels::Cpu { .. } => None,
+                            PagePixels::Cpu { .. } | PagePixels::Fragment { .. } => None,
                         })
                         .collect(),
                 })
@@ -1053,29 +1066,20 @@ fn place_on(
     // requests. A retained image goes on the first retained page with room,
     // so pages emptied by [`VxlPoseFrameCache::release_dropped`] fill again
     // before a new one is made; a shelf only adds, so no image moves.
-    let kind: Vec<usize> = (0..pages.len())
-        .filter(|&index| pages[index].retained == retained)
-        .collect();
-    let mut slot = if retained {
+    let first = if retained {
         0
     } else {
-        kind.iter()
-            .rposition(|&index| pages[index].dirty)
-            .unwrap_or(0)
+        pages.iter().rposition(|p| !p.retained && p.dirty).unwrap_or(0)
     };
-    let (page_index, [px, py]) = loop {
-        let index = match kind.get(slot) {
-            Some(&index) => index,
-            None => {
-                pages.push(PosePage::new(retained));
-                pages.len() - 1
-            }
-        };
-        if let Some(position) = pages[index].shelf.place(width, height) {
-            break (index, position);
-        }
-        slot += 1;
-    };
+    let (page_index, [px, py]) = pages.iter_mut().enumerate().skip(first)
+        .filter(|(_, page)| page.retained == retained)
+        .find_map(|(index, page)| page.shelf.place(width, height).map(|xy| (index, xy)))
+        .unwrap_or_else(|| {
+            let mut page = PosePage::new(retained);
+            let xy = page.shelf.place(width, height).expect("size checked against PAGE_SIZE");
+            pages.push(page);
+            (pages.len() - 1, xy)
+        });
     let page = &mut pages[page_index];
     page.images.push(PageImage {
         corner: [px, py],
@@ -1623,7 +1627,12 @@ mod tests {
         assert_eq!((row(first), row(second)), (0, 40 + SPRITE_PADDING));
         assert_eq!(cache.pages[0].used_rows(), 40 + SPRITE_PADDING + 30);
         assert_eq!(cache.texels(second), vec![7; 600 * 30]);
+        let fragment = std::sync::Arc::new(sprite(32, 20));
+        let entry = cache.place_fragment(fragment.clone()).unwrap();
+        assert_eq!(cache.texels(entry), vec![7; 32 * 20]);
+        assert_eq!(std::sync::Arc::strong_count(&fragment), 2);
         cache.begin_frame();
+        assert_eq!(std::sync::Arc::strong_count(&fragment), 1);
         assert!(cache.pages.iter().all(|page| page.images.is_empty()));
         assert_eq!(cache.pages.iter().map(PosePage::used_rows).sum::<u32>(), 0);
     }

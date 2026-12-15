@@ -556,6 +556,7 @@ pub(crate) fn build_presentation_manifest(
         house_colors,
         theater_unit_palette,
         theater_iso_palette,
+        None,
     )
     .finish(gpu, batch)
 }
@@ -571,6 +572,7 @@ pub(crate) fn prepare_presentation_manifest(
     house_colors: &HouseColorMap,
     theater_unit_palette: Option<&Palette>,
     theater_iso_palette: Option<&Palette>,
+    _teams: Option<&crate::rules::team_ai_ini::TeamAiIniRegistry>,
 ) -> PreparedManifest {
     let art = rules.map(RuleSet::art);
     // `load_theater_unit_and_iso_palettes` owns both theater palettes:
@@ -598,6 +600,37 @@ pub(crate) fn prepare_presentation_manifest(
         coverage
             .anim_remap_keys
             .extend(startup_crate_anim_remap_keys(rules));
+    }
+    // Scenario reinforcements can introduce many palettes in one tick.
+    // Avoid speculating on the entire AI roster or browser demand pages.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some(teams), Some(rules)) = (_teams, rules) {
+        use crate::rules::object_type::ObjectCategory;
+        use crate::rules::team_ai_ini::TeamAiDefinitionSource;
+        let mut frequency = std::collections::BTreeMap::<&str, u64>::new();
+        for force in &teams.task_forces {
+            if force.source != TeamAiDefinitionSource::Scenario {
+                continue;
+            }
+            for entry in &force.entries {
+                if entry.count > 0
+                    && let Some(kind) = rules.object(&entry.member_type)
+                    && kind.category == ObjectCategory::Infantry
+                    && !coverage.extra_types.contains(&kind.id.as_str())
+                {
+                    *frequency.entry(&kind.id).or_default() += entry.count as u64;
+                }
+            }
+        }
+        let mut ranked: Vec<_> = frequency.into_iter().collect();
+        ranked.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        // At most 8 types / 64 type-colour pairs in addition to required art.
+        let limit = (64 / house_colors.len().max(1)).min(8);
+        let count = ranked.len().min(limit);
+        if count != 0 {
+            log::info!("Prewarming {count} scenario infantry types for the SHP atlas");
+            coverage.extra_types.extend(ranked.into_iter().take(count).map(|(id, _)| id));
+        }
     }
     let sprite_work = palette.map(|pal| {
         sprite_atlas::prepare_sprite_atlas(

@@ -51,6 +51,7 @@ pub(crate) struct Shatters {
     worker: Option<mpsc::SyncSender<Job>>,
     reserved: usize,
     entries: BTreeMap<u64, Entry>,
+    depth_scratch: Vec<f32>,
 }
 struct Job {
     key: Key,
@@ -84,7 +85,7 @@ struct System {
     chunks: Vec<Chunk>,
     count: usize,
     rendered: Option<u32>,
-    images: Vec<(Vec3, VxlSprite)>,
+    images: Vec<(Vec3, Arc<VxlSprite>)>,
 }
 #[derive(Clone, Copy)]
 struct Sample {
@@ -351,9 +352,9 @@ impl Shatters {
                 let vpl = system.vpl.as_deref().or_else(|| cache.fragment_vpl(assets));
                 for chunk in &system.chunks {
                     let (shift, rotation) = chunk.motion(t, opts);
-                    if let Some(mut sprite) = chunk.raster(rotation, vpl) {
-                        sprite.depth = Vec::new();
-                        system.images.push((shift, sprite));
+                    if let Some(mut sprite) = chunk.raster_into(rotation, vpl, &mut self.depth_scratch) {
+                        self.depth_scratch = std::mem::take(&mut sprite.depth);
+                        system.images.push((shift, Arc::new(sprite)));
                     }
                 }
                 system.rendered = Some(now);
@@ -362,7 +363,7 @@ impl Shatters {
                 if trace() {
                     pixels += sprite.palette_indices.iter().filter(|&&p| p != 0).count();
                 }
-                let Some(region) = cache.place_fragment(sprite.clone()) else {
+                let Some(region) = cache.place_fragment(Arc::clone(sprite)) else {
                     continue;
                 };
                 let x = system.origin[0] + shift.x + region.offset_x;
@@ -654,7 +655,12 @@ impl Chunk {
         (shift + (spin * self.orbit - self.orbit), spin)
     }
 
+    #[cfg(test)]
     fn raster(&self, rotation: Quat, vpl: Option<&VplFile>) -> Option<VxlSprite> {
+        self.raster_into(rotation, vpl, &mut Vec::new())
+    }
+
+    fn raster_into(&self, rotation: Quat, vpl: Option<&VplFile>, scratch: &mut Vec<f32>) -> Option<VxlSprite> {
         let rotation = Mat3::from_quat(rotation) * self.basis;
         let anchor = self.center - rotation * self.local_center;
         let mut lo = Vec3::splat(f32::INFINITY);
@@ -672,6 +678,8 @@ impl Chunk {
             return None;
         }
         let len = (width * height) as usize;
+        scratch.clear();
+        scratch.resize(len, f32::NEG_INFINITY);
         let mut sprite = VxlSprite {
             width,
             height,
@@ -680,7 +688,7 @@ impl Chunk {
             hd: None,
             palette_indices: vec![0; len],
             surface_normals: vec![0; len],
-            depth: vec![f32::NEG_INFINITY; len],
+            depth: std::mem::take(scratch),
         };
         let light = crate::render::vxl_normals::world_light();
         let half = (light + Vec3::Z).normalize();
@@ -790,7 +798,10 @@ mod tests {
         )
         .pop()
         .unwrap();
-        let first = group.raster(Quat::IDENTITY, None).unwrap();
+        let mut scratch = vec![f32::INFINITY; 64];
+        let original = scratch.as_ptr();
+        let first = group.raster_into(Quat::IDENTITY, None, &mut scratch).unwrap();
+        assert_eq!(first.depth.as_ptr(), original);
         assert_eq!(first.palette_indices, [17]);
         let back = group.raster(Quat::from_xyzw(1., 0., 0., 0.), None).unwrap();
         assert_eq!(back.palette_indices, [57]);

@@ -491,6 +491,7 @@ impl App {
             &presentation.house_color_map,
             Some(&theater.unit_palette),
             Some(&theater.iso_palette),
+            None,
         )
         .start_loading(gpu, batch)?;
         let overlays = crate::app::frontend::skirmish::build_overlay_presentation(

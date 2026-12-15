@@ -89,7 +89,11 @@ pub(super) fn update(
                 } else {
                     (x, y)
                 };
-                let [left, top, right, bottom] = bounds.map(f32::from);
+                let [left, top, right, bottom] = if sun {
+                    bounds.map(f32::from)
+                } else {
+                    effects.live.front_bounds(asset).unwrap_or_else(|| bounds.map(f32::from))
+                };
                 grid.insert(
                     [x, y, lift, -1. - f32::from(asset)],
                     [x + left, y + top, x + right, y + bottom],

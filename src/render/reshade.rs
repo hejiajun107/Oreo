@@ -716,6 +716,7 @@ impl Effects {
     fn encode_custom(
         &self, gpu: &GpuContext, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture,
         viewport: [u32; 4], batch: &BatchRenderer, water: Option<&wgpu::BindGroup>, seconds: f32,
+        snapshot: Option<&wgpu::Texture>,
     ) {
         let Some(filter) = &self.custom else { return };
         if filter.pipeline.is_none() { return; }
@@ -738,7 +739,7 @@ impl Effects {
         let groups = (water.unwrap_or_else(|| self.water_mask.dry()), batch.camera_bind_group());
         self.encode(
             Stage::Custom, gpu, encoder, target, viewport, batch.camera_uniform(),
-            seconds, &[quad], Some((groups.0, groups.1, uniforms)),
+            seconds, &[quad], Some((groups.0, groups.1, uniforms, snapshot)),
         );
     }
 
@@ -757,8 +758,8 @@ impl Effects {
         surfaces: &[super::reshade_qgr::SurfaceDraw<'_>],
     ) {
         let camera = batch.camera_uniform();
-        let custom = |encoder: &mut wgpu::CommandEncoder| {
-            self.encode_custom(gpu, encoder, target, viewport, batch, water, seconds);
+        let custom = |encoder: &mut wgpu::CommandEncoder, snapshot: Option<&wgpu::Texture>| {
+            self.encode_custom(gpu, encoder, target, viewport, batch, water, seconds, snapshot);
             self.enabled(Stage::Custom)
         };
         if self.cloud.is_some() && self.tuning.cloud > 0.0 {
@@ -768,7 +769,7 @@ impl Effects {
         }
         if viewport[2] == 0 || viewport[3] == 0 { return; }
         let Some(qgr) = self.qgr.as_ref().filter(|qgr| qgr.active(self.tuning, !emitters.is_empty())) else {
-            custom(encoder);
+            custom(encoder, None);
             return;
         };
         let device = gpu.device();
@@ -820,7 +821,7 @@ impl Effects {
         camera: CameraUniform,
         seconds: f32,
         quads: &[Quad],
-        custom_groups: Option<(&wgpu::BindGroup, &wgpu::BindGroup, FilterUniforms)>,
+        custom_groups: Option<(&wgpu::BindGroup, &wgpu::BindGroup, FilterUniforms, Option<&wgpu::Texture>)>,
     ) {
         let [x, y, width, height] = viewport;
         if width == 0 || height == 0 || quads.is_empty() {
@@ -830,8 +831,9 @@ impl Effects {
             return;
         };
         let device = gpu.device();
-        let scratch = self.scratch(device, target);
-        let uniforms = custom_groups.map_or_else(FilterUniforms::default, |(_, _, uniforms)| uniforms);
+        let snapshot = custom_groups.and_then(|groups| groups.3);
+        let scratch = snapshot.cloned().unwrap_or_else(|| self.scratch(device, target));
+        let uniforms = custom_groups.map_or_else(FilterUniforms::default, |groups| groups.2);
         let group = self.frame_group(device, &scratch, viewport, camera, seconds, false, uniforms);
         let laser_quads;
         let quads = if matches!(stage, Stage::Laser) {
@@ -845,11 +847,9 @@ impl Effects {
             quads
         };
         let instances = quad_buffer(device, quads);
-        encoder.copy_texture_to_texture(
-            target.as_image_copy(),
-            scratch.as_image_copy(),
-            target.size(),
-        );
+        if snapshot.is_none() {
+            encoder.copy_texture_to_texture(target.as_image_copy(), scratch.as_image_copy(), target.size());
+        }
         let output = target.create_view(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ReShade battlefield"),
@@ -868,7 +868,7 @@ impl Effects {
         pass.set_pipeline(pipeline);
         pass.set_scissor_rect(x, y, width, height);
         pass.set_bind_group(0, &group, &[]);
-        if let Some((water, shroud, _)) = custom_groups {
+        if let Some((water, shroud, _, _)) = custom_groups {
             pass.set_bind_group(1, water, &[]);
             pass.set_bind_group(2, shroud, &[]);
             pass.set_bind_group(3, &live.group, &[]);

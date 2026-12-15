@@ -230,6 +230,14 @@ pub(crate) fn install_world_presentation(
     // Both voxel caches resolve model images through the replaced RuleSet,
     // and the declared models' GPU copies belong to it.
     renderer.unit_frame.reset();
+    // Decode the building patches, roof samples and upload once during
+    // loading, before the first glowing animation needs the atlas.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(effects) = &renderer.reshade
+        && (effects.indexed_bloom_enabled() || effects.live_lighting())
+    {
+        effects.live.ensure_loaded(&renderer.gpu);
+    }
     // Prepare only models already represented in the incoming world. The
     // browser intentionally keeps GLBs lazy, including their decoded images.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

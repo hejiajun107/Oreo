@@ -82,6 +82,66 @@ impl Simulation {
         self.fire_super_weapon(rules, owner, sw_type_id, cell, overlays, effects, false)
     }
 
+    /// A scripted free launch enters at SuperClass::Launch. It must not
+    /// fabricate a granted sidebar instance, spend a charge or reset a timer.
+    /// RealLaunch enters through the regular click transaction instead.
+    pub(crate) fn kratos_launch_effect(
+        &mut self,
+        rules: &RuleSet,
+        owner: InternedId,
+        sw_type_id: InternedId,
+        cell: (u16, u16),
+        overlay_registry: Option<&OverlayTypeRegistry>,
+        frame_effects: &mut FrameEffects<'_>,
+    ) {
+        let Some(sw) = rules.super_weapon(self.interner.resolve(sw_type_id)) else {
+            return;
+        };
+        if self.houses.get(&owner).is_none()
+            || self.map.resolved_terrain.as_ref().is_none_or(|map| map.cell(cell.0, cell.1).is_none())
+            || (!rules.ares_form() && sw.kind.is_extension())
+        {
+            return;
+        }
+        // Several native handlers look at SuperClass::IsCharged even
+        // after the click transaction. Supply the ready bit for this call
+        // only; retain the actual timer and any legitimate handler effects.
+        let had_house = self.super_weapons.get(&owner).is_some();
+        let old_ready = self.super_weapons.instance_mut(&owner, &sw_type_id)
+            .map(|instance| instance.is_ready);
+        let frame = self.session.binary_frame();
+        let instance = self.super_weapons.by_house.entry(owner).or_default()
+            .entry(sw_type_id)
+            .or_insert_with(|| super::SuperWeaponInstance::new(sw_type_id, owner, frame as i32));
+        instance.is_ready = true;
+        let launched = launch(self, rules, owner, sw_type_id, sw, cell, overlay_registry, frame_effects);
+        if let Some(supers) = self.super_weapons.by_house.get_mut(&owner) {
+            if let Some(ready) = old_ready {
+                if let Some(instance) = supers.get_mut(&sw_type_id) {
+                    instance.is_ready = ready;
+                }
+            } else {
+                supers.remove(&sw_type_id);
+            }
+            if !had_house && supers.is_empty() {
+                self.super_weapons.by_house.remove(&owner);
+            }
+        }
+        if launched.is_some() {
+            raise_module_super_weapon_launched(
+                &mut self.substrate.call_follow_ups,
+                &self.interner,
+                &self.houses,
+                &self.trigger_runtime,
+                rules,
+                owner,
+                sw_type_id,
+                cell,
+            );
+            self.apply_call_follow_ups(rules, frame_effects);
+        }
+    }
+
     /// `HouseClass::Fire_SW @ 0x004FAE50` for `owner`'s Super of type
     /// `sw_type_id` at `cell`. Returns whether ClickFire called Launch, a
     /// VERA answer: native Fire_SW returns 1 either way.

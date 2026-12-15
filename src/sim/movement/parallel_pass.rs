@@ -663,8 +663,9 @@ fn compute_one_mover(view: &ParallelMoveView<'_>, candidate: MoveCandidate) -> M
         return MovePlan::Deferred;
     }
     if view.rules.kratos()
-        && entity_object_type(view.interner, entity, view.rules)
-            .is_some_and(|object| object.kratos_freeze().frozen())
+        && (entity.kratos_frozen()
+            || entity_object_type(view.interner, entity, view.rules)
+                .is_some_and(|object| object.kratos_freeze().frozen()))
     {
         return MovePlan::Pure {
             slot,

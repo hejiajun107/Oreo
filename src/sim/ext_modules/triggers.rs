@@ -514,6 +514,25 @@ impl Simulation {
         frame_effects: &mut FrameEffects<'_>,
         event: ModuleEvent,
     ) {
+        if event.kind == vera20k_wasm_ext::triggers::EVENT_DEPLOYED {
+            let receiver = if event.other == 0 {
+                event.subject
+            } else {
+                event.other
+            };
+            self.ext_modules.kratos_mut().kratos_deploy(
+                crate::sim::kratos::Inputs::new(
+                    &self.substrate,
+                    &self.interner,
+                    &self.houses,
+                    &self.house_alliances,
+                    &self.projectiles,
+                    &self.power_states,
+                    self.session.binary_frame(),
+                ),
+                rules, event.subject, receiver, event.value != 0,
+            );
+        }
         if !self.trigger_runtime.module_listens(event.kind) {
             return;
         }

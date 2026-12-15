@@ -1649,10 +1649,12 @@ fn plain_occupied_entry(
         if b.fully_cloaked() {
             entry_result = 1;
         } else if !mover.infantry
-            && mover.crusher
-            && bump_crush::can_crush(
-                CrushCapability::new(true, mover.obj.omni_crusher),
+            && (mover.crusher || mover.e.kratos_crush_level() > 0)
+            && bump_crush::can_crush_with_effects(
+                CrushCapability::new(mover.crusher, mover.obj.omni_crusher),
                 b.crush(),
+                mover.e,
+                live.rules.kratos_ae_enabled().then(|| live.entities.get(blocker_id)).flatten(),
                 |o| mover.allied_with(live, o),
             )
         {
@@ -2346,10 +2348,12 @@ fn full_foot_entry<'a>(
                 continue;
             }
             if !infantry
-                && crusher
-                && bump_crush::can_crush(capability, b.crush(), |owner| {
-                    mover.allied_with(live, owner)
-                })
+                && (crusher || e.kratos_crush_level() > 0)
+                && bump_crush::can_crush_with_effects(
+                    capability, b.crush(), e,
+                    live.rules.kratos_ae_enabled().then(|| live.entities.get(blocker_id)).flatten(),
+                    |owner| mover.allied_with(live, owner),
+                )
             {
                 crush_latch = true;
                 continue;
@@ -2592,8 +2596,15 @@ fn unit_post_walk_tail(
                     EntityCategory::Unit,
                     live.entities,
                 )
-                .and_then(|id| live.blocker(id, None))
-                .is_some_and(|(_, unit)| {
+                .and_then(|id| live.blocker(id, None).map(|(_, unit)| (id, unit)))
+                .is_some_and(|(id, unit)| {
+                    if live.rules.kratos_ae_enabled() {
+                        return bump_crush::can_crush_with_effects(
+                            CrushCapability::new(mover.crusher, mover.obj.omni_crusher),
+                            unit.crush(), mover.e, live.entities.get(id),
+                            |owner| mover.allied_with(live, owner),
+                        );
+                    }
                     // The caller's latch stands for the Crusher test.
                     bump_crush::object_is_crushable_by(
                         mover.obj.omni_crusher,

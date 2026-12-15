@@ -706,6 +706,9 @@ pub struct Seldom {
     /// without modifiers. Not saved or hashed.
     #[serde(skip)]
     pub(crate) module_modifiers: Option<Box<crate::sim::ext_modules::modifiers::ModifierTerms>>,
+    /// Derived by the Kratos decision pass for combat, movement and presentation.
+    #[serde(default)]
+    pub(crate) kratos_terms: Option<Box<crate::sim::kratos::Terms>>,
     /// Phobos ShieldClass state: shield points and their recovery timers.
     #[serde(default)]
     pub(super) shield: Option<crate::sim::shield::ShieldState>,
@@ -2816,6 +2819,7 @@ impl GameEntity {
                 #[cfg(feature = "phobos")]
                 phobos_stat_multipliers: Default::default(),
                 module_modifiers: None,
+                kratos_terms: None,
                 techno_ctor_random_word,
                 object_group: -1,
                 local_control_group: None,

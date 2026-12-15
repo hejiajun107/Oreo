@@ -432,7 +432,7 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) {
-        if !self.substrate.entities.contains(target) {
+        if self.substrate.entities.get(target).is_none_or(|entity| entity.kratos_resists_lift()) {
             return;
         }
         crate::sim::spawn_manager::kill_all_spawns_with_context(

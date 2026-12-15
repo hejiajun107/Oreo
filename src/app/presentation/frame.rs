@@ -49,6 +49,7 @@ pub(crate) struct Capture<'a> {
     /// The client modules' local looks of objects (`Decoration` `Tint`,
     /// `HideAnchor`), by object.
     pub(crate) local_looks: &'a LocalLooks,
+    effect_house_colors: &'a crate::map::houses::HouseColorMap,
     /// Whether the match has status templates, which read the amounts
     /// ([`StatusFacts`]).
     pub(crate) status_amounts: bool,
@@ -220,6 +221,8 @@ pub(crate) struct ObjectRecord {
 /// alone: the record is copied for every object each lent tick.
 #[derive(Clone, Debug, Default)]
 struct ModuleFacts {
+    paint: Option<([u8; 3], f64)>,
+    info: Option<i32>,
     tint: Option<([u8; 3], f64)>,
     image: Option<InternedId>,
     local_look: LocalLook,
@@ -237,7 +240,10 @@ impl ModuleFacts {
             count: cargo.count(),
             total_size: cargo.total_size(),
         });
-        let facts = Self {
+        let effects_visible = !seen.disguise_hides_house && !seen.disguised_to_observer;
+        let mut facts = Self {
+            paint: None,
+            info: None,
             tint: entity.module_tint(),
             image: at
                 .sim
@@ -262,7 +268,37 @@ impl ModuleFacts {
             current_weapon_number: entity.current_weapon_number(),
             cargo,
         };
-        let plain = facts.tint.is_none()
+        if effects_visible {
+            facts.info = entity.kratos_info();
+            if let Some((packed, brightness, house)) = entity.kratos_tint() {
+                let [_, r, g, b] = packed.to_be_bytes();
+                let color = if let Some(source_house) = house {
+                    let palette = at.effect_house_colors;
+                    let index = palette
+                        .get(at.sim.interner().resolve(source_house))
+                        .or_else(|| palette.get(at.sim.interner().resolve(entity.owner())))
+                        .copied().unwrap_or_default();
+                    crate::render::palette_light::house_color_rgb(&at.rules().house_color_ramps, index)
+                } else {
+                    [r, g, b]
+                };
+                // Lighting takes an additive delta, Kratos takes a multiplier.
+                facts.paint = Some((color, f64::from(brightness) / 10_000.0 - 1.0));
+            }
+            if let Some([x, y, z]) = entity.kratos_scale() {
+                // Project the two horizontal factors to the existing 2-D model
+                // frame. Preserve a UI module's layer mask, angle and offset.
+                let frame = facts.local_look.model_frame.get_or_insert_default();
+                let scale = |base: i32, amount: i32| {
+                    ((i64::from(base) * i64::from(amount) + 5000) / 10_000).clamp(1, 1000) as i32
+                };
+                frame.x = scale(frame.x, (x + y) / 2);
+                frame.y = scale(frame.y, z);
+            }
+        }
+        let plain = facts.paint.is_none()
+            && facts.info.is_none()
+            && facts.tint.is_none()
             && facts.image.is_none()
             && facts.local_look == LocalLook::default()
             && facts.status.is_none()
@@ -1072,6 +1108,14 @@ impl ObjectRecord {
         self.answers.shield.as_ref()
     }
 
+    pub(crate) fn kratos_paint(&self) -> Option<([u8; 3], f64)> {
+        self.module.as_ref().and_then(|module| module.paint)
+    }
+
+    pub(crate) fn kratos_info(&self) -> Option<i32> {
+        self.module.as_ref().and_then(|module| module.info)
+    }
+
     /// The simulation module's tint and intensity.
     pub(crate) fn module_tint(&self) -> Option<([u8; 3], f64)> {
         self.module.as_ref().and_then(|module| module.tint)
@@ -1583,6 +1627,7 @@ impl PresentationFrame {
             sidebar_types,
             status_rows,
             &LocalLooks::new(),
+            &Default::default(),
             false,
             HighTerrainLift::Native,
         )
@@ -1597,6 +1642,7 @@ impl PresentationFrame {
         sidebar_types: &crate::app::sidebar_projection::SidebarTypes,
         status_rows: bool,
         local_looks: &LocalLooks,
+        effect_house_colors: &crate::map::houses::HouseColorMap,
         status_amounts: bool,
         high_terrain: HighTerrainLift,
     ) -> Self {
@@ -1615,6 +1661,7 @@ impl PresentationFrame {
             sidebar_types,
             status_rows,
             local_looks,
+            effect_house_colors,
             status_amounts,
             high_terrain,
             cells: sim

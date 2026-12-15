@@ -248,6 +248,10 @@ fn facing_update_with_hot(
         hull_destination: None,
         turret_destination_is_idle_return: false,
     };
+    // A temporary Kratos freeze also suspends aim and idle return.
+    if rules.kratos() && entity.kratos_frozen() {
+        return out;
+    }
     let obj = interner.object_type(entity.type_ref(), rules);
     let has_turret = entity.barrel_facing.is_some();
 

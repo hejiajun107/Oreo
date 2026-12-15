@@ -398,6 +398,7 @@ impl Simulation {
             }
             if !self.trigger_movie_waiting() && finish_trigger_modules {
                 finish_trigger_modules = false;
+                self.run_kratos_phase(inputs.rules, inputs.overlay_registry, &mut inputs.effects);
                 // The module phase follows the native Trigger poll, including
                 // a poll that continues on return from Play_Movie.
                 if !self.ext_modules.is_empty() {

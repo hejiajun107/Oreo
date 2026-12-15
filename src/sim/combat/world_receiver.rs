@@ -674,6 +674,13 @@ fn collect_area_at<'r>(
         origin,
     );
     let (rx, ry, sub_x, sub_y, z_leptons) = projectile_impact_cell(impact);
+    if rules.kratos_ae_enabled()
+        && world.interner.try_resolve(origin.2)
+            .and_then(|wh| rules.kratos_ae.binding(wh))
+            .is_some_and(|binding| binding.teleporter)
+    {
+        world.ext_modules.kratos_mut().kratos_detonation(rules, origin.0, (rx, ry));
+    }
     let entered =
         combat_aoe::area_damage_enters(damage, warhead, world.session.no_damage(), rules.ares());
     let routed_wall = entered
@@ -1606,6 +1613,31 @@ fn commit_entity(
         )
         .and_then(|ask| world.decide(rules, ask).answer)
         .and_then(|answer| i32::try_from(answer).ok());
+        let decided_incoming = if !scenario_no_damage && rules.kratos_ae_enabled() {
+            world
+                .ext_modules
+                .kratos_mut()
+                .kratos_incoming(
+                    crate::sim::kratos::Inputs::new(
+                        &world.substrate,
+                        &world.interner,
+                        &world.houses,
+                        &world.house_alliances,
+                        &world.projectiles,
+                        &world.power_states,
+                        world.session.binary_frame(),
+                    ),
+                    rules,
+                    target_id,
+                    attacker_id,
+                    event.warhead_ref,
+                    decided_incoming.unwrap_or(incoming),
+                    crate::sim::kratos::DamageStage::Incoming,
+                )
+                .or(decided_incoming)
+        } else {
+            decided_incoming
+        };
         if let Some(decided) = decided_incoming {
             caller_damage.write(&mut world.voxel_type_damage, rules, decided);
         }
@@ -1755,6 +1787,13 @@ fn commit_entity(
             );
             world.apply_call_follow_ups(rules, run.effects());
         }
+        let kratos_before = rules.kratos_ae_enabled().then(|| {
+            world
+                .substrate
+                .entities
+                .get(target_id)
+                .map_or(0, |e| e.health.current())
+        });
         let Some(receiver_health::ReceiverHealthCommit {
             overkill,
             building_entry_frame,
@@ -1788,6 +1827,25 @@ fn commit_entity(
         };
         // Object Tags, Kill and Destroy have already returned, followed by
         // the immediate live-owner House anger update at Techno701E68.
+        if let Some(before) = kratos_before {
+            world.ext_modules.kratos_mut().kratos_hit(
+                crate::sim::kratos::Inputs::new(
+                    &world.substrate,
+                    &world.interner,
+                    &world.houses,
+                    &world.house_alliances,
+                    &world.projectiles,
+                    &world.power_states,
+                    world.session.binary_frame(),
+                ),
+                rules,
+                target_id,
+                attacker_id,
+                event.warhead_ref,
+                before,
+                entered_techno_death,
+            );
+        }
         let _ = house_threat_delta;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(delta) = house_threat_delta {

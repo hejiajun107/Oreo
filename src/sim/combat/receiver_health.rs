@@ -144,20 +144,49 @@ impl super::object_health::ObjectHealthHost for ReceiverHealthHost<'_, '_, '_> {
     /// before Strength is written; see `sim::ext_modules::decide`.
     fn decide_damage(&mut self, damage: i32) -> i32 {
         use vera20k_wasm_ext::triggers::EVENT_TAKE_DAMAGE;
-        if !self.execute_world_callbacks
-            || !self.world.trigger_runtime.module_decides(EVENT_TAKE_DAMAGE)
-        {
+        if !self.execute_world_callbacks {
             return damage;
         }
-        let event = self.take_damage_event(damage);
-        let ask = crate::sim::ext_modules::DecideAsk::new(event, i64::from(damage), |answer| {
-            Some(answer.clamp(0, i64::from(i32::MAX)))
-        });
-        self.world
-            .decide(self.rules, ask)
-            .answer
-            .and_then(|answer| i32::try_from(answer).ok())
-            .unwrap_or(damage)
+        let damage = if self.world.trigger_runtime.module_decides(EVENT_TAKE_DAMAGE) {
+            let event = self.take_damage_event(damage);
+            let ask = crate::sim::ext_modules::DecideAsk::new(event, i64::from(damage), |answer| {
+                Some(answer.clamp(0, i64::from(i32::MAX)))
+            });
+            self.world
+                .decide(self.rules, ask)
+                .answer
+                .and_then(|answer| i32::try_from(answer).ok())
+                .unwrap_or(damage)
+        } else {
+            damage
+        };
+        // Armor, distance, native caps and scripted TakeDamage are now
+        // resolved. Spend a PREVENT charge only for an actual lethal hit.
+        if self.rules.kratos_ae_enabled() && damage > 0 {
+            let world = &mut *self.world;
+            return world
+                .ext_modules
+                .kratos_mut()
+                .kratos_incoming(
+                    crate::sim::kratos::Inputs::new(
+                        &world.substrate,
+                        &world.interner,
+                        &world.houses,
+                        &world.house_alliances,
+                        &world.projectiles,
+                        &world.power_states,
+                        world.session.binary_frame(),
+                    ),
+                    self.rules,
+                    self.event.target_id,
+                    self.event.attacker_id,
+                    self.event.warhead_ref,
+                    damage,
+                    crate::sim::kratos::DamageStage::AtHealthWrite,
+                )
+                .unwrap_or(damage);
+        }
+        damage
     }
 
     /// Wasm module `TakeDamage` (RFC 0001 appendix 4.3): after the Strength

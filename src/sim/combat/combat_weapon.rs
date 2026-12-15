@@ -313,6 +313,7 @@ impl ParasiteVictimFacts {
                 && target.health.current() != 0
                 && target.parasite.eater().is_none()
                 && target_obj.parasiteable
+                && !target.kratos_resists_parasites()
                 && target.bunker.link().installed_in().is_none(),
             on_water_set,
         }
@@ -1858,7 +1859,10 @@ pub fn get_weapon<'r>(
     rules: &'r RuleSet,
     interner: &StringInterner,
 ) -> Option<&'r WeaponType> {
-    if entity.category() != EntityCategory::Structure && index != BUNKER_AIR_WEAPON {
+    if entity.category() != EntityCategory::Structure
+        && index != BUNKER_AIR_WEAPON
+        && entity.kratos_weapon_override().is_none()
+    {
         return foot_weapon_type_for_index(obj, entity.veterancy.rank(), index, rules);
     }
     get_weapon_record(entity, obj, index, entities, rules, interner)?.weapon(rules)
@@ -1876,7 +1880,10 @@ pub fn get_weapon_against<'r>(
     interner: &StringInterner,
     target: Option<TargetKind>,
 ) -> Option<&'r WeaponType> {
-    if entity.category() != EntityCategory::Structure && index != BUNKER_AIR_WEAPON {
+    if entity.category() != EntityCategory::Structure
+        && index != BUNKER_AIR_WEAPON
+        && entity.kratos_weapon_override().is_none()
+    {
         return foot_weapon_type_for_index(obj, entity.veterancy.rank(), index, rules);
     }
     weapon_record_against(entity, obj, index, entities, rules, interner, target)?.weapon(rules)
@@ -1980,6 +1987,13 @@ fn weapon_record_for_armor<'r>(
         }
     }
     let mut record = weapon_for_index(obj, entity.veterancy.rank(), index)?;
+    if let Some((slot, name)) = entity.kratos_weapon_override()
+        && (slot < 0 || slot == index)
+        && let Some((id, resolved)) = rules.kratos_weapon(name)
+    {
+        record.weapon_id = Some(id);
+        record.resolved = resolved;
+    }
     // Kratos PP v0.2.4 CrawlingFLH::OnUpdate, dispatched at the entry to
     // TechnoClass::AI 0x006F9E50 (stock prologue resumes at 0x006F9E55),
     // selects by the man's rank even when GetWeapon 0x0070E140 falls back to

@@ -135,6 +135,7 @@ pub(crate) struct SimHost {
     status_rows: bool,
     /// The client modules' local looks of objects ([`Self::set_local_looks`]).
     local_looks: crate::app::presentation::frame::LocalLooks,
+    effect_house_colors: crate::map::houses::HouseColorMap,
     /// Whether frames capture the status templates' amounts
     /// ([`Self::capture_status_amounts`]).
     status_amounts: bool,
@@ -181,6 +182,7 @@ impl SimHost {
             sidebar_types: SidebarTypes::default(),
             status_rows: false,
             local_looks: Default::default(),
+            effect_house_colors: Default::default(),
             status_amounts: false,
             high_terrain_lift,
             frame_checksums: FrameChecksumState::default(),
@@ -531,6 +533,7 @@ impl SimHost {
                 &self.sidebar_types,
                 self.status_rows,
                 &self.local_looks,
+                &self.effect_house_colors,
                 self.status_amounts,
                 self.high_terrain_lift,
             ));
@@ -552,6 +555,14 @@ impl SimHost {
             return;
         }
         self.sidebar_types = self.sidebar_types.union(types);
+        if !self.lent {
+            self.forget_frame();
+        }
+    }
+
+    /// Paintball uses the scenario's player colors, including launch overrides.
+    pub(crate) fn set_effect_house_colors(&mut self, colors: &crate::map::houses::HouseColorMap) {
+        self.effect_house_colors.clone_from(colors);
         if !self.lent {
             self.forget_frame();
         }

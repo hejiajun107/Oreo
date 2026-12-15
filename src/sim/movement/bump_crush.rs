@@ -585,6 +585,27 @@ pub fn can_crush(
     capability.can_crush_units() && object_is_crushable_by(capability.omni_crusher, target, allied)
 }
 
+/// Use the same levels both while deciding whether to enter a cell and
+/// during the actual contact. Retain the native predicate without modifiers.
+pub(crate) fn can_crush_with_effects(
+    capability: CrushCapability,
+    target: CrushTarget,
+    crusher: &GameEntity,
+    victim: Option<&GameEntity>,
+    allied: impl FnOnce(crate::sim::intern::InternedId) -> bool,
+) -> bool {
+    let attack = crusher.kratos_crush_level();
+    let defense = victim.map_or(0, GameEntity::kratos_crushable_level);
+    if attack == 0 && defense == 0 {
+        return can_crush(capability, target, allied);
+    }
+    let strength: i32 = if capability.omni_crusher { 10 } else if capability.regular_crusher { 5 } else { 0 };
+    let armor: i32 = if target.omni_crush_resistant { 10 } else if !target.crushable || target.deploy_crush_immune { 5 } else { 0 };
+    target.category != EntityCategory::Structure
+        && strength.saturating_add(attack) > armor.saturating_add(defense).max(0)
+        && !target.iron_curtained && !allied(target.owner)
+}
+
 /// `ObjectClass::Is_Crushable_By @ 0x005F6CD0` after the caller's capability
 /// gate: the omni arm, else the ordinary arm, each refused for a victim the
 /// crusher's House is allied with or one Iron Curtained. The post-crush-latch
@@ -671,12 +692,15 @@ pub fn crushes(
     capability: CrushCapability,
     current_frame: u32,
 ) -> bool {
-    if !capability.can_crush_units() || victim_id == crusher_id {
+    if victim_id == crusher_id {
         return false;
     }
     let Some(crusher) = entities.get(crusher_id) else {
         return false;
     };
+    if !capability.can_crush_units() && crusher.kratos_crush_level() <= 0 {
+        return false;
+    }
     let crusher_owner = crusher.owner();
     entities
         .get_in_hot_slot(victim_id)
@@ -686,9 +710,11 @@ pub fn crushes(
             // `UnitClass::Crush_Or_Prescatter_Cell` (`0x007416A0`).
             let [x, y] = super::ground_pose::position_world_xy(&victim.position);
             within_crush_distance_sq(crusher_coord, (x, y))
-            && can_crush(
+            && can_crush_with_effects(
                 capability,
                 CrushTarget::from_entity(victim, entities.mover_facts_at(slot), current_frame),
+                crusher,
+                Some(victim),
                 |owner| {
                     crate::sim::combat::combat_weapon::is_ally_by_object(
                         Some(alliances),

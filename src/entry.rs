@@ -239,6 +239,41 @@ pub fn start_game_workers() {
     crate::sim::parallel::start_worker_pool();
 }
 
+#[cfg(windows)]
+fn sync_probe_lock(mode: &AppLaunchMode) -> anyhow::Result<Option<std::fs::File>> {
+    if !matches!(mode, AppLaunchMode::Spawn(_))
+        || std::env::var_os("OREO_LUA_SYNC_PROBE").is_none_or(|v| v != "1")
+    {
+        return Ok(None);
+    }
+    let work = std::env::current_dir()?.canonicalize()?;
+    let trace = std::env::var_os("OREO_LUA_SYNC_LOG").map(std::path::PathBuf::from);
+    anyhow::ensure!(
+        crate::app::App::spawn_hidden_window_requested()
+            && std::env::var("VERA20K_SPAWN_LEAVE_AT_FRAME")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|n| n > 0)
+            && trace
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .and_then(|p| p.canonicalize().ok())
+                .as_ref()
+                == Some(&work)
+            && work.join("Mods/SyncProbe/rules.lua").is_file()
+            && std::fs::read_to_string(work.join("config.toml"))?
+                .lines()
+                .any(|l| l == "settings_dir = \".\""),
+        "Lua sync tests require a hidden, isolated spawn directory"
+    );
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(work.join(".oreo-sync-probe"))?;
+    file.try_lock()?;
+    Ok(Some(file))
+}
+
 fn run_with(
     launch_mode: AppLaunchMode,
     app_bundle: bool,
@@ -269,7 +304,13 @@ fn run_with(
     // never both write VERA.INI on quit. Capture modes are automation-only and
     // are deliberately left ungated so parallel captures still run —
     // VERA-internal exemption, native has no capture mode.
+    // The two hidden sync probes have independent settings directories.
+    // Hold a per-directory lock until the event loop and exit writes finish.
+    #[cfg(windows)]
+    let probe = sync_probe_lock(&launch_mode)?;
     let _instance_guard = match &launch_mode {
+        #[cfg(windows)]
+        AppLaunchMode::Spawn(_) if probe.is_some() => None,
         AppLaunchMode::Interactive(_) | AppLaunchMode::Spawn(_) | AppLaunchMode::Replay(_) => {
             match crate::util::single_instance::acquire(crate::app::WINDOW_TITLE) {
                 crate::util::single_instance::SingleInstance::Acquired(guard) => Some(guard),

@@ -28,3 +28,5 @@ Lua 5.4 解释器在模拟沙箱中使用基础库、`table`、`string` 和 `utf
 ## 重建解释器
 
 `rules.wasm` 是游戏编译时携带的 Lua 解释器模板。使用 [Lua 5.4.9 源码](https://www.lua.org/ftp/) 和支持 WASI 的 Clang 或 Zig 0.13.0，在项目根目录运行 `python wasm-ext/lua/build.py <lua-5.4.9目录> <编译器路径>`。编译器仅供重建模板使用。
+
+[Lua 联机同步诊断、首帧差异定位和双客户端压力测试](../../tools/lua_sync/README.md)

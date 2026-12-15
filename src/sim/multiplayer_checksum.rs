@@ -323,9 +323,11 @@ pub(crate) fn compute_multiplayer_frame_checksum(
     triggers.fold_match_checksum(binary_frame as i32, &mut checksum);
     // Wasm extension modules (RFC 0001 section 15.1, item 7); none in
     // stock play, so the stock checksum is unchanged.
+    let before_modules = checksum.value();
     for digest in ext_modules.checksum_digests() {
         checksum.fold_value(digest);
     }
+    ext_modules.trace_network_frame(binary_frame, before_modules, checksum.value());
     Ok(MultiplayerChecksumFrame {
         value: checksum.value(),
         ..frame

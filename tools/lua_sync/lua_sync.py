@@ -83,7 +83,8 @@ def compare_rows(left, right):
     a, b = next(left), next(right)
     if a != b:
         return dict(status="different", field="module_identity", left=a, right=b)
-    summary = dict(status="equal", frames=0, draws=0, events=0, peak_ops=0, modules=a)
+    summary = dict(status="equal", frames=0, draws=0, events=0,
+                   probe_draws=0, probe_events=0, peak_ops=0, modules=a)
     digest = hashlib.sha256()
     for a, b in zip_longest(left, right):
         if a is None or b is None:
@@ -101,6 +102,10 @@ def compare_rows(left, right):
                 return dict(summary, status="stopped", frame=frame, module=slot["slot"])
             summary["events"] += slot["calls"]["events"]
             summary["draws"] += slot["calls"]["draws"]
+            # Embedded map scripts have their own event queue and RNG.
+            if slot["slot"] == "Mod":
+                summary["probe_draws"] += slot["calls"]["draws"]
+                summary["probe_events"] += slot["calls"]["events"]
             summary["peak_ops"] = max(summary["peak_ops"], slot["ops"])
         digest.update(a["checksum"].to_bytes(4, "little"))
         summary.setdefault("first", frame)
@@ -247,8 +252,8 @@ def duel(args):
         or any(r["exit_code"] != 0 or r["mode"]!="direct" or r["source_index"]!=i
                or r["frames"] < args.frames or r["frames"] != summary["last"]
                for i, r in enumerate(results))
-        or summary["first"] != 0 or summary["draws"] != 12 * summary["frames"]
-        or summary["events"] == 0
+        or summary["first"] != 0 or summary["probe_draws"] != 12 * summary["frames"]
+        or summary["probe_events"] == 0
     ):
         summary["status"] = "incomplete"
     (root / "report.json").write_text(json.dumps(summary,indent=2),encoding="utf8")

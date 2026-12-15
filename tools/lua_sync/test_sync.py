@@ -21,6 +21,16 @@ def row():
 
 
 class Comparison(unittest.TestCase):
+    def test_embedded_map_does_not_inflate_probe_counts(self):
+        frame = row()
+        extra = copy.deepcopy(frame["slots"][0])
+        extra["slot"] = "Map"
+        extra["calls"].update(draws=5, events=3)
+        frame["slots"].append(extra)
+        report = compare_rows(iter([[], frame]), iter([[], frame]))
+        self.assertEqual((report["draws"], report["events"]), (17, 5))
+        self.assertEqual((report["probe_draws"], report["probe_events"]), (12, 2))
+
     def test_event_order_and_rng(self):
         a = row()
         b = copy.deepcopy(a)

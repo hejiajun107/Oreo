@@ -5,7 +5,10 @@ import json
 import tempfile
 from pathlib import Path
 
-from lua_sync import compare, compare_rows, difference
+if __package__:
+    from .lua_sync import compare, compare_rows, difference
+else:
+    from lua_sync import compare, compare_rows, difference
 
 
 def row():

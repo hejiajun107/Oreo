@@ -488,4 +488,33 @@ mod tests {
         assert_eq!(c.definitions.len(), 2);
         assert_eq!(c.definitions[c.id("D").unwrap()].effects.len(), 2);
     }
+    #[test]
+    fn kratos_wasm_destroy_self_is_strict_on_types_and_attachments() {
+        for (tag, delay) in [
+            ("DestroySelf=no", None),
+            ("DestroySelf=false", None),
+            ("DestroySelf.Delay=no", None),
+            ("DestroySelf.Delay=", None),
+            ("DestroySelf.Delay=3sec", None),
+            ("DestroySelf=2147483648", None),
+            ("DestroySelf=-1", None),
+            ("DestroySelf=yes", Some(0)),
+            ("DestroySelf.Delay=0", Some(0)),
+            ("DestroySelf.Delay=42", Some(42)),
+        ] {
+            let ini = IniFile::from_str(&format!(
+                "[General]\nKratosWasm=yes\n[VehicleTypes]\n0=KTRUCK\n[KTRUCK]\n{tag}\nAttachEffectTypes=KTest\n[KTest]\n{tag}\n"
+            ));
+            let rules = RuleSet::from_ini(&ini).unwrap();
+            let c = &rules.kratos_ae;
+            let mut kinds = vec![];
+            for d in &c.definitions {
+                for e in &d.effects {
+                    assert_eq!(e.kind, abi::kind::DESTROY_SELF);
+                    kinds.push(e.delay);
+                }
+            }
+            assert_eq!(kinds, delay.map_or_else(Vec::new, |n| vec![n, n]), "{tag}");
+        }
+    }
 }

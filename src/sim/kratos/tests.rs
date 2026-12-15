@@ -579,13 +579,14 @@ AttachEffectTypes=KDenied\n",
     assert!(listed(&t.holder(b).marks, "IMPACTED"));
     assert!(listed(&t.holder(a).marks, "FIRED"));
     assert!(listed(&t.holder(a).marks, "DEPLOYED"));
-    assert_eq!(t.entity(a).kratos_money_gate(100), 2000000);
+    assert_eq!(t.entity(a).kratos_money_gate(0), 2000000);
+    assert_eq!(t.entity(a).kratos_money_gate(100), 100);
     assert!(
         !t.entity(a).module_weapons_disabled(),
         "DontNeedMoney weapons retain their exception"
     );
     t.tick(5);
-    assert_eq!(t.entity(a).kratos_money_gate(100), 100);
+    assert_eq!(t.entity(a).kratos_money_gate(0), 0);
 }
 
 #[test]
@@ -666,6 +667,7 @@ AttachEffectTypes=KFeedback,KIntercept,KOther
 [KFeedback]
 ECM.Feedback=yes
 ECM.LockDuration=8
+ECM.Rate=1
 ECM.Chance=100%
 ECM.RangeMax=8
 [KOther]
@@ -680,14 +682,19 @@ AntiMissile.OneShotOneKill=yes\n",
         return;
     };
     let (a, b) = (t.a, t.b);
+    assert!(t.grant(b, b, "KFeedback"));
+    t.phase();
+    assert_eq!(t.holder(b).effects[0].clocks[0].used, 0);
+    t.tick(2);
+    assert_eq!(t.holder(b).effects[0].clocks[0].used, 0);
     t.shoot(a, b);
     let incoming = *t.bullets().first().expect("an admitted tank shot");
     assert_eq!(
         t.sim().projectiles.get(incoming).unwrap().target(),
         ProjectileTarget::Entity(b)
     );
-    t.grant(b, b, "KFeedback");
     t.phase();
+    assert_eq!(t.holder(b).effects[0].clocks[0].used, 1);
     assert_eq!(
         t.sim().projectiles.get(incoming).unwrap().target(),
         ProjectileTarget::Entity(a)
@@ -1122,10 +1129,13 @@ fn kratos_wasm_real_release_and_revert_survive_a_full_queue() {
     let Some(mut t) = patched_with_lua(
         "[KBindings]\nAttachEffectTypes=KLease,KAlter
 [KLease]
+Stand.Powered=yes
+Anim.Powered=yes
 Stand.Type=E1
 Stand.Offset=256,0,0
 Animation=EXPLOSML
 [KAlter]
+Transform.Powered=yes
 Transform.Type=MTNK\n",
         &[],
         false,
@@ -1159,6 +1169,20 @@ Transform.Type=MTNK\n",
         depth: 0,
         age: 0,
     };
+    for id in [a, b] {
+        let owner = t.entity(id).owner();
+        t.world
+            .runtime
+            .simulation
+            .power_states
+            .house_mut(owner)
+            .set_is_low_power_for_test(true);
+        assert!(
+            !Subject::read(t.sim().kratos_inputs(), t.rules(), id)
+                .unwrap()
+                .powered
+        );
+    }
     let m = t.world.runtime.simulation.ext_modules.kratos_mut();
     m.commands.resize(MAX_PENDING, pending);
     for id in [a, b] {
@@ -1364,4 +1388,385 @@ OverrideWeapon.Index=0\n",
         "same-cell creation: {:?}",
         t.holder(a)
     );
+}
+
+#[test]
+fn kratos_wasm_real_discarded_effect_releases_on_death_during_outage() {
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KLease\n[KLease]\nStand.Type=E1\nStand.Offset=256,0,0\nStand.Powered=yes\nAnim.Powered=yes\nAnimation=EXPLOSML\n",
+        &[],
+        false,
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    assert!(t.grant(a, a, "KLease"));
+    t.phase();
+    let clocks = &t.holder(a).effects[0].clocks;
+    let (anim, stand) = (clocks[0].child, clocks[1].child);
+    assert!(anim != 0 && stand != 0);
+    let owner = t.entity(a).owner();
+    let sim = &mut t.world.runtime.simulation;
+    sim.power_states
+        .house_mut(owner)
+        .set_is_low_power_for_test(true);
+    sim.ext_modules
+        .kratos_mut()
+        .holders
+        .get_mut(&a)
+        .unwrap()
+        .effects[0]
+        .discard = true;
+    t.damage(a, b, 3000, "AP");
+    t.phase();
+    assert!(
+        t.sim()
+            .entities()
+            .get(stand)
+            .is_none_or(|x| !x.is_alive() || x.in_limbo())
+    );
+    assert!(t.sim().object_is_pending_delete(anim) || t.sim().substrate.anims.get(anim).is_none());
+}
+
+#[test]
+fn kratos_wasm_real_prevent_after_verses_and_live_money_threshold() {
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KKeep,KMoney\n[KKeep]\nDamageReaction.Mode=PREVENT\nDamageReaction.Chance=100%\nDamageReaction.TriggeredTimes=1\n[KMoney]\nNoMoneyNoTalk=10\n",
+        &[(
+            "[AP]",
+            "Verses=200%,200%,200%,200%,200%,200%,200%,200%,200%,200%,200%",
+        )],
+        false,
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    assert!(t.grant(a, a, "KKeep"));
+    assert!(t.grant(a, a, "KMoney"));
+    t.phase();
+    assert_eq!(t.entity(a).kratos_money_gate(0), 10);
+    assert_eq!(t.entity(a).kratos_money_gate(-5), -5);
+    let hp = t.entity(a).health.current();
+    // The tank's SA armor makes this ostensibly lethal hit nonfatal.
+    t.damage(a, b, i64::from(hp + 1), "SA");
+    let left = t.entity(a).health.current();
+    assert!(left > 0 && left < hp);
+    assert_eq!(t.holder(a).effects[0].clocks[0].used, 0);
+    // A smaller AP hit is lethal with this mod's armor table.
+    let hit = i64::from(left * 3 / 4);
+    t.damage(a, b, hit, "AP");
+    assert_eq!(t.entity(a).health.current(), left);
+    assert_eq!(t.holder(a).effects[0].clocks[0].used, 1);
+    t.damage(a, b, hit, "AP");
+    assert!(
+        t.sim()
+            .entities()
+            .get(a)
+            .is_none_or(|x| !x.is_alive() || x.health.current() <= 0)
+    );
+}
+
+#[test]
+fn kratos_wasm_real_teleport_waits_for_own_impact_on_empty_ground() {
+    use crate::sim::projectile::ProjectileCoord;
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KWarp\n[KWarp]\nTeleport.Mode=WARHEAD\nTeleport.MoveTo=0,256,0\nTeleport.TriggeredTimes=1\n",
+        &[("[AP]", "Teleporter=yes")],
+        false,
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    let cell = |t: &Scene, id| (t.entity(id).position.rx(), t.entity(id).position.ry());
+    let start = cell(&t, a);
+    let dest = (start.0, start.1 - 1);
+    for id in [a, b] {
+        assert!(t.grant(id, id, "KWarp"));
+    }
+    t.phase();
+    t.tick(3);
+    assert_eq!(cell(&t, a), start);
+    assert_eq!(t.holder(a).effects[0].clocks[0].used, 0);
+    let owner = t.entity(a).owner();
+    let runtime = &mut t.world.runtime;
+    let sim = &mut runtime.simulation;
+    let rules = &runtime.resources.rules;
+    let wh = sim.interner.intern("AP");
+    crate::sim::combat::world_receiver::apply_area_damage(
+        sim,
+        rules,
+        Some(rules.overlay_registry()),
+        ProjectileCoord::new(
+            i32::from(dest.0) * 256 + 128,
+            i32::from(dest.1) * 256 + 128,
+            0,
+        ),
+        1,
+        rules.warhead("AP").unwrap(),
+        false,
+        (a, Some(owner), wh),
+        &mut FrameEffects::default(),
+    );
+    assert_eq!(t.holder(a).effects[0].clocks[0].warp_target, Some(dest));
+    assert!(t.holder(b).effects[0].clocks[0].warp_target.is_none());
+    t.phase();
+    for _ in 0..90 {
+        if cell(&t, a) == dest {
+            break;
+        }
+        t.tick(1);
+    }
+    assert_eq!(cell(&t, a), dest);
+    assert_eq!(t.holder(b).effects[0].clocks[0].used, 0);
+}
+
+#[test]
+fn kratos_wasm_real_copy_waits_for_the_host_and_keeps_periods_on_refresh() {
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KTake,KSoon,KBurn
+[KTake]
+Copy.Enable=yes
+Copy.Watch=KSoon
+Copy.Cut=yes
+[KSoon]
+Mark.Names=Soon
+[KBurn]
+Duration=4
+ResetDurationOnReapply=yes
+DamageSelf.Damage=5
+DamageSelf.ROF=3\n",
+        &[],
+        false,
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    assert!(t.grant(a, b, "KTake"));
+    t.phase();
+    t.tick(3);
+    assert_eq!(t.holder(a).effects[0].clocks[0].used, 0);
+    assert!(t.grant(a, a, "KSoon"));
+    t.tick(3);
+    assert!(listed(&t.holder(b).marks, "SOON"));
+    assert!(!listed(&t.holder(a).marks, "SOON"));
+    assert_eq!(t.holder(a).effects[0].clocks[0].used, 1);
+    let hp = t.entity(a).health.current();
+    assert!(t.grant(a, b, "KBurn"));
+    for _ in 0..8 {
+        t.tick(1);
+        t.grant(a, b, "KBurn");
+    }
+    assert_eq!(hp - t.entity(a).health.current(), 15);
+}
+
+#[test]
+fn kratos_wasm_real_projectile_paint_retirement_and_gift_once() {
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KFuse,KColor,KGift
+[KFuse]
+AffectBullet=yes
+DestroySelf.Delay=0
+DestroySelf.Peaceful=yes
+[KColor]
+AffectBullet=yes
+Paintball.Color=4,5,6
+Paintball.BrightMultiplier=1.35
+GiftBox.OpenWhenDestroyed=yes
+GiftBox.Types=E1
+GiftBox.Remove=no
+[KGift]
+AffectBullet=yes
+GiftBox.Types=E1
+GiftBox.Remove=yes\n",
+        &[],
+        false,
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    let children = |t: &Scene| {
+        t.sim()
+            .entities()
+            .values_sorted()
+            .filter(|x| t.sim().interner.resolve(x.type_ref()) == "E1")
+            .count()
+    };
+    let initial = children(&t);
+    t.shoot(a, b);
+    let id = t.bullets()[0];
+    assert!(t.grant(id, a, "KColor"));
+    t.phase();
+    assert_eq!(
+        t.sim().kratos_projectile_tint(id),
+        Some((0x040506, 13500, None))
+    );
+    assert_eq!(children(&t), initial);
+    assert!(t.grant(id, a, "KFuse"));
+    t.phase();
+    assert!(t.bullets().is_empty());
+    assert!(t.sim().kratos_projectile_tint(id).is_none());
+    t.phase();
+    t.phase();
+    assert_eq!(children(&t), initial + 1);
+    t.shoot(b, a);
+    let other = t.bullets()[0];
+    assert!(t.grant(other, b, "KGift"));
+    t.phase();
+    assert!(t.bullets().is_empty());
+    assert_eq!(children(&t), initial + 2);
+}
+#[test]
+fn kratos_wasm_real_projectile_natural_detonation_releases_its_gift() {
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KOnImpact\n[KOnImpact]\nAffectBullet=yes\nGiftBox.Types=E1\nGiftBox.Remove=no\nGiftBox.OpenWhenDestroyed=yes\n",
+        &[],
+        false,
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    let children = |t: &Scene| {
+        t.sim()
+            .entities()
+            .values_sorted()
+            .filter(|x| t.sim().interner.resolve(x.type_ref()) == "E1")
+            .count()
+    };
+    let initial = children(&t);
+    t.shoot(a, b);
+    let id = t.bullets()[0];
+    assert!(t.grant(id, a, "KOnImpact"));
+    t.phase();
+    assert_eq!(children(&t), initial);
+    for _ in 0..60 {
+        if !t.bullets().contains(&id) {
+            break;
+        }
+        t.tick(1);
+    }
+    assert!(!t.bullets().contains(&id));
+    t.tick(2);
+    assert_eq!(children(&t), initial + 1);
+}
+
+#[test]
+fn kratos_wasm_real_overlapping_transform_layers_restore_in_both_orders() {
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KFirst,KSecond
+[KFirst]
+Transform.Type=MTNK
+[KSecond]
+Transform.Type=APOC\n",
+        &[],
+        false,
+    ) else {
+        return;
+    };
+    let a = t.a;
+    let name = |t: &Scene| {
+        t.sim()
+            .interner
+            .resolve(t.entity(a).type_ref())
+            .to_ascii_uppercase()
+    };
+    for bottom_first in [true, false] {
+        assert_eq!(name(&t), "HTNK");
+        assert!(t.grant(a, a, "KFirst"));
+        t.phase();
+        assert_eq!(name(&t), "MTNK");
+        assert!(t.grant(a, a, "KSecond"));
+        t.phase();
+        assert_eq!(name(&t), "APOC");
+        let remove = |t: &mut Scene, key: &str| {
+            let runtime = &mut t.world.runtime;
+            runtime.simulation.ext_modules.kratos_mut().remove(
+                a,
+                &runtime.resources.rules,
+                &[key.into()],
+            );
+            t.phase();
+        };
+        remove(&mut t, if bottom_first { "KFIRST" } else { "KSECOND" });
+        assert_eq!(name(&t), if bottom_first { "APOC" } else { "MTNK" });
+        remove(&mut t, if bottom_first { "KSECOND" } else { "KFIRST" });
+        assert_eq!(name(&t), "HTNK");
+        assert!(t.holder(a).transforms.is_empty());
+    }
+}
+
+#[test]
+fn kratos_wasm_real_freeze_stops_existing_and_future_turret_arcs() {
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KHold\n[KHold]\nFreeze.Enable=yes\nDuration=30\n",
+        &[],
+        false,
+    ) else {
+        return;
+    };
+    let (a, b) = (t.a, t.b);
+    t.aim(a, b);
+    let angle = |t: &Scene| {
+        t.entity(a)
+            .barrel_facing
+            .as_ref()
+            .unwrap()
+            .current(t.sim().session.binary_frame())
+    };
+    let sim = &mut t.world.runtime.simulation;
+    let frame = sim.session.binary_frame();
+    let turret = sim
+        .substrate
+        .entities
+        .get_mut(a)
+        .unwrap()
+        .barrel_facing
+        .as_mut()
+        .unwrap();
+    turret.snap(0x1400, frame);
+    turret.set_rot(2);
+    turret.set(0x7300, frame);
+    assert!(turret.is_rotating(frame));
+    let expected = angle(&t);
+    assert!(t.grant(a, a, "KHold"));
+    t.phase();
+    assert_eq!(angle(&t), expected);
+    for _ in 0..10 {
+        t.tick(1);
+        assert!(t.entity(a).kratos_frozen());
+        assert_eq!(angle(&t), expected);
+    }
+}
+
+#[test]
+fn kratos_wasm_real_override_gate_and_unweighted_selection_are_independent() {
+    let Some(mut t) = patched_with_lua(
+        "[KBindings]\nAttachEffectTypes=KChoose\n[KChoose]\nOverrideWeapon.Types=120mm,105mm\nOverrideWeapon.Chance=50%\n",
+        &[],
+        false,
+    ) else {
+        return;
+    };
+    let a = t.a;
+    let mut seen = [0; 3];
+    for _ in 0..128 {
+        assert!(t.grant(a, a, "KChoose"));
+        t.phase();
+        let pick = |t: &Scene| match t.entity(a).kratos_weapon_override() {
+            None => 0,
+            Some((_, "120MM")) => 1,
+            Some((_, "105MM")) => 2,
+            other => panic!("unexpected candidate {other:?}"),
+        };
+        let index = pick(&t);
+        seen[index] += 1;
+        t.phase();
+        assert_eq!(pick(&t), index);
+        let rt = &mut t.world.runtime;
+        rt.simulation
+            .ext_modules
+            .kratos_mut()
+            .remove(a, &rt.resources.rules, &["KCHOOSE".into()]);
+        t.phase();
+    }
+    assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
 }

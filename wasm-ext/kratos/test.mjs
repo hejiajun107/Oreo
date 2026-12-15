@@ -74,13 +74,13 @@ const cases = [
     [34,"ECM",{},[1,7],32,[1,7]],
     [35,"Freeze",{},[],33,[]],
     [36,"GiftBox",{event:8},[2,1],16,[2,0]],
-    [37,"NoMoneyNoTalk",{},[101],31,[]],
+    [37,"NoMoneyNoTalk",{},[101],31,[101]],
     [38,"OverrideWeapon",{},[4,-1],34,[-1,1]],
     [39,"Paintball",{},[0xff0000,12500],35,[0xff0000,12500]],
     [40,"Pump",{},[1024,6,0],22,[1024,6]],
     [41,"Scatter",{},[42,42],36,[42,42]],
     [42,"Springy",{},[12000,8000,10000,10],37,[11000,9000,10000]],
-    [43,"Teleport",{facts:4},[0,256],38,[0,256]],
+    [43,"Teleport",{facts:4,mode:1},[0,256],38,[0,256]],
     [44,"Transform",{},[],39,[]],
 ];
 assert.deepEqual(cases.map(c => c[0]), Array.from({length:44}, (_,i) => i+1));
@@ -112,7 +112,7 @@ assert.equal(run(23,{event:6,health:99},[10000]).out[0],1);
 assert.equal(run(29,{event:4,mode:4},[0,1]).out[0],39);
 assert.equal(run(29,{event:4,mode:1,chance:2500}).op,0);
 assert.equal(run(36,{},[2,1]).op,0);
-assert.equal(run(37,{},[100]).op,0);
+assert.equal(run(37,{},[100]).out[0],100);
 assert.equal(run(44,{event:9}).op,40);
 // A shield may only absorb the part it has paid for. Hitpoint mode
 // spends the same counter without protecting the receiver.
@@ -121,7 +121,14 @@ assert.deepEqual(run(6,{event:4,counter:10,damage:50},shield).out.slice(0,2),[0,
 assert.deepEqual(run(6,{event:4,counter:60,damage:50},shield).out.slice(0,2),[35,25]);
 shield[5] = 1;
 assert.deepEqual(run(6,{event:4,counter:60,damage:50},shield).out.slice(0,2),[35,50]);
-assert.equal(run(37,{money:100},[-100]).op,0);
+assert.equal(run(37,{money:100},[-100]).out[0],-100);
+assert.equal(run(37,{money:500},[100]).out[0],100);
+assert.equal(run(37,{money:0},[0]).op,0);
+assert.equal(run(43,{facts:4,mode:2},[1,256]).op,0);
+assert.equal(run(43,{facts:512,mode:1},[0]).op,0);
+assert.equal(run(43,{facts:512,mode:2},[1,256]).out[0],2);
+assert.equal(run(43,{facts:516,mode:3},[1,256]).out[0],2);
+assert.equal(run(43,{facts:4,mode:3},[1,256]).out[0],1);
 assert.equal(run(99999).op,0);
 header.setInt32(144,0,true);
 header.setInt32(152,4,true);

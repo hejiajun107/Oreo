@@ -1148,6 +1148,21 @@ impl Simulation {
             stable_id,
         ) == Some(ObjectKind::Projectile)
         {
+            if context.rules.kratos_ae_enabled() {
+                self.ext_modules.kratos_mut().retire_projectile(
+                    crate::sim::kratos::Inputs::new(
+                        &self.substrate,
+                        &self.interner,
+                        &self.houses,
+                        &self.house_alliances,
+                        &self.projectiles,
+                        &self.power_states,
+                        self.session.binary_frame(),
+                    ),
+                    context.rules,
+                    stable_id,
+                );
+            }
             // `ObjectClass::UnInit @ 0x005F65F0` broadcasts the bullet's
             // expiry before it leaves Logic; an anim riding it ends
             // (`AnimClass::PointerExpired @ 0x00425150`, `+0x17C`).

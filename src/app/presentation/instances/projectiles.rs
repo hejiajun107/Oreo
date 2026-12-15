@@ -160,6 +160,17 @@ pub(crate) fn projectile_visitor<'a>(
             .voxel
             .then(|| rules.projectile_model(&kind.id))
             .flatten();
+        let paint = sim.kratos_projectile_tint(id).map(|(packed, brightness, source)| {
+            let [_, r, g, b] = packed.to_be_bytes();
+            let color = source.map_or([r, g, b], |owner| {
+                let index = house_colors
+                    .get(sim.interner().resolve(owner))
+                    .copied()
+                    .unwrap_or(scheme);
+                crate::render::palette_light::house_color_rgb(&rules.house_color_ramps, index)
+            });
+            (crate::app::presentation::lighting::rgb565_word(color), brightness / 10)
+        });
         projectile_draw_instance_for_frame(
             projectile,
             sim.session().binary_frame(),
@@ -168,6 +179,7 @@ pub(crate) fn projectile_visitor<'a>(
             type_id,
             scheme,
             scheme_rgb,
+            paint,
             atlas,
             terrain,
             admission,
@@ -238,6 +250,7 @@ pub(crate) fn projectile_draw_instance(
         type_id,
         scheme,
         [1000; 3],
+        None,
         atlas,
         terrain,
         TacticalAdmission {
@@ -276,6 +289,7 @@ pub(crate) fn projectile_draw_instance_for_frame(
     type_id: &str,
     scheme: HouseColorIndex,
     scheme_rgb: [i32; 3],
+    paint: Option<(u16, i32)>,
     atlas: Option<&SpriteAtlas>,
     terrain: &ResolvedTerrainGrid,
     admission: TacticalAdmission,
@@ -288,6 +302,11 @@ pub(crate) fn projectile_draw_instance_for_frame(
     )
         -> Option<(ObjectTexture, crate::render::unit_atlas::UnitSpriteEntry)>,
 ) -> Option<()> {
+    let painted = |light: PaletteLight| {
+        paint.map_or(light, |(word, brightness)| {
+            light.with_brightness(brightness).with_colour_word(word)
+        })
+    };
     let encoding = if kind.voxel {
         SpriteEncoding::Voxel
     } else {
@@ -323,7 +342,7 @@ pub(crate) fn projectile_draw_instance_for_frame(
         // ColorScheme[Type+2D4]+30C (`0x0046B1E3..0x0046B23C`): RecalcLighting
         // (`0x0053AD00`) retints only schemes with more than one shade.
         let rgb = if shades > 1 { scheme_rgb } else { [1000; 3] };
-        let palette_light = PaletteLight::new(rgb, shades, 1000, true);
+        let palette_light = painted(PaletteLight::new(rgb, shades, 1000, true));
         // Flat46B1AC..46B21A: flags2800 select Convert+98 ->494B60,
         // a strict Z-read/no-write leaf, gradient0 and file-backed81AF00=-65.
         // Non-Flat flags800 retain Convert+6C ->493DF0 (no Z test/store),
@@ -399,7 +418,7 @@ pub(crate) fn projectile_draw_instance_for_frame(
                 // 0x00468374`); only the body takes the type's Convert.
                 palette_light: match piece {
                     TerrainPiece::Shadow => PaletteLight::plain(53, 1000),
-                    _ => bullet_shp_palette_light(kind, scheme_rgb),
+                    _ => painted(bullet_shp_palette_light(kind, scheme_rgb)),
                 },
                 alpha: 1.0,
                 z_adjust: geometry.z_adjust as f32,

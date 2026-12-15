@@ -6,6 +6,7 @@ use super::*;
 struct Event<'a> {
     kind: i32,
     damage: i32,
+    at_health_write: bool,
     slot: i32,
     warhead: &'a str,
     other: Option<TargetKind>,
@@ -86,8 +87,19 @@ impl Plan<'_> {
             return;
         };
         let event = self.event.kind;
+        // PREVENT tests the final HP loss. Replaying earlier effects here
+        // would charge shields and reductions twice for the same hit.
+        if event == ev::INCOMING
+            && self.event.at_health_write
+                != (matches!(e.kind, DAMAGE_REACTION | DAMAGE_CONTROL) && e.mode == 4)
+        {
+            return;
+        }
         if !listens(e.kind, event)
-            || e.powered && !unit.powered
+            || e.powered
+                && !unit.powered
+                && !(matches!(event, ev::END | ev::DEATH)
+                    && matches!(e.kind, ANIMATION | STAND | TRANSFORM))
             || self.reacting && matches!(e.kind, REVENGE | EXTRA_FIRE | FIRE_SUPER)
         {
             return;
@@ -103,7 +115,12 @@ impl Plan<'_> {
                 CRATE_BUFF | IMMUNE | MARK | DESELECT | FREEZE | PAINTBALL
             );
         let age = unit.frame.saturating_sub(item.start).min(i32::MAX as u32) as i32;
-        let target = self.event.other.or(unit.target);
+        let impact = if e.kind == TELEPORT && matches!(e.mode, 2 | 3) {
+            clock.warp_target.map(|(x, y)| TargetKind::Cell(x, y))
+        } else {
+            None
+        };
+        let target = impact.or(self.event.other).or(unit.target);
         let watch = e.watch.first().map_or("", String::as_str);
         let counter = h.counters.get(watch).copied();
         let mut matched = match e.kind {
@@ -119,10 +136,16 @@ impl Plan<'_> {
             HOST | GIFT_BOX => e.watch.is_empty() || has_marks(&e.watch, &h.marks),
             COUNTER => counter.is_some(),
             COUNT_TRIGGER => counter.is_some(),
-            COPY | TRACE => {
-                resolve_party(e.args[0], unit.id, item.source, item.initial_source, target)
-                    .is_some_and(|id| self.sim.entities().get(id).is_some())
-            }
+            COPY | TRACE => self
+                .sim
+                .entities()
+                .get(resolve_party(
+                    e.args[0],
+                    unit.id,
+                    item.source,
+                    item.initial_source,
+                ))
+                .is_some_and(GameEntity::is_alive),
             _ => true,
         };
         if e.kind == STACK && e.watch.len() > 1 {
@@ -157,10 +180,10 @@ impl Plan<'_> {
         if target.is_some() {
             facts |= f::TARGET
         }
-        if unit.moving && e.mode != 2 {
+        if unit.moving {
             facts |= f::MOVING
         }
-        if h.teleporter && e.mode >= 2 {
+        if impact.is_some() {
             facts |= f::WARHEAD
         }
         if clock.child != 0
@@ -168,7 +191,10 @@ impl Plan<'_> {
                 self.sim
                     .anims
                     .get(clock.child)
-                    .is_some_and(|a| a.owner_entity() == Some(unit.id))
+                    // Native pointer expiry may have detached the held animation
+                    // before DEATH. Its stable ID is still ours until another
+                    // live object explicitly takes ownership.
+                    .is_some_and(|a| a.owner_entity().is_none_or(|owner| owner == unit.id))
             } else {
                 self.sim
                     .entities()
@@ -197,7 +223,9 @@ impl Plan<'_> {
             stacks = number;
         }
         if e.kind == INFO {
-            args[0] = d.duration
+            args[0] = d
+                .duration
+                .saturating_add(item.renewed.saturating_sub(item.start).min(i32::MAX as u32) as i32)
         }
         if e.kind == STAND && facts & f::CHILD == 0 && h.depth >= MAX_DEPTH {
             return;
@@ -247,7 +275,7 @@ impl Plan<'_> {
             delay = choose(pair, random(0)) as i32;
             period = (choose(pair, random((clock.used as u32).wrapping_add(1))) as i32).max(1);
         }
-        if e.kind == OVERRIDE_WEAPON && !e.weights.is_empty() {
+        if e.kind == OVERRIDE_WEAPON && !e.types.is_empty() {
             let Some(index) = weighted(
                 self.guest,
                 e.types.len(),
@@ -314,7 +342,14 @@ impl Plan<'_> {
             return;
         }
         clock.ready = p.ready;
-        clock.used = p.used;
+        // Scanning an empty area or an empty source costs time but does
+        // not consume a limited-use effect. The executor confirms a hit.
+        if !matches!(p.op, op::DEFLECT | op::TRANSFER) {
+            clock.used = p.used;
+        }
+        if p.op == op::WARP && p.out[0] == 2 {
+            clock.warp_target = None;
+        }
         let out = p.out;
         match p.op {
             op::STATS => {
@@ -338,7 +373,7 @@ impl Plan<'_> {
             }
             op::DISARM => {
                 if e.kind == NO_MONEY_NO_TALK {
-                    self.terms.money_required = e.args[0];
+                    self.terms.money_required = out[0];
                 } else {
                     self.terms.disarm = true;
                 }
@@ -432,8 +467,13 @@ impl Plan<'_> {
             }
             _ => {}
         }
+        let previous = if p.op == op::UNDO {
+            TransformLayer::expire(&mut h.transforms, item.serial)
+        } else {
+            None
+        };
         let release = match p.op {
-            op::UNDO => clock.previous.is_some(),
+            op::UNDO => previous.is_some(),
             op::DETACH => clock.child != 0,
             op::ANIM => e.kind == ANIMATION && out[0] == 3 && clock.child != 0,
             _ => false,
@@ -461,12 +501,11 @@ impl Plan<'_> {
             frame: unit.frame,
             age,
             child: clock.child,
-            previous: clock.previous,
+            previous,
             depth: h.depth,
         };
         if release {
             clock.child = 0;
-            clock.previous = None;
             self.releases.push_back(command);
         } else if p.op == op::SUPER {
             // Delay counts from a successful shot. Snapshot the target cell
@@ -529,7 +568,7 @@ impl Plan<'_> {
             if (!unit.building_up || !d.buildup) && !unit.limbo {
                 facts |= f::READY
             }
-            let age = unit.frame.wrapping_sub(a.start) as i32;
+            let age = unit.frame.wrapping_sub(a.renewed) as i32;
             let mut p = Packet {
                 kind: MANAGER,
                 event: ev::LIFE,
@@ -595,24 +634,14 @@ impl Plan<'_> {
                 })
             });
         }
-        h.teleporter = false;
     }
 }
-pub(super) fn resolve_party(
-    which: i32,
-    me: u64,
-    source: u64,
-    initial: u64,
-    target: Option<TargetKind>,
-) -> Option<u64> {
+/// TARGET is the attachment host. Its current attack order is unrelated.
+pub(super) fn resolve_party(which: i32, me: u64, source: u64, initial: u64) -> u64 {
     match which {
-        1 => Some(source),
-        2 => Some(initial),
-        3 => Some(me),
-        _ => match target {
-            Some(TargetKind::Entity(id)) => Some(id),
-            _ => None,
-        },
+        1 => source,
+        2 | 4 => initial,
+        _ => me,
     }
 }
 impl Manager {
@@ -622,20 +651,7 @@ impl Manager {
         let catalog = &rules.kratos_ae;
         let binding = catalog.binding(sim.interner.resolve(unit.type_id));
         if let Some(h) = self.holders.get_mut(&id) {
-            if h.base.is_some_and(|old| old != unit.type_id) {
-                h.once.clear();
-                for instance in &mut h.effects {
-                    if catalog
-                        .definitions
-                        .get(instance.definition)
-                        .is_some_and(|def| def.discard_transform)
-                        && !instance.clocks.iter().any(|c| c.previous.is_some())
-                    {
-                        instance.discard = true;
-                    }
-                }
-            }
-            h.base = Some(unit.type_id)
+            h.observe_type(catalog, unit.type_id);
         }
         if let Some(binding) = binding
             && !unit.limbo
@@ -656,7 +672,6 @@ impl Manager {
         let Some(h) = self.holders.get_mut(&id) else {
             return;
         };
-        h.base = Some(unit.type_id);
         let mut plan = Plan {
             guest: &mut self.guest,
             sim: sim.kratos_inputs(),
@@ -671,6 +686,9 @@ impl Manager {
         plan.frame(h);
         let ammo = plan.unit.ammo;
         let terms = plan.terms;
+        if unit.class == 4 {
+            h.projectile_tint = terms.tint;
+        }
         let mut next = vec![];
         h.effects.retain(|item| {
             if item.discard {
@@ -692,6 +710,7 @@ impl Manager {
             !item.discard
         });
         if terms.deselect
+            && unit.class != 4
             && !sim
                 .entities()
                 .get(id)
@@ -704,6 +723,14 @@ impl Manager {
             );
         }
         if let Some(entity) = sim.substrate.entities.get_mut(id) {
+            if terms.freeze && !entity.kratos_frozen() {
+                // Stop an aim arc already in progress before the new
+                // frozen frame suppresses the following aim/idle updates.
+                if let Some(barrel) = entity.barrel_facing.as_mut() {
+                    let now = barrel.current(unit.frame);
+                    barrel.set(now, unit.frame);
+                }
+            }
             if terms == Terms::default() {
                 entity.seldom.kratos_terms = None
             } else if let Some(existing) = entity.seldom.kratos_terms.as_deref_mut() {
@@ -746,8 +773,13 @@ impl Manager {
             reacting: self.executing,
         };
         for index in 0..h.effects.len().min(MAX_STACKS) {
-            if h.effects[index].active && !h.effects[index].discard {
-                plan.run(h, index, event.kind)
+            let item = &h.effects[index];
+            if item.active && !item.discard {
+                plan.run(h, index, event.kind);
+            } else if event.kind == ev::DEATH && item.active && item.discard {
+                // Replacement/removal may have happened in this same frame.
+                // There will be no later tick to release the old resources.
+                plan.run(h, index, ev::END);
             }
         }
         plan.event.damage
@@ -755,6 +787,18 @@ impl Manager {
     fn death(&mut self, sim: Inputs<'_>, rules: &RuleSet, unit: Subject) {
         self.event(sim, rules, unit, Event::new(ev::DEATH));
         self.holders.remove(&unit.id);
+    }
+
+    /// Runs before native pointer expiry while identity, owner and impact
+    /// position can still be read. A second retirement cannot open a gift.
+    pub(crate) fn retire_projectile(&mut self, sim: Inputs<'_>, rules: &RuleSet, id: u64) {
+        if self.holders.contains_key(&id)
+            && let Some(unit) = Subject::read(sim, rules, id)
+            && unit.class == 4
+        {
+            self.death(sim, rules, unit);
+        }
+        self.deflected_until.remove(&id);
     }
 
     fn advance(&mut self, sim: &mut Simulation, rules: &RuleSet) {
@@ -902,12 +946,16 @@ impl Manager {
         from: u64,
         wh: InternedId,
         damage: i32,
+        stage: DamageStage,
     ) -> Option<i32> {
         if damage <= 0 || !rules.kratos_ae_enabled() || !self.holders.contains_key(&id) {
             return None;
         }
         let unit = Subject::read(sim, rules, id)?;
-        if unit.health <= 0 || unit.protected {
+        if unit.health <= 0
+            || unit.protected
+            || (stage == DamageStage::AtHealthWrite && damage < unit.health)
+        {
             return None;
         }
         let value = self.event(
@@ -917,12 +965,30 @@ impl Manager {
             Event {
                 kind: ev::INCOMING,
                 damage,
+                at_health_write: stage == DamageStage::AtHealthWrite,
                 warhead: sim.interner.try_resolve(wh).unwrap_or(""),
                 other: Some(TargetKind::Entity(from)),
                 ..Event::default()
             },
         );
         (value != damage).then_some(value)
+    }
+    /// Map-level detonation is delivered to its source once, including
+    /// empty terrain. Keep the landing cell through any remaining cooldown.
+    pub(crate) fn kratos_detonation(&mut self, rules: &RuleSet, source: u64, cell: (u16, u16)) {
+        let Some(h) = self.holders.get_mut(&source) else {
+            return;
+        };
+        for item in h.effects.iter_mut().filter(|a| a.active && !a.discard) {
+            let Some(d) = rules.kratos_ae.definitions.get(item.definition) else {
+                continue;
+            };
+            for (e, clock) in d.effects.iter().zip(&mut item.clocks) {
+                if e.kind == TELEPORT && matches!(e.mode, 2 | 3) {
+                    clock.warp_target = Some(cell);
+                }
+            }
+        }
     }
     pub(crate) fn kratos_hit(
         &mut self,
@@ -994,11 +1060,6 @@ impl Manager {
                     &b.chances,
                     Grant::direct(id, unit.owner),
                 );
-            }
-            if b.teleporter
-                && let Some(h) = self.holders.get_mut(&id)
-            {
-                h.teleporter = true
             }
         }
         if died || unit.health <= 0 {

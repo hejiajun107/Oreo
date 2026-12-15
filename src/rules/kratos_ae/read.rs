@@ -582,7 +582,17 @@ fn effect(s: &IniSection, kind: i32, p: &str) -> Option<Effect> {
             a[1] = flag("Random")
         }
         DESTROY_SELF => {
-            e.delay = i("Delay", s.read_int("DestroySelf", -1));
+            // The stock integer reader uses atoi, so "no" and malformed
+            // strings would otherwise request immediate destruction.
+            let raw = if s.is_present(&key("Delay")) {
+                text("Delay", "")
+            } else {
+                s.read_string("DestroySelf", "", 128).to_ascii_uppercase()
+            };
+            e.delay = match raw.trim() {
+                "YES" | "TRUE" | "ON" => 0,
+                value => value.parse::<i32>().ok()?,
+            };
             if e.delay < 0 {
                 return None;
             }

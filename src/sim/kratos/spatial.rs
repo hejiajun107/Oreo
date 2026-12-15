@@ -5,7 +5,6 @@ use super::*;
 use crate::sim::ext_modules::{actions as act, cell_ref};
 use crate::sim::movement::ground_pose::{position_world_coord, position_world_xy};
 use crate::sim::projectile::{ProjectileCoord, ProjectileTarget};
-use crate::sim::world::UninitContext;
 use vera20k_wasm_ext::ActionParams as Params;
 
 #[derive(Clone, Copy, Debug, Hash, Serialize, Deserialize)]
@@ -173,7 +172,9 @@ impl Apply<'_, '_> {
                 self.order(c, c.id, TargetKind::Cell(x, y), false)
             }
             op::WARP => {
-                let dest = if v[0] != 0 {
+                let dest = if v[0] == 2 {
+                    c.target.and_then(|t| cell_of(self.sim.entities(), t))
+                } else if v[0] != 0 {
                     Some(shifted(c.cell, v[1], v[2]))
                 } else {
                     nav.or(c.target)
@@ -402,14 +403,11 @@ impl Apply<'_, '_> {
             targets.push((d, id, source, bullet.last_target_position()));
         }
         targets.sort_unstable_by_key(|&(d, id, ..)| (d, id));
+        let mut deflected = false;
         for (index, (_, id, source, old)) in targets.into_iter().enumerate() {
             match c.operation {
                 op::INTERCEPT => {
-                    self.sim.projectiles.neuter(id);
-                    self.sim.retire_non_entity_object(
-                        id,
-                        UninitContext::new(self.rules).with_effects(self.effects),
-                    );
+                    self.remove(c, id, true);
                     if c.values[0] != 0 {
                         break;
                     }
@@ -481,6 +479,7 @@ impl Apply<'_, '_> {
                         )
                     });
                     self.sim.projectiles.kratos_redirect(id, target, pos);
+                    deflected |= c.operation == op::DEFLECT;
                     if c.operation == op::DEFLECT && c.values[1] > 0 {
                         self.sim
                             .ext_modules
@@ -497,6 +496,9 @@ impl Apply<'_, '_> {
                 }
                 _ => {}
             }
+        }
+        if deflected && let Some(clock) = self.sim.ext_modules.kratos_mut().clock(c) {
+            clock.used = clock.used.saturating_add(1);
         }
     }
     pub(super) fn spatial(&mut self, c: Command, e: &Effect) {

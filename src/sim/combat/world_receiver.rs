@@ -674,6 +674,13 @@ fn collect_area_at<'r>(
         origin,
     );
     let (rx, ry, sub_x, sub_y, z_leptons) = projectile_impact_cell(impact);
+    if rules.kratos_ae_enabled()
+        && world.interner.try_resolve(origin.2)
+            .and_then(|wh| rules.kratos_ae.binding(wh))
+            .is_some_and(|binding| binding.teleporter)
+    {
+        world.ext_modules.kratos_mut().kratos_detonation(rules, origin.0, (rx, ry));
+    }
     let entered =
         combat_aoe::area_damage_enters(damage, warhead, world.session.no_damage(), rules.ares());
     let routed_wall = entered
@@ -1607,7 +1614,10 @@ fn commit_entity(
         .and_then(|ask| world.decide(rules, ask).answer)
         .and_then(|answer| i32::try_from(answer).ok());
         let decided_incoming = if !scenario_no_damage && rules.kratos_ae_enabled() {
-            world.ext_modules.kratos_mut().kratos_incoming(
+            world
+                .ext_modules
+                .kratos_mut()
+                .kratos_incoming(
                     crate::sim::kratos::Inputs::new(
                         &world.substrate,
                         &world.interner,
@@ -1622,6 +1632,7 @@ fn commit_entity(
                     attacker_id,
                     event.warhead_ref,
                     decided_incoming.unwrap_or(incoming),
+                    crate::sim::kratos::DamageStage::Incoming,
                 )
                 .or(decided_incoming)
         } else {

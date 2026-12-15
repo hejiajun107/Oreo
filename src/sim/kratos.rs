@@ -34,6 +34,12 @@ const MAX_DEPTH: u8 = 8;
 const MAX_SPAWN_PER_PHASE: usize = 128;
 const MAX_SPAWN_ALIVE: usize = 4096;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DamageStage {
+    Incoming,
+    AtHealthWrite,
+}
+
 #[derive(Clone, Debug, Default, Hash, Serialize, Deserialize)]
 pub(crate) struct Manager {
     #[serde(skip)]
@@ -59,10 +65,61 @@ struct Holder {
     once: Vec<usize>,
     counters: BTreeMap<String, i32>,
     marks: Vec<String>,
+    /// Bullets have no GameEntity record. Their optional presentation
+    /// state follows the same ledger entry as their other attachments.
+    projectile_tint: Option<(i32, i32, Option<InternedId>)>,
+    /// Actual application order can differ from the order of attachment
+    /// (initial delays, power interruptions and a full command queue).
+    transforms: Vec<TransformLayer>,
     /// Stops an AE-created stand or gift recursively creating copies forever.
     depth: u8,
-    teleporter: bool,
 }
+#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
+struct TransformLayer {
+    serial: u64,
+    original: InternedId,
+    converted: InternedId,
+}
+
+impl Holder {
+    /// Observe a type change before accepting a new grant. A grant issued
+    /// just after conversion already belongs to the new type, even if the
+    /// next planning pass has not yet seen it.
+    fn observe_type(&mut self, catalog: &Catalog, current: InternedId) {
+        if self.base.replace(current).is_some_and(|old| old != current) {
+            self.once.clear();
+            for item in &mut self.effects {
+                if catalog
+                    .definitions
+                    .get(item.definition)
+                    .is_some_and(|def| def.discard_transform)
+                    && !self
+                        .transforms
+                        .iter()
+                        .any(|layer| layer.serial == item.serial)
+                {
+                    item.discard = true;
+                }
+            }
+        }
+    }
+}
+
+impl TransformLayer {
+    fn expire(stack: &mut Vec<Self>, serial: u64) -> Option<InternedId> {
+        let index = stack.iter().position(|layer| layer.serial == serial)?;
+        let ended = stack.remove(index);
+        if let Some(cover) = stack.get_mut(index) {
+            // The covered layer never becomes visible again. The live
+            // layer inherits its restoration target instead.
+            cover.original = ended.original;
+            None
+        } else {
+            Some(ended.original)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 struct Instance {
     definition: usize,
@@ -70,7 +127,10 @@ struct Instance {
     source: u64,
     initial_source: u64,
     source_house: InternedId,
+    // Refresh extends the lifetime without restarting periods or choosing a
+    // different candidate for an already active effect.
     start: u32,
+    renewed: u32,
     active: bool,
     self_bound: bool,
     discard: bool,
@@ -81,8 +141,8 @@ struct Clock {
     used: i32,
     ready: i32,
     child: u64,
-    previous: Option<InternedId>,
     draws: u32,
+    warp_target: Option<(u16, u16)>,
     display: Option<i32>,
 }
 
@@ -168,6 +228,11 @@ impl<'a> Inputs<'a> {
 }
 
 impl Simulation {
+    /// Paint to use on a live projectile body, never its shadow.
+    pub fn kratos_projectile_tint(&self, id: u64) -> Option<(i32, i32, Option<InternedId>)> {
+        self.ext_modules.kratos().holders.get(&id)?.projectile_tint
+    }
+
     fn kratos_inputs(&self) -> Inputs<'_> {
         Inputs::new(
             &self.substrate,
@@ -348,13 +413,10 @@ impl GameEntity {
             .is_some_and(|terms| terms.immunity & (1 << 7) != 0)
     }
     pub(crate) fn kratos_money_gate(&self, base: i32) -> i32 {
-        self.kratos_terms().map_or(base, |terms| {
-            if terms.money_required != 0 {
-                terms.money_required
-            } else {
-                base
-            }
-        })
+        if base != 0 {
+            return base;
+        }
+        self.kratos_terms().map_or(0, |terms| terms.money_required)
     }
     pub fn kratos_unpickable(&self) -> bool {
         self.kratos_terms().is_some_and(|t| t.unpickable)
@@ -527,6 +589,7 @@ impl Manager {
             return false;
         }
         let h = self.holders.entry(to.id).or_default();
+        h.observe_type(&rules.kratos_ae, to.type_id);
         if h.blocked.get(&index).is_some_and(|until| *until > to.frame)
             || g.own && d.once && h.once.contains(&index)
             || !d.filter.accepts(sim, to, g.owner, &h.marks)
@@ -591,7 +654,7 @@ impl Manager {
                             _ => true,
                         }
                 }) {
-                    item.start = to.frame;
+                    item.renewed = to.frame.max(item.start);
                 }
                 return false;
             }
@@ -616,15 +679,17 @@ impl Manager {
             _ => return false,
         }
         let source = if d.receiver_own { to.id } else { g.from };
+        let start = to
+            .frame
+            .saturating_add(choose(d.initial, random.rotate_left(13)));
         h.effects.push(Instance {
             definition: index,
             serial: self.next,
             source,
             initial_source: g.initial,
             source_house: if d.receiver_own { to.owner } else { g.owner },
-            start: to
-                .frame
-                .saturating_add(choose(d.initial, random.rotate_left(13))),
+            start,
+            renewed: start,
             active: false,
             self_bound: g.own,
             discard: false,

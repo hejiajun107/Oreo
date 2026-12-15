@@ -465,6 +465,7 @@ fn kirov_voxel_pose_upload_and_retained_replay_survive_a_changed_second_frame() 
                 HouseColorIndex(8),
                 [1000; 3],
                 None,
+                None,
                 sim.resolved_terrain().unwrap(),
                 crate::app::presentation::instances::TacticalAdmission {
                     corner: cam,

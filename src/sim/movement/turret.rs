@@ -248,6 +248,10 @@ fn facing_update_with_hot(
         hull_destination: None,
         turret_destination_is_idle_return: false,
     };
+    // A temporary Kratos freeze also suspends aim and idle return.
+    if rules.kratos() && entity.kratos_frozen() {
+        return out;
+    }
     let obj = interner.object_type(entity.type_ref(), rules);
     let has_turret = entity.barrel_facing.is_some();
 
@@ -289,8 +293,7 @@ fn facing_update_with_hot(
     // `src/Hooks/TechnoExtHook.cpp`). `0x00736AD5` is arm C's latch clear, so
     // the spin arm is skipped and the ordinary idle path still runs — the
     // turret stops spinning rather than freezing in place.
-    let frozen = rules.kratos()
-        && (entity.kratos_frozen() || obj.is_some_and(|object| object.kratos_freeze().frozen()));
+    let frozen = rules.kratos() && obj.is_some_and(|object| object.kratos_freeze().frozen());
     if has_turret && obj.is_some_and(|object| object.turret_spins) && !frozen {
         out.turret_spins = true;
         return out;

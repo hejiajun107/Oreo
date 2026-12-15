@@ -59,9 +59,9 @@ impl Simulation {
                         a.serial == c.serial
                             && a.active
                             && !a.discard
-                            && a.clocks
-                                .get(c.effect)
-                                .is_some_and(|clock| clock.child == 0 && clock.previous.is_none())
+                            && a.clocks.get(c.effect).is_some_and(|clock| clock.child == 0)
+                            && (c.operation != op::CHANGE
+                                || !h.transforms.iter().any(|layer| layer.serial == c.serial))
                     })
                 })
         {
@@ -208,22 +208,15 @@ impl Apply<'_, '_> {
         changed
     }
     fn transfer(&mut self, c: Command, e: &Effect) {
-        let party =
-            |which| super::planner::resolve_party(which, c.id, c.source, c.initial, c.target);
-        let Some(from) = party(c.values[1]) else {
-            return;
-        };
-        let Some(to) = party(c.values[2]) else { return };
-        if e.args[4] != 0
-            && !self
-                .sim
-                .entities()
-                .get(c.initial)
-                .is_some_and(GameEntity::is_alive)
+        let from = super::planner::resolve_party(c.values[1], c.id, c.source, c.initial);
+        if !self
+            .sim
+            .entities()
+            .get(from)
+            .is_some_and(GameEntity::is_alive)
         {
             return;
         }
-        let origin = party(e.args[3]).unwrap_or(c.id);
         let mut list = vec![];
         if let Some(h) = self.sim.ext_modules.kratos().holders.get(&from) {
             for a in h
@@ -236,6 +229,13 @@ impl Apply<'_, '_> {
                 };
                 if !e.watch.is_empty() && !e.watch.contains(&d.name)
                     || e.secondary.contains(&d.name)
+                    || d.effects.iter().any(|fx| fx.kind == COPY)
+                    || e.args[4] != 0
+                        && !self
+                            .sim
+                            .entities()
+                            .get(a.source)
+                            .is_some_and(GameEntity::is_alive)
                 {
                     continue;
                 }
@@ -251,25 +251,65 @@ impl Apply<'_, '_> {
                     excluded |= e.except.contains(m)
                 }
                 if included && !excluded {
-                    list.push((a.serial, d.name.clone()))
+                    list.push((a.serial, d.name.clone(), a.source))
                 }
             }
         }
-        if e.kind == TRACE {
-            if !e.watch.is_empty() && list.is_empty() {
-                return;
+        if list.is_empty() && (e.kind == COPY || !e.watch.is_empty() || !e.only.is_empty()) {
+            return;
+        }
+        let targets = |which| match which {
+            2 => {
+                let mut sources = Vec::new();
+                for &(_, _, id) in &list {
+                    if !sources.contains(&id) {
+                        sources.push(id);
+                    }
+                }
+                sources
             }
-            self.attach(c, to, &e.attach, &e.chances, &[], origin, c.initial);
-            self.sim
-                .ext_modules
-                .kratos_mut()
-                .remove(from, self.rules, &e.remove);
-        } else if from != to {
-            for (serial, name) in list {
+            _ => vec![super::planner::resolve_party(
+                which, c.id, c.source, c.initial,
+            )],
+        };
+        let mut applied = false;
+        if e.kind == TRACE {
+            let origins = if e.args[3] == 2 && list.is_empty() {
+                vec![c.initial]
+            } else {
+                targets(e.args[3])
+            };
+            for to in targets(c.values[2]) {
+                for &origin in &origins {
+                    applied |= self.attach(c, to, &e.attach, &e.chances, &[], origin, origin);
+                }
+            }
+            if !e.remove.is_empty() {
+                self.sim
+                    .ext_modules
+                    .kratos_mut()
+                    .remove(c.id, self.rules, &e.remove);
+                applied = true;
+            }
+        } else {
+            let destinations = targets(c.values[2]);
+            for (serial, name, source) in list {
+                let origin = super::planner::resolve_party(e.args[3], c.id, c.source, source);
                 let single = std::slice::from_ref(&name);
-                // Cut only the stack that the receiver actually accepted. A
-                // rejected roll, filter or existing stack must not lose a buff.
-                if self.attach(c, to, single, &[], &[], origin, c.initial)
+                let recipients: &[u64] = if c.values[2] == 4 {
+                    std::slice::from_ref(&source)
+                } else {
+                    &destinations
+                };
+                let mut accepted = false;
+                for &to in recipients {
+                    if from != to {
+                        accepted |= self.attach(c, to, single, &[], &[], origin, source);
+                    }
+                }
+                applied |= accepted;
+                // Cut only the stack that a receiver actually accepted.
+                if accepted
                     && c.values[3] != 0
                     && let Some(holder) = self.sim.ext_modules.kratos_mut().holders.get_mut(&from)
                     && let Some(item) = holder.effects.iter_mut().find(|a| a.serial == serial)
@@ -278,8 +318,21 @@ impl Apply<'_, '_> {
                 }
             }
         }
+        if applied && let Some(clock) = self.sim.ext_modules.kratos_mut().clock(c) {
+            clock.used = clock.used.saturating_add(1);
+        }
     }
     pub(super) fn remove(&mut self, c: Command, id: u64, peaceful: bool) {
+        if self.sim.projectiles.get(id).is_some() {
+            if !self.sim.object_is_pending_delete(id) {
+                self.sim.projectiles.neuter(id);
+                self.sim.retire_non_entity_object(
+                    id,
+                    crate::sim::world::UninitContext::new(self.rules).with_effects(self.effects),
+                );
+            }
+            return;
+        }
         if !self
             .sim
             .entities()
@@ -587,9 +640,21 @@ impl Apply<'_, '_> {
             )
             .is_some()
             && c.operation == op::CHANGE
-            && let Some(clock) = self.sim.ext_modules.kratos_mut().clock(c)
+            && let Some(converted) = self.sim.entities().get(c.id).map(GameEntity::type_ref)
+            && let Some(h) = self.sim.ext_modules.kratos_mut().holders.get_mut(&c.id)
         {
-            clock.previous = Some(current);
+            // An unrelated native conversion supersedes the old chain.
+            if h.transforms
+                .last()
+                .is_some_and(|top| top.converted != current)
+            {
+                h.transforms.clear();
+            }
+            h.transforms.push(TransformLayer {
+                serial: c.serial,
+                original: current,
+                converted,
+            });
         }
     }
     fn gift_position(&self, c: Command, radius: i32, roll: u32, empty: bool) -> (u16, u16) {

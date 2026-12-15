@@ -726,7 +726,10 @@ fn answer_reads_only_stamped(
     else {
         return false;
     };
-    if view.rules.kratos() && !weapon.dont_need_money && weapon.no_money_no_talk != 0 {
+    if view.rules.kratos()
+        && !weapon.dont_need_money
+        && shooter.kratos_money_gate(weapon.no_money_no_talk) != 0
+    {
         return false;
     }
     if view.rules.ares()

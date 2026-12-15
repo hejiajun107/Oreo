@@ -211,8 +211,11 @@ fn evaluate(p: &mut Packet) {
             return;
         }
         NO_MONEY_NO_TALK if tick => {
-            if (a[0] >= 0 && p.money < a[0]) || (a[0] < 0 && p.money > a[0].saturating_abs()) {
-                p.op = op::DISARM
+            // The balance may change after this tick, even within one
+            // frame. Publish the threshold for the actual fire check.
+            if a[0] != 0 {
+                p.op = op::DISARM;
+                p.out[0] = a[0];
             }
             return;
         }
@@ -541,11 +544,18 @@ fn evaluate(p: &mut Packet) {
             p.op = op::FLEE;
             p.out[..4].copy_from_slice(&a[..4]);
         }
-        TELEPORT
-            if tick && (a[0] != 0 || p.facts & f::MOVING != 0 || p.facts & f::WARHEAD != 0) =>
-        {
+        TELEPORT if tick => {
+            let impact = matches!(p.mode, 2 | 3) && p.facts & f::WARHEAD != 0;
+            let moving = matches!(p.mode, 1 | 3) && (a[0] != 0 || p.facts & f::MOVING != 0);
+            if !impact && !moving {
+                return;
+            }
             p.op = op::WARP;
-            p.out[..8].copy_from_slice(&a[..8])
+            p.out[..8].copy_from_slice(&a[..8]);
+            if impact {
+                // Prefer the detonation over both MoveTo and a stale order.
+                p.out[0] = 2;
+            }
         }
         TRANSFORM if (start || tick) && p.used == 0 => p.op = op::CHANGE,
         _ => {}

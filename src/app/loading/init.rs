@@ -3708,6 +3708,7 @@ fn load_map_first_step(
         &house_color_map,
         unit_palette.as_ref(),
         overlay_iso_palette.as_ref(),
+        Some(&team_ai_registry),
     );
                                                         // Display-only workers do not own the native Rules/process lease or
                                                         // advance the staged world. Browser picture uploads must yield to the network event loop.

@@ -9,6 +9,7 @@ const EMPTY: i16 = i16::MIN;
 #[derive(Default)]
 pub(super) struct Roof {
     origin: [i32; 2],
+    size: [usize; 2],
     width: usize,
     depth: Vec<i16>,
 }
@@ -53,11 +54,20 @@ impl Roof {
             }
             result.push(Self {
                 origin,
+                size: [w, h],
                 width,
                 depth,
             });
         }
         result
+    }
+
+    /// The front patch is the only region receiver() can sample. Long sun
+    /// shadows still use the separately authored, wider bounds.
+    pub(super) fn front_bounds(&self) -> Option<[f32; 4]> {
+        let [w, h] = self.size;
+        let [x, y] = self.origin;
+        (w > 0 && h > 0).then_some([x as f32, y as f32, x as f32 + w as f32, y as f32 + h as f32])
     }
 
     // Query only the portion covered by this frame. Two adjacent samples
@@ -98,9 +108,12 @@ mod tests {
     fn local_depth_distinguishes_spire_roof_and_air() {
         let roof = Roof {
             origin: [-8, -4],
+            size: [15, 7],
             width: 4,
             depth: vec![74, 75, 33, 34, EMPTY, EMPTY, EMPTY, EMPTY],
         };
+        assert_eq!(roof.front_bounds(), Some([-8., -4., 7., 3.]));
+        assert_eq!(Roof::default().front_bounds(), None);
         assert_eq!(roof.covers([-8., -4., 0., 0.], 52.), Some(true));
         assert_eq!(roof.covers([0., -4., 8., 0.], 52.), Some(false));
         assert_eq!(roof.covers([-8., -4., 8., 0.], 95.), Some(false));

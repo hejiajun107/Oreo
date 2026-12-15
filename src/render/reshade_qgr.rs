@@ -548,7 +548,7 @@ impl QgrEffects {
         depth: &wgpu::TextureView,
         surfaces: &[SurfaceDraw<'_>],
         receivers: &wgpu::BindGroup,
-        custom: impl FnOnce(&mut wgpu::CommandEncoder) -> bool,
+        custom: impl FnOnce(&mut wgpu::CommandEncoder, Option<&wgpu::Texture>) -> bool,
     ) {
         let size = target.size();
         let device = gpu.device();
@@ -573,7 +573,7 @@ impl QgrEffects {
             .as_ref()
             .filter(|_| tuning.bloom > 0.0 && !emitters.is_empty())
         else {
-            custom(encoder);
+            custom(encoder, None);
             return;
         };
         let half = wgpu::Extent3d {
@@ -703,7 +703,9 @@ impl QgrEffects {
         }
         // Extract before the night filter dims the scene. Add emitted light
         // afterwards, while keeping the custom filter's view of terrain intact.
-        if custom(encoder) {
+        // Extraction and blur write only private attachments. The snapshot
+        // taken for IndexedEmit is still the exact input to the custom pass.
+        if custom(encoder, Some(scene)) {
             encoder.copy_texture_to_texture(target.as_image_copy(), scene.as_image_copy(), size);
         }
         let textures = device.create_bind_group(&wgpu::BindGroupDescriptor {

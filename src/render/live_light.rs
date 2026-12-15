@@ -206,6 +206,10 @@ impl LivePlane {
             [left, top, left + blast.size[0], top + blast.size[1]], camera_depth - y)
     }
 
+    pub(crate) fn front_bounds(&self, asset: u16) -> Option<[f32; 4]> {
+        self.roofs.borrow().get(usize::from(asset))?.front_bounds()
+    }
+
     pub(crate) fn lookup(&self, id: &str) -> Option<Geometry> {
         let overrides = self.overrides.borrow();
         overrides

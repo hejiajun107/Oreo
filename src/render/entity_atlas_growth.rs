@@ -48,9 +48,17 @@ pub(crate) struct GrowthSource<'a> {
 #[derive(Default)]
 pub(crate) struct EntityAtlasGrowth {
     sprite: Option<Growth<ShpRasterOutput, ShpAtlasUpload>>,
+    pending: Option<PendingUpload>,
     /// Growths published so far. Each one draws sprites the previous picture
     /// lacked, so the redraw gate keys on it.
     published: u64,
+}
+
+struct PendingUpload {
+    growth: Growth<ShpRasterOutput, ShpAtlasUpload>,
+    bands: sprite_atlas::LiveBands,
+    count: usize,
+    peak_ms: f64,
 }
 
 /// One atlas's raster running on a worker, and the state it publishes with.
@@ -191,7 +199,7 @@ impl EntityAtlasGrowth {
     /// for this only when [`EntityAtlasCheck`] finds a miss.
     pub(crate) fn start(&mut self, source: &GrowthSource, sprite_atlas: Option<&SpriteAtlas>) {
         let sim = source.sim;
-        if self.sprite.is_some() {
+        if self.running() {
             return;
         }
         // Map load collects the same coverage (`prepare_presentation_manifest`).
@@ -288,30 +296,59 @@ impl EntityAtlasGrowth {
         sprite_atlas: &mut Option<SpriteAtlas>,
         wait: bool,
     ) -> bool {
-        let published = self.published;
-        if let Some((growth, output)) = finished(&mut self.sprite, wait)
-            && growth.publish("Sprite", output, |upload, output| {
-                upload.finish(device, queue, batch, output, sprite_atlas)
-            })
-        {
-            self.published += 1;
+        if let Some((growth, output)) = finished(&mut self.sprite, wait) {
+            let Some(atlas) = sprite_atlas.as_mut() else {
+                // No resident atlas yet. The first pack owns its complete layout.
+                let changed = growth.publish("Sprite", output, |upload, output| {
+                    upload.finish(device, queue, batch, output, sprite_atlas)
+                });
+                self.published += u64::from(changed);
+                return changed;
+            };
+            let started = Instant::now();
+            let Some(bands) = ShpAtlasUpload::stage(atlas, device, queue, batch, output) else {
+                return false;
+            };
+            self.pending = Some(PendingUpload {
+                growth, bands, count: 0, peak_ms: elapsed_ms(started),
+            });
         }
-        self.published != published
+        let Some(pending) = self.pending.as_mut() else { return false };
+        let atlas = sprite_atlas.as_mut().expect("growth cancelled before replacing its atlas");
+        loop {
+            let start = Instant::now();
+            let done = pending.bands.write(atlas, queue);
+            pending.peak_ms = pending.peak_ms.max(elapsed_ms(start));
+            pending.count += 1;
+            if done {
+                break;
+            }
+            if !wait {
+                return false;
+            }
+        }
+        let pending = self.pending.take().unwrap();
+        log::info!("SHP growth: {} upload steps, peak plan or band {:.2} ms", pending.count, pending.peak_ms);
+        let changed = pending.growth.publish("Sprite", pending.bands, |upload, bands| {
+            upload.finish_bands(bands, atlas, device, queue, batch)
+        });
+        self.published += u64::from(changed);
+        changed
     }
 
     /// Drop the running growth unpublished. Called wherever the atlas it was
     /// prepared against is freed or replaced.
     pub(crate) fn cancel(&mut self) {
         self.sprite = None;
+        self.pending = None;
     }
 
     pub(crate) fn published(&self) -> u64 {
         self.published
     }
 
-    #[cfg(test)]
     pub(crate) fn running(&self) -> bool {
-        self.sprite.is_some()
+        self.sprite.is_some() || self.pending.is_some()
     }
 }
 
@@ -340,11 +377,11 @@ fn finished<Output, Upload>(
 impl<Output, Upload> Growth<Output, Upload> {
     /// Complete `output` through `finish`, which says whether it changed the
     /// atlas, and log the calling thread's share.
-    fn publish(
+    fn publish<T>(
         self,
         atlas: &str,
-        output: Output,
-        finish: impl FnOnce(Upload, Output) -> bool,
+        output: T,
+        finish: impl FnOnce(Upload, T) -> bool,
     ) -> bool {
         let publishing = Instant::now();
         let published = finish(self.upload, output);

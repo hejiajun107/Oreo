@@ -1422,3 +1422,15 @@ fn a_4x_picture_is_paged_at_game_pixels_and_streams_its_resolution() {
     assert!(file.0.eq_ignore_ascii_case("PICBIG.png"));
     assert_eq!((source.canvas, source.scale), ([2, 2], 4));
 }
+
+#[cfg(tests_render_s_z)]
+#[test]
+fn growth_upload_keeps_shelves_intact() {
+    let rows = [(4, 300), (4, 10), (305, 2), (309, 8)];
+    let take = |rows: &[(u32, u32)]| shelf_band_len(rows.iter().copied(), 4096, 1024 * 1024);
+    assert_eq!(take(&rows), 2);
+    assert_eq!(take(&rows[2..]), 2);
+    assert_eq!(take(&[(300, 1024)]), 1);
+    assert_eq!(take(&[]), 0);
+    assert_eq!(take(&[(40, 256), (297, 16)]), 1);
+}

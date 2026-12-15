@@ -1473,7 +1473,7 @@ impl SpriteAtlas {
     }
 
     /// Place sprites rendered after the map-load pack on growth pages and
-    /// upload the rows they fill, one write per page and texture. A sprite
+    /// upload the rows they fill, one write per band. A sprite
     /// no page can hold is remembered as unrenderable. `palettes` is this
     /// atlas's palette registry with the rows the sprites registered.
     fn append_sprites(
@@ -1484,6 +1484,19 @@ impl SpriteAtlas {
         sprites: Vec<RenderedShpSprite>,
         palettes: ShpPalettes,
     ) {
+        let mut staged = self.plan_growth(device, queue, batch, sprites, palettes);
+        while !staged.write_band(self, queue) {}
+        staged.admit(self);
+    }
+
+    fn plan_growth(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        sprites: Vec<RenderedShpSprite>,
+        palettes: ShpPalettes,
+    ) -> SpriteGrowth {
         let (sprites, aliases) = separate_physical_frames(sprites, &self.physical_frames);
         let max_dim = device.limits().max_texture_dimension_2d;
         let mut palettes = palettes;
@@ -1531,19 +1544,47 @@ impl SpriteAtlas {
                 (page, size)
             },
         );
+        SpriteGrowth { placed, aliases, unplaced, group: 0, next: 0 }
+    }
+}
+
+// Reserve once so a band boundary cannot waste page space or change UVs.
+// Until the last write, no new keys, aliases or coverage are visible.
+struct SpriteGrowth {
+    placed: Vec<atlas_growth::PagePlacements<RenderedShpSprite>>,
+    aliases: Vec<RenderedShpSprite>,
+    unplaced: Vec<RenderedShpSprite>,
+    group: usize,
+    next: usize,
+}
+
+impl SpriteGrowth {
+    fn write_band(&mut self, atlas: &SpriteAtlas, queue: &wgpu::Queue) -> bool {
+        let Some(page) = self.placed.get(self.group) else { return true };
+        let indices = &atlas.growth_indices[&page.page];
+        let rest = &page.sprites[self.next..];
+        let count = shelf_band_len(
+            rest.iter().map(|(xy, sprite)| (xy[1], sprite.height)),
+            u64::from(indices.width()),
+            1024 * 1024,
+        );
+        write_sprite_band(queue, indices, rest[..count].iter().map(|(xy, sprite)| (*xy, sprite)));
+        self.next += count;
+        if self.next == page.sprites.len() {
+            self.group += 1;
+            self.next = 0;
+        }
+        self.group == self.placed.len()
+    }
+
+    fn admit(self, atlas: &mut SpriteAtlas) {
+        debug_assert_eq!(self.group, self.placed.len());
+        let Self { placed, unplaced, aliases, .. } = self;
         for group in placed {
-            let texture = &self.pages[group.page].texture;
-            write_sprite_band(
-                queue,
-                &self.growth_indices[&group.page],
-                group
-                    .sprites
-                    .iter()
-                    .map(|(origin, sprite)| (*origin, sprite)),
-            );
+            let texture = &atlas.pages[group.page].texture;
             let page_size = [texture.width, texture.height];
             for (origin, sprite) in group.sprites {
-                self.admit_placed_sprite(
+                atlas.admit_placed_sprite(
                     &sprite,
                     ShpFramePlacement {
                         origin,
@@ -1555,16 +1596,36 @@ impl SpriteAtlas {
         }
         for sprite in unplaced {
             log::warn!(
-                "{} frame {} ({}x{}) exceeds the texture limit {max_dim}",
+                "{} frame {} ({}x{}) exceeds the texture limit of the device",
                 sprite.key.type_id,
                 sprite.key.frame,
                 sprite.width,
                 sprite.height,
             );
-            self.unrenderable.insert(sprite.key);
+            atlas.unrenderable.insert(sprite.key);
         }
-        self.admit_aliases(aliases);
+        atlas.admit_aliases(aliases);
     }
+}
+
+/// Never split a shelf: the next rectangular write would erase earlier texels.
+/// A single oversize shelf is allowed to ensure forward progress.
+fn shelf_band_len(
+    mut sprites: impl Iterator<Item = (u32, u32)>,
+    row_bytes: u64,
+    budget: u64,
+) -> usize {
+    let Some((top, height)) = sprites.next() else { return 0 };
+    let (mut last, mut bottom, mut count) = (top, top + height, 1);
+    for (y, height) in sprites {
+        if y != last && u64::from(bottom - top) * row_bytes >= budget {
+            break;
+        }
+        last = y;
+        bottom = bottom.max(y + height);
+        count += 1;
+    }
+    count
 }
 
 /// UV rectangle and draw offsets of `sprite` placed at `origin` on a page;
@@ -3420,7 +3481,45 @@ pub(crate) struct ShpAtlasUpload {
     picture_batches: std::collections::VecDeque<PictureBatch>,
 }
 
+pub(crate) struct LiveBands {
+    sprites: SpriteGrowth,
+    unrenderable: Vec<ShpSpriteKey>,
+    previous_count: usize,
+}
+
+impl LiveBands {
+    pub(crate) fn write(&mut self, atlas: &SpriteAtlas, queue: &wgpu::Queue) -> bool {
+        self.sprites.write_band(atlas, queue)
+    }
+}
+
 impl ShpAtlasUpload {
+    pub(crate) fn stage(
+        atlas: &mut SpriteAtlas, device: &wgpu::Device, queue: &wgpu::Queue,
+        batch: &BatchRenderer, output: ShpRasterOutput,
+    ) -> Option<LiveBands> {
+        match output.0 {
+            ShpRaster::Drawn { rendered, rows, unrenderable } => Some(LiveBands {
+                previous_count: atlas.sprite_count(),
+                sprites: atlas.plan_growth(device, queue, batch, rendered, rows),
+                unrenderable,
+            }),
+            ShpRaster::Abandoned(failure) => {
+                keep_previous_sprite_atlas(&failure);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn finish_bands(
+        mut self, bands: LiveBands, atlas: &mut SpriteAtlas,
+        device: &wgpu::Device, queue: &wgpu::Queue, batch: &BatchRenderer,
+    ) -> bool {
+        bands.sprites.admit(atlas);
+        let pictures = self.take_pictures();
+        self.finish_pictures(device, queue, batch, atlas, pictures, bands.previous_count, bands.unrenderable)
+    }
+
     /// Main-thread completion shared by map load and live growth: append the
     /// drawn frames to `atlas`, or pack a new one when there is none, and
     /// publish their bookkeeping. `atlas` must be the one this upload was
@@ -3468,6 +3567,15 @@ impl ShpAtlasUpload {
             }
             None => atlas.insert(pack_sprites(device, queue, batch, rendered, rows)),
         };
+        upload.finish_pictures(device, queue, batch, atlas, pictures, previous_count, unrenderable)
+    }
+
+    fn finish_pictures(
+        self, device: &wgpu::Device, queue: &wgpu::Queue, batch: &BatchRenderer,
+        atlas: &mut SpriteAtlas, pictures: crate::render::picture_atlas::PreparedPictures,
+        previous_count: usize, unrenderable: Vec<ShpSpriteKey>,
+    ) -> bool {
+        let mut upload = self;
         let mut buffered = BufferedPictureFrames::default();
         while let Some(group) = upload.picture_batches.pop_front() {
             let mut drawn = group.draw();
@@ -4358,22 +4466,13 @@ impl<S: AsRef<[RenderedShpSprite]>, P: AsRef<[(usize, [u32; 2])]>> Iterator
 
     fn next(&mut self) -> Option<Self::Item> {
         let rest = &self.placed.as_ref()[self.next..];
-        let &(_, [_, top]) = rest.first()?;
+        rest.first()?;
         let sprites = self.sprites.as_ref();
-        // Whole shelves until this band's rows reach the byte budget. A
-        // single taller shelf remains indivisible, as in the original path.
-        let (mut len, mut bottom) = (0, top);
-        loop {
-            let shelf_y = rest[len].1[1];
-            while len < rest.len() && rest[len].1[1] == shelf_y {
-                let (idx, [_, y]) = rest[len];
-                bottom = bottom.max(y + sprites[idx].height);
-                len += 1;
-            }
-            if len == rest.len() || u64::from(bottom - top) * self.row_bytes >= self.band_bytes {
-                break;
-            }
-        }
+        let len = shelf_band_len(
+            rest.iter().map(|&(idx, [_, y])| (y, sprites[idx].height)),
+            self.row_bytes,
+            self.band_bytes,
+        );
         self.next += len;
         gather_sprite_band(
             rest[..len]

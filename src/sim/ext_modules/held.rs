@@ -455,7 +455,7 @@ pub(super) fn maintain_ext_module_anims(
 /// 0, the type's loops, draw flags `0x600`, at the object's GetCoords.
 /// `None` for an object not on the map or an animation that does not
 /// construct.
-pub(super) fn spawn_attached_anim(
+pub(crate) fn spawn_attached_anim(
     object_placement_scope_depth: u32,
     substrate: &mut ObjectSubstrate,
     interner: &mut StringInterner,

@@ -187,6 +187,13 @@ const SUPERWEAPON_STRIKES: u32 = 0xA7E7_FCB1;
 const INFANTRY_DEATH_ANIMS: u32 = 0xEFDD_9817;
 // Attachment visibility records whether temporal warp hid a subset of animations.
 const ARES_TEMPORAL_EFFECT_VISIBILITY: u32 = 0x8F60_FEF4;
+// The C# native extension host stores its deterministic runtime state beside
+// the simulation in the snapshot envelope. Older worlds hold none: the
+// runtime starts with its initial component state.
+// Added SuperWeaponInstance.generation (script superweapon identity).
+const EXT_NATIVE_STATE: u32 = 0xA070_B1DF;
+// The audited writer immediately before SuperWeapon generation.
+const PRE_SUPERWEAPON_GENERATION: u32 = 0x990D_9F3C;
 
 /// The rules digest a converted save carries: the loader takes the rules the
 /// game has instead of proving the digest the old writer computed, whose
@@ -226,7 +233,7 @@ pub fn supports(header: &GameSnapshotHeader) -> bool {
         && previous_layout(header.layout).is_some()
         && header.compatibility().matches_build()
         && SNAPSHOT_ENVELOPE_VERSION == MIGRATION_ENVELOPE_VERSION
-        && snapshot_layout() == ARES_TEMPORAL_EFFECT_VISIBILITY
+    && snapshot_layout() == EXT_NATIVE_STATE
 }
 
 pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout> {
@@ -322,9 +329,11 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
     const TYPE_DEATH_ANIMS: (&str, &[&str]) = ("TechnoTypeReferences", &["death_anims"]);
     const TEMPORAL_EFFECT_VISIBILITY: (&str, &[&str]) =
         ("AttachEffects", &["temporal_animations_hidden"]);
+    const EXT_NATIVE_STATE_FIELD: (&str, &[&str]) = ("GameSnapshot", &["ext_native_state"]);
+    const GENERATION_FIELD: (&str, &[&str]) = ("SuperWeaponInstance", &["generation"]);
     macro_rules! absent_superweapon_strikes {
         ($($field:expr),* $(,)?) => {
-            &[$($field,)* DOMINATOR_MORE, NUKE_OWNER, BOLT_WEAPON, TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY]
+            &[$($field,)* DOMINATOR_MORE, NUKE_OWNER, BOLT_WEAPON, TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD]
         };
     }
     macro_rules! absent {
@@ -1157,8 +1166,10 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
         PHOBOS_AIRSTRIKE_MARKER => absent![],
         BEFORE_ARES_WEAPON_MANAGERS => absent_superweapon_strikes![TEMPORAL_GUNNER, PARASITE_SLOT],
         ARES_WEAPON_MANAGERS => absent_superweapon_strikes![],
-        SUPERWEAPON_STRIKES => &[TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY],
-        INFANTRY_DEATH_ANIMS => &[TEMPORAL_EFFECT_VISIBILITY],
+        SUPERWEAPON_STRIKES => &[TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD],
+        INFANTRY_DEATH_ANIMS => &[TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD],
+        ARES_TEMPORAL_EFFECT_VISIBILITY => &[EXT_NATIVE_STATE_FIELD, GENERATION_FIELD],
+        PRE_SUPERWEAPON_GENERATION => &[GENERATION_FIELD],
         _ => return None,
     };
     Some(save_codec::PreviousLayout {
@@ -1173,7 +1184,8 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
             | BEFORE_ARES_WEAPON_MANAGERS
             | ARES_WEAPON_MANAGERS
             | SUPERWEAPON_STRIKES
-            | INFANTRY_DEATH_ANIMS => &[],
+            | INFANTRY_DEATH_ANIMS
+            | PRE_SUPERWEAPON_GENERATION => &[],
             _ => &[(
                 "GameEntity",
                 &[
@@ -1206,7 +1218,8 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
             | BEFORE_ARES_WEAPON_MANAGERS
             | ARES_WEAPON_MANAGERS
             | SUPERWEAPON_STRIKES
-            | INFANTRY_DEATH_ANIMS => &[],
+            | INFANTRY_DEATH_ANIMS
+            | PRE_SUPERWEAPON_GENERATION => &[],
             _ => &[("WeaponSlot", "BunkerAir")],
         },
     })
@@ -1235,7 +1248,7 @@ pub fn migrate(bytes: &mut Vec<u8>) -> Result<(), MigrationError> {
     // from its own bytes, so drop that state before this decode can add to it.
     crate::sim::game_entity::clear_legacy_bomb_decode();
     let target = snapshot_layout();
-    if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION || target != ARES_TEMPORAL_EFFECT_VISIBILITY {
+    if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION || target != EXT_NATIVE_STATE {
         return Err(MigrationError::UnsupportedTarget(target));
     }
 
@@ -1452,7 +1465,7 @@ mod tests {
 
     #[test]
     fn the_current_writer_layout_is_the_audited_migration_target() {
-        assert_eq!(snapshot_layout(), ARES_TEMPORAL_EFFECT_VISIBILITY);
+        assert_eq!(snapshot_layout(), EXT_NATIVE_STATE);
     }
 
     #[test]
@@ -1479,6 +1492,71 @@ mod tests {
     }
 
     #[test]
+    fn superweapon_generation_previous_layout_omits_field() {
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[SuperWeaponTypes]\n0=TestSW\n\
+             [TestSW]\nType=MultiMissile\nAction=Nuke\nRechargeTime=10\nIsPowered=no\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("generation migration rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0041);
+        let owner = sim.houses.order().get(1).copied().expect("Americans house");
+        let sw_type = sim.intern("TestSW");
+        let mut instance =
+            crate::sim::superweapon::SuperWeaponInstance::new(sw_type, owner, 0);
+        instance.set_is_active_for_test(true);
+        instance.set_is_ready_for_test(true);
+        instance.set_generation_for_test(2);
+        sim.super_weapons_mut_for_test()
+            .entry(owner)
+            .or_default()
+            .insert(sw_type, instance);
+
+        let current = GameSnapshot::save(&sim, 0, 0, "", 0);
+        let mut snapshot: GameSnapshot = save_codec::deserialize(&current).unwrap();
+        let current_generation = snapshot
+            .sim
+            .super_weapons
+            .get(&owner)
+            .unwrap()
+            .get(&sw_type)
+            .unwrap()
+            .generation();
+        assert_eq!(current_generation, 2, "current layout persists generation");
+
+        snapshot.layout = PRE_SUPERWEAPON_GENERATION;
+        let previous = previous_layout(PRE_SUPERWEAPON_GENERATION).unwrap();
+        let previous_bytes = save_codec::serialize_previous(&snapshot, &previous).unwrap();
+        let mut missing = Vec::new();
+        let (old, rest) = save_codec::deserialize_previous::<GameSnapshot>(
+            &previous_bytes,
+            previous,
+            &mut missing,
+        )
+        .unwrap();
+        assert!(rest.is_empty());
+        assert!(
+            !missing.is_empty(),
+            "the previous layout omits the generation field"
+        );
+        assert_eq!(
+            old.sim
+                .super_weapons
+                .get(&owner)
+                .unwrap()
+                .get(&sw_type)
+                .unwrap()
+                .generation(),
+            0,
+            "a previous-layout save restores generation as 0"
+        );
+
+    }
+
+    #[test]
     fn the_previous_ra2_manager_writer_needs_the_marker_and_new_weapon_inputs() {
         let previous = previous_layout(RA2_BASE_DEFENSE_AND_MANAGER_STORES).unwrap();
         assert_eq!(
@@ -1496,6 +1574,8 @@ mod tests {
                 ("AresLightningRules", &["weapon"][..]),
                 ("TechnoTypeReferences", &["death_anims"][..]),
                 ("AttachEffects", &["temporal_animations_hidden"][..]),
+                ("GameSnapshot", &["ext_native_state"][..]),
+                ("SuperWeaponInstance", &["generation"][..]),
             ]
         );
         assert!(previous.removed_fields.is_empty());
@@ -1528,6 +1608,8 @@ mod tests {
                     ("AresLightningRules", &["weapon"][..]),
                 ("TechnoTypeReferences", &["death_anims"][..]),
                 ("AttachEffects", &["temporal_animations_hidden"][..]),
+                ("GameSnapshot", &["ext_native_state"][..]),
+                ("SuperWeaponInstance", &["generation"][..]),
                 ]
             );
             assert!(previous.removed_fields.is_empty());
@@ -1567,7 +1649,7 @@ mod tests {
             let mut updated = original.to_vec();
             migrate(&mut updated).unwrap();
             let migrated = GameSnapshot::read_preamble(&updated).unwrap();
-            assert_eq!(migrated.layout, ARES_TEMPORAL_EFFECT_VISIBILITY);
+            assert_eq!(migrated.layout, EXT_NATIVE_STATE);
             GameSnapshot::load_with_resources(&updated).unwrap();
         });
     }
@@ -1650,6 +1732,8 @@ mod tests {
                 "AresLightningRules",
                 "TechnoTypeReferences",
                 "AttachEffects",
+                "GameSnapshot",
+                "SuperWeaponInstance",
             ]
         );
         // A Building stamps all six facts; nesting them one struct deeper
@@ -1682,7 +1766,7 @@ mod tests {
         let error = migrate(&mut bytes).unwrap_err();
         assert_eq!(bytes, original);
         if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION
-            || snapshot_layout() != ARES_TEMPORAL_EFFECT_VISIBILITY
+        || snapshot_layout() != EXT_NATIVE_STATE
         {
             assert!(matches!(error, MigrationError::UnsupportedTarget(_)));
             return;

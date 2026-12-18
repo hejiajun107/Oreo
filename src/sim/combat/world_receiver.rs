@@ -1494,6 +1494,24 @@ fn commit_entity(
         // same caller-owned field. Techno reads its current pointed value.
         let mut receiver_event = *event;
         receiver_event.damage = caller_damage.read(&world.voxel_type_damage, rules);
+        // M0/M1 seed: C# DP-compatible OnReceiveDamage point, after the Foot
+        // parasite prefix and before the Phobos shield/armor/minimum stages.
+        if let Some(decided) = crate::sim::ext_native::techno_receive_damage(
+            world,
+            rules,
+            target_id,
+            if attacker_id == RAD_NO_ATTACKER { 0 } else { attacker_id },
+            0,
+            i64::from(receiver_event.damage),
+            event.distance_leptons,
+            event.receiver_flags.ignore_defenses,
+            event.receiver_flags.arg6,
+            0,
+        ) {
+            receiver_event.damage =
+                decided.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            caller_damage.write(&mut world.voxel_type_damage, rules, receiver_event.damage);
+        }
         let event = &receiver_event;
         // Firestorm 2.0 `TechnoClass::Take_Damage @ 0x006325A0` opens with a
         // heal taking every Tiberian Sun limpet off (`sim::limpet`).

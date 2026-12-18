@@ -1152,9 +1152,14 @@ impl Simulation {
             // expiry before it leaves Logic; an anim riding it ends
             // (`AnimClass::PointerExpired @ 0x00425150`, `+0x17C`).
             self.notify_pointer_expired(stable_id, context.reborrow());
+            let rules = context.rules();
             // ObjectLimbo5F4D61 repeats DetachAll before removing the fired
             // Bullet's membership. The later scalar destructor repeats once.
             self.notify_pointer_expired(stable_id, context);
+            // D18 projectile non-detonation cleanup: deliver ObjectDestroyed
+            // for a bullet leaving the world without hitting BulletDetonate,
+            // so instance scripts can run RemoveAll/OnRemove.
+            crate::sim::ext_native::object_destroyed(self, rules, stable_id);
         }
         if classify_object(
             &self.substrate.logic,

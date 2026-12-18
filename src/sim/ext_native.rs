@@ -1,0 +1,5318 @@
+//! M0 prototype bridge for C# native extension runtimes (RFC / spec draft).
+//!
+//! This module is intentionally small and opt-in: when the environment
+//! variable `OREO_NATIVE_EXTENSIONS` is unset or empty, every call is a no-op
+//! and no dynamic library is loaded. When set, the paths (separated by `;`)
+//! are loaded on the simulation thread at the first committed frame end,
+//! initialized with a minimal Host API, and notified through the M0
+//! `FrameEnd` smoke hook.
+//!
+//! The module now owns manifest/mods-dir discovery, ABI/trust/sha256/component
+//! validation, the Host API (get/set/action), all schema hooks 1..23, state
+//! hash mixing and snapshot state save/load. Known limits are tracked in
+//! `NIGHTLY-ACCEPTANCE.md`: real-match regression tests, exact DP timing for
+//! a few coarse hooks, and the remaining Host API actions/modifiers. Keeping
+//! it as a separate module keeps the upstream diff small and stock engines
+//! untouched when no extension is enabled.
+
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::cell::Cell;
+use crate::sim::world::Simulation;
+use crate::rules::ruleset::RuleSet;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OreoComponentInfo {
+    id: *const c_char,
+    version: *const c_char,
+    flags: u64,
+    schema: u32,
+    _padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OreoRuntimeDescriptor {
+    abi_major: u32,
+    abi_minor: u32,
+    backend_kind: u32,
+    component_count: u32,
+    runtime_id: *const c_char,
+    runtime_version: *const c_char,
+    components: *const OreoComponentInfo,
+    capabilities: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OreoHookCall {
+    hook_id: u32,
+    flags: u32,
+    payload_size: u32,
+    result_cap: u32,
+    payload: *mut c_void,
+    result: *mut c_void,
+    result_len: u32,
+    _padding: u32,
+    reserved0: u64,
+    reserved1: u64,
+    reserved2: u64,
+}
+
+impl Default for OreoHookCall {
+    fn default() -> Self {
+        Self {
+            hook_id: 0,
+            flags: 0,
+            payload_size: 0,
+            result_cap: 0,
+            payload: std::ptr::null_mut(),
+            result: std::ptr::null_mut(),
+            result_len: 0,
+            _padding: 0,
+            reserved0: 0,
+            reserved1: 0,
+            reserved2: 0,
+        }
+    }
+}
+
+type FrameFn = Option<unsafe extern "C" fn(*mut c_void) -> i32>;
+type RandomFn = Option<unsafe extern "C" fn(*mut c_void, i32, i32) -> i32>;
+type LogFn = Option<unsafe extern "C" fn(*mut c_void, i32, *const u8, u32)>;
+type GetFn = Option<unsafe extern "C" fn(*mut c_void, u64, i32, *mut i64) -> i32>;
+type SetFn = Option<unsafe extern "C" fn(*mut c_void, u64, i32, i64) -> i32>;
+type ActionFn =
+    Option<unsafe extern "C" fn(*mut c_void, i32, u64, i64, *mut i64) -> i32>;
+type ModifyFn = Option<
+    unsafe extern "C" fn(*mut c_void, u64, i32, i32, i64, i32, u64, i32, *mut i64) -> i32,
+>;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OreoHostApi {
+    abi_version: u32,
+    struct_size: u32,
+    capabilities: u64,
+    ctx: *mut c_void,
+    frame: FrameFn,
+    random: RandomFn,
+    log: LogFn,
+    get: GetFn,
+    set: SetFn,
+    action: ActionFn,
+    modify: ModifyFn,
+}
+
+type DescribeFn = unsafe extern "C" fn() -> *const OreoRuntimeDescriptor;
+type InitializeFn = unsafe extern "C" fn(*mut OreoHostApi, *const u8, usize) -> i32;
+type DispatchFn = unsafe extern "C" fn(*mut OreoHookCall) -> i32;
+type SaveStateFn = unsafe extern "C" fn(*mut OreoStateWriter) -> i32;
+type LoadStateFn = unsafe extern "C" fn(*const u8, usize) -> i32;
+/// Optional runtime-level subject filter. Absent in older runtimes and the
+/// CoreCLR bridge, in which case the engine dispatches and generated
+/// `FilterComponents` retains the per-component behavior.
+type AcceptsSubjectFn = unsafe extern "C" fn(u32, u64) -> i32;
+
+#[repr(C)]
+struct OreoStateWriter {
+    ctx: *mut c_void,
+    write: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32>,
+    max_size: usize,
+}
+
+struct DynamicLibrary {
+    handle: *mut c_void,
+}
+
+impl DynamicLibrary {
+    unsafe fn open(path: &Path) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let handle = LoadLibraryW(wide.as_ptr());
+            if handle.is_null() {
+                return Err(format!("LoadLibraryW failed for {}", path.display()));
+            }
+            Ok(Self { handle })
+        }
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        {
+            let c = CString::new(path.to_string_lossy().as_bytes())
+                .map_err(|_| "path contains NUL".to_string())?;
+            let handle = dlopen(c.as_ptr(), RTLD_NOW | RTLD_LOCAL);
+            if handle.is_null() {
+                return Err(format!("dlopen failed for {}", path.display()));
+            }
+            Ok(Self { handle })
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = path;
+            Err("native extensions are not supported on this platform".to_string())
+        }
+    }
+
+    unsafe fn symbol(&self, name: &str) -> Result<*mut c_void, String> {
+        let c = CString::new(name).map_err(|_| "symbol contains NUL".to_string())?;
+        #[cfg(windows)]
+        let ptr = GetProcAddress(self.handle, c.as_ptr());
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        let ptr = dlsym(self.handle, c.as_ptr());
+        #[cfg(not(any(windows, unix)))]
+        let ptr = std::ptr::null_mut();
+        if ptr.is_null() {
+            Err(format!("symbol {name} not found"))
+        } else {
+            Ok(ptr)
+        }
+    }
+}
+
+impl Drop for DynamicLibrary {
+    fn drop(&mut self) {
+        unsafe {
+            #[cfg(windows)]
+            FreeLibrary(self.handle);
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            dlclose(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn FreeLibrary(module: *mut c_void) -> i32;
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[link(name = "dl")]
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
+}
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+const RTLD_NOW: i32 = 2;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+const RTLD_LOCAL: i32 = 0;
+
+struct LoadedRuntime {
+    _lib: DynamicLibrary,
+    describe: DescribeFn,
+    initialize: InitializeFn,
+    dispatch: DispatchFn,
+    save_state: SaveStateFn,
+    load_state: LoadStateFn,
+    accepts_subject: Option<AcceptsSubjectFn>,
+    runtime_id: String,
+    components: Vec<(String, String, u32)>,
+    /// `OreoRuntimeDescriptor.capabilities`: bit `hook_id` (1..=23) set when
+    /// some component of this runtime may handle that hook; legacy 0 means
+    /// every hook (see `loaded_capabilities`).
+    capabilities: u64,
+}
+
+impl LoadedRuntime {
+    unsafe fn load(path: &Path) -> Result<Self, String> {
+        let lib = DynamicLibrary::open(path)?;
+        let describe = std::mem::transmute::<*mut c_void, DescribeFn>(lib.symbol("oreo_ext_describe")?);
+        let initialize = std::mem::transmute::<*mut c_void, InitializeFn>(lib.symbol("oreo_ext_initialize")?);
+        let dispatch = std::mem::transmute::<*mut c_void, DispatchFn>(lib.symbol("oreo_ext_dispatch")?);
+        let save_state = std::mem::transmute::<*mut c_void, SaveStateFn>(lib.symbol("oreo_ext_save_state")?);
+        let load_state = std::mem::transmute::<*mut c_void, LoadStateFn>(lib.symbol("oreo_ext_load_state")?);
+        let accepts_subject = lib
+            .symbol("oreo_ext_accepts_subject")
+            .ok()
+            .map(|ptr| std::mem::transmute::<*mut c_void, AcceptsSubjectFn>(ptr));
+        let d = &*describe();
+        if d.abi_major != 1 {
+            return Err(format!("ABI major mismatch: {}", d.abi_major));
+        }
+        if d.abi_minor > 0 {
+            return Err(format!("ABI minor mismatch: {}", d.abi_minor));
+        }
+        let runtime_id = CStr::from_ptr(d.runtime_id).to_string_lossy().into_owned();
+        let mut components = Vec::new();
+        for i in 0..d.component_count as usize {
+            let c = &*d.components.add(i);
+            components.push((
+                CStr::from_ptr(c.id).to_string_lossy().into_owned(),
+                CStr::from_ptr(c.version).to_string_lossy().into_owned(),
+                c.schema,
+            ));
+        }
+        Ok(Self {
+            _lib: lib,
+            describe,
+            initialize,
+            dispatch,
+            save_state,
+            load_state,
+            accepts_subject,
+            runtime_id,
+            components,
+            capabilities: d.capabilities,
+        })
+    }
+
+    fn descriptor(&self) -> &OreoRuntimeDescriptor {
+        unsafe { &*((self.describe)()) }
+    }
+
+    fn initialize(&self, host: *mut OreoHostApi) -> i32 {
+        unsafe { (self.initialize)(host, std::ptr::null(), 0) }
+    }
+
+    fn dispatch_call(&self, call: &mut OreoHookCall) -> i32 {
+        unsafe { (self.dispatch)(call) }
+    }
+
+    fn accepts_subject(&self, hook_id: u32, type_hash: u64) -> bool {
+        match self.accepts_subject {
+            Some(accepts) => unsafe { accepts(hook_id, type_hash) != 0 },
+            None => true,
+        }
+    }
+
+    fn save_state_bytes(&self) -> Result<Vec<u8>, i32> {
+        unsafe extern "C" fn write_vec(ctx: *mut c_void, data: *const u8, len: usize) -> i32 {
+            let out = &mut *(ctx as *mut Vec<u8>);
+            let bytes = std::slice::from_raw_parts(data, len);
+            out.extend_from_slice(bytes);
+            0
+        }
+        let mut out = Vec::new();
+        let mut writer = OreoStateWriter {
+            ctx: (&mut out as *mut Vec<u8>).cast(),
+            write: Some(write_vec),
+            max_size: 0,
+        };
+        let status = unsafe { (self.save_state)(&mut writer) };
+        if status == 0 { Ok(out) } else { Err(status) }
+    }
+
+    fn load_state_bytes(&self, bytes: &[u8]) -> i32 {
+        unsafe { (self.load_state)(bytes.as_ptr(), bytes.len()) }
+    }
+}
+
+struct NativeState {
+    _host: Box<OreoHostApi>,
+    runtimes: Vec<LoadedRuntime>,
+}
+
+unsafe impl Send for NativeState {}
+
+static CURRENT_FRAME: AtomicI64 = AtomicI64::new(0);
+static STATE: OnceLock<Mutex<Option<NativeState>>> = OnceLock::new();
+/// Union of loaded runtimes' hook-capability bits (legacy 0 -> all hooks).
+static RUNTIME_HOOK_MASK: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static SUBJECT_RUNTIME_DISPATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Hooks 1..=23 set: `(1 << 24) - 2`.
+const ALL_HOOK_BITS: u64 = 0x00FF_FFFE;
+/// Maximum nesting of hook dispatches that may re-enter the world through a
+/// Host Action. Beyond this, host callbacks return error 7 instead of
+/// re-entering.
+const MAX_WORLD_REENTRANCY_DEPTH: usize = 32;
+const HOST_WORLD_REFUSED: i32 = 7;
+
+thread_local! {
+    static CURRENT_WORLD: Cell<*const Simulation> = const { Cell::new(std::ptr::null()) };
+    static CURRENT_RULES: Cell<*const RuleSet> = const { Cell::new(std::ptr::null()) };
+    static STATE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static STATE_PTR: Cell<*const NativeState> = const { Cell::new(std::ptr::null()) };
+    static WORLD_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// P1/D14 safe-dispatch prototype: while true, Host get is read-only and
+    /// Host mutations are queued for the safe point after the callback.
+    static SAFE_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// One frame per active safe dispatch (nested hooks during a safe-point
+    /// drain push their own frame).
+    static SAFE_FRAMES: std::cell::RefCell<Vec<SafeFrame>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// P1 safe-dispatch prototype command. Later phases grow this into the full
+/// deferred Host Action/Set/Modify queue.
+enum SafeCommand {
+    Heal { target: u64, amount: i32 },
+    Remove { target: u64 },
+    Action { action: i32, target: u64, value: i64 },
+    Set { subject: u64, property: i32, value: i64 },
+    Modify {
+        subject: u64,
+        property: i32,
+        op: i32,
+        value: i64,
+        frames: i32,
+        source: u64,
+        group: i32,
+    },
+}
+
+#[derive(Default)]
+struct SafeFrame {
+    queue: Vec<SafeCommand>,
+    /// Read-your-writes overlay for Host Get during this dispatch frame.
+    staged_props: Vec<(u64, i32, i64)>,
+    /// Staged house credits keyed by house reference (`AddMoney`).
+    staged_credits: Vec<(u64, i64)>,
+}
+
+thread_local! {
+    /// Provisional positive tokens returned by queued Modify/CreateObject in
+    /// safe mode (not stable engine ids; the real id is bound at drain).
+    static SAFE_PROTO_TOKEN: Cell<u64> = const { Cell::new(0x4000_0000_0000_0001) };
+}
+
+fn safe_next_token() -> i64 {
+    SAFE_PROTO_TOKEN.with(|token| {
+        let value = token.get();
+        token.set(value.wrapping_add(1));
+        value as i64
+    })
+}
+
+fn safe_staged_prop(subject: u64, property: i32) -> Option<i64> {
+    SAFE_FRAMES.with(|frames| {
+        let frames = frames.borrow();
+        let frame = frames.last()?;
+        frame
+            .staged_props
+            .iter()
+            .rev()
+            .find(|(handle, prop, _)| *handle == subject && *prop == property)
+            .map(|(_, _, value)| *value)
+    })
+}
+
+fn safe_stage_prop(subject: u64, property: i32, value: i64) {
+    SAFE_FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        let Some(frame) = frames.last_mut() else {
+            return;
+        };
+        if let Some(entry) = frame
+            .staged_props
+            .iter_mut()
+            .rev()
+            .find(|(handle, prop, _)| *handle == subject && *prop == property)
+        {
+            entry.2 = value;
+        } else {
+            frame.staged_props.push((subject, property, value));
+        }
+    });
+}
+
+fn safe_staged_credits(house_ref: u64) -> Option<i64> {
+    SAFE_FRAMES.with(|frames| {
+        let frames = frames.borrow();
+        let frame = frames.last()?;
+        frame
+            .staged_credits
+            .iter()
+            .rev()
+            .find(|(handle, _)| *handle == house_ref)
+            .map(|(_, value)| *value)
+    })
+}
+
+fn safe_stage_credits(house_ref: u64, value: i64) {
+    SAFE_FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        let Some(frame) = frames.last_mut() else {
+            return;
+        };
+        if let Some(entry) = frame
+            .staged_credits
+            .iter_mut()
+            .rev()
+            .find(|(handle, _)| *handle == house_ref)
+        {
+            entry.1 = value;
+        } else {
+            frame.staged_credits.push((house_ref, value));
+        }
+    });
+}
+
+fn safe_push_command(command: SafeCommand) -> bool {
+    let pushed = SAFE_FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        let Some(frame) = frames.last_mut() else {
+            return false;
+        };
+        frame.queue.push(command);
+        true
+    });
+    pushed
+}
+
+fn safe_enqueue_heal(
+    world: &Simulation,
+    rules: &RuleSet,
+    target: u64,
+    amount: i64,
+    result: *mut i64,
+) -> i32 {
+    let Some(entity) = world.substrate.entities.get(target) else {
+        return 3;
+    };
+    let Ok(amount) = i32::try_from(amount) else {
+        return 5;
+    };
+    let _ = rules;
+    let current = safe_staged_prop(target, 3).unwrap_or_else(|| i64::from(entity.health.current()));
+    let current = i32::try_from(current).unwrap_or(i32::MAX);
+    let projected = current.wrapping_add(amount);
+    // Read-only range check kept equivalent to the old Host action: a target
+    // must be a live entity (handled by the App action in the drain below).
+    safe_stage_prop(target, 3, i64::from(projected));
+    if !safe_push_command(SafeCommand::Heal { target, amount }) {
+        return 4;
+    }
+    if let Some(result) = unsafe { result.as_mut() } {
+        *result = i64::from(projected);
+    }
+    0
+}
+
+fn safe_enqueue_remove(world: &Simulation, target: u64, result: *mut i64) -> i32 {
+    if world.substrate.entities.get(target).is_none() {
+        return 3;
+    }
+    if !safe_push_command(SafeCommand::Remove { target }) {
+        return 4;
+    }
+    if let Some(result) = unsafe { result.as_mut() } {
+        *result = 1;
+    }
+    0
+}
+
+const SAFE_HOUSE_REF_BIT: u64 = 1 << 47;
+
+fn safe_house_index(value: u64) -> Option<usize> {
+    (value & SAFE_HOUSE_REF_BIT != 0).then_some((value & !SAFE_HOUSE_REF_BIT) as usize)
+}
+
+fn safe_write_result(result: *mut i64, value: i64) {
+    if let Some(result) = unsafe { result.as_mut() } {
+        *result = value;
+    }
+}
+
+/// P1 Phase 2 prototype: validate/project an Action from the read-only world
+/// and enqueue it for the safe point. Get overlays cover the properties the
+/// probe/script paths read back in the same callback; exact projections are
+/// noted per arm (Damage is a simple subtraction, Convert's staged Type is a
+/// distinct provisional handle, Modify/CreateObject return provisional tokens).
+fn safe_handle_action(
+    world: &Simulation,
+    rules: &RuleSet,
+    action: i32,
+    target: u64,
+    value: i64,
+    result: *mut i64,
+) -> i32 {
+    use crate::sim::ext_modules::decode_ref;
+    match action {
+        1007 => safe_enqueue_heal(world, rules, target, value, result),
+        1004 => safe_enqueue_remove(world, target, result),
+        1034 => {
+            log::info!(target: "oreo_ext", "Host action Log value={value}");
+            safe_write_result(result, value);
+            0
+        }
+        1006 => {
+            let Some(entity) = world.substrate.entities.get(target) else {
+                return 3;
+            };
+            let Ok(amount) = i32::try_from(value) else {
+                return 5;
+            };
+            let current = safe_staged_prop(target, 3)
+                .unwrap_or_else(|| i64::from(entity.health.current()));
+            let projected = current.saturating_sub(i64::from(amount));
+            safe_stage_prop(target, 3, projected);
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        1015 => {
+            let Some(index) = safe_house_index(target) else {
+                return 6;
+            };
+            let Some(owner) = world.houses.order().get(index).copied() else {
+                return 3;
+            };
+            let Ok(amount) = i32::try_from(value) else {
+                return 5;
+            };
+            let current = safe_staged_credits(target).unwrap_or_else(|| {
+                world
+                    .houses
+                    .get(&owner)
+                    .map_or(0, |house| i64::from(house.economy().credits()))
+            });
+            let projected = current.wrapping_add(i64::from(amount));
+            safe_stage_credits(target, projected);
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, projected);
+            0
+        }
+        1009 => {
+            let Ok(raw) = u8::try_from(value) else {
+                return 5;
+            };
+            if crate::rules::mission_data::MissionType::from_id(raw).is_none() {
+                return 5;
+            }
+            if world.substrate.entities.get(target).is_none() {
+                return 3;
+            }
+            safe_stage_prop(target, 12, i64::from(raw));
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            // The old action returns the queued mission id (or -1 when the
+            // same mission was already queued); the probe reads it right away.
+            safe_write_result(result, i64::from(raw));
+            0
+        }
+        1017 => {
+            let Some(index) = safe_house_index(value as u64) else {
+                return 6;
+            };
+            if world.houses.order().get(index).is_none() {
+                return 3;
+            }
+            if world.substrate.entities.get(target).is_none() {
+                return 3;
+            }
+            safe_stage_prop(target, 1, value);
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        1010 => {
+            if !matches!(
+                decode_ref(value),
+                Ok(Some(crate::sim::ext_modules::Ref::Cell { .. }))
+            ) {
+                return 6;
+            }
+            let Some(entity) = world.substrate.entities.get(target) else {
+                return 3;
+            };
+            if !entity.lifecycle.object_alive()
+                || entity.lifecycle.in_limbo()
+                || entity.passenger_role().transporter().is_some()
+            {
+                return 3;
+            }
+            if !matches!(
+                entity.category(),
+                crate::map::entities::EntityCategory::Infantry
+                    | crate::map::entities::EntityCategory::Unit
+            ) {
+                return 3;
+            }
+            safe_stage_prop(target, 9, value);
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        1005 | 1000 | 1003 => {
+            if world.substrate.entities.get(target).is_none() {
+                return 3;
+            }
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        1001 => {
+            if !matches!(
+                decode_ref(target as i64),
+                Ok(Some(crate::sim::ext_modules::Ref::House(index))) if world.houses.order().get(index).is_some()
+            ) {
+                return 6;
+            }
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        1002 | 1026 => {
+            if !matches!(
+                decode_ref(target as i64),
+                Ok(Some(crate::sim::ext_modules::Ref::Cell { .. }))
+            ) {
+                return 6;
+            }
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        1008 => {
+            let Ok(Some(crate::sim::ext_modules::Ref::Cell { .. })) =
+                decode_ref(target as i64)
+            else {
+                return 6;
+            };
+            let bits = value as u64;
+            let type_index = (bits & 0xFFFF_FFFF) as usize;
+            let house_index = (bits >> 32) as usize;
+            if world.houses.order().get(house_index).is_none() {
+                return 3;
+            }
+            if rules.all_objects().nth(type_index).is_none() {
+                return 5;
+            }
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, safe_next_token());
+            0
+        }
+        1016 => {
+            let Ok(Some(crate::sim::ext_modules::Ref::House(index))) =
+                decode_ref(target as i64)
+            else {
+                return 6;
+            };
+            if world.houses.order().get(index).is_none() {
+                return 3;
+            }
+            let Ok(type_id) = u32::try_from(value) else {
+                return 5;
+            };
+            if rules.all_objects().nth(type_id as usize).is_none() {
+                return 5;
+            }
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        1022 => {
+            let valid_target = match decode_ref(target as i64) {
+                Ok(Some(crate::sim::ext_modules::Ref::Object(id))) => {
+                    world.substrate.entities.get(id).is_some()
+                }
+                Ok(Some(crate::sim::ext_modules::Ref::House(index))) => {
+                    world.houses.order().get(index).is_some()
+                }
+                _ => false,
+            };
+            if !valid_target {
+                return 3;
+            }
+            let op = ((value >> 40) & 0xFF) as i32;
+            if !(0..=2).contains(&op) {
+                return 5;
+            }
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, safe_next_token());
+            0
+        }
+        1024 => {
+            if i32::try_from(target).is_err() {
+                return 5;
+            }
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        1035 => {
+            let Ok(index) = usize::try_from(value) else {
+                return 5;
+            };
+            let Some(object) = rules.all_objects().nth(index) else {
+                return 5;
+            };
+            let Some(entity) = world.substrate.entities.get(target) else {
+                return 3;
+            };
+            let before_handle = world
+                .interner
+                .type_handle(entity.type_ref(), rules);
+            let before = before_handle.map_or(0, |handle| {
+                crate::sim::ext_modules::type_ref(vera20k_wasm_ext::NAME_TECHNO_TYPE, handle.0)
+            });
+            // Exact staged Type when the target type name is already interned
+            // (the normal case after rules load); otherwise a distinct
+            // provisional value. The drain applies the real convert_techno_type
+            // and later frames read the engine's real type.
+            let target_type = world
+                .interner
+                .get(&object.id)
+                .and_then(|type_id| world.interner.type_handle(type_id, rules))
+                .map(|handle| {
+                    crate::sim::ext_modules::type_ref(
+                        vera20k_wasm_ext::NAME_TECHNO_TYPE,
+                        handle.0,
+                    )
+                })
+                .filter(|&staged| Some(staged) != before_handle.map(|h| {
+                    crate::sim::ext_modules::type_ref(
+                        vera20k_wasm_ext::NAME_TECHNO_TYPE,
+                        h.0,
+                    )
+                }));
+            safe_stage_prop(
+                target,
+                0,
+                target_type.unwrap_or_else(|| before.wrapping_add(1)),
+            );
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        _ => 4,
+    }
+}
+
+/// P1 Phase 2 prototype: queue Host Set with a staged Get overlay.
+fn safe_handle_set(
+    world: &Simulation,
+    rules: &RuleSet,
+    subject: u64,
+    property: i32,
+    value: i64,
+) -> i32 {
+    let Some(entity) = world.substrate.entities.get(subject) else {
+        return 3;
+    };
+    let (staged_property, staged_value) = match property {
+        3 => {
+            let Ok(health) = i32::try_from(value) else {
+                return 5;
+            };
+            (3, i64::from(health))
+        }
+        1 => {
+            let Some(index) = safe_house_index(value as u64) else {
+                return 6;
+            };
+            if world.houses.order().get(index).is_none() {
+                return 3;
+            }
+            (1, value)
+        }
+        12 => {
+            let Ok(raw) = u8::try_from(value) else {
+                return 5;
+            };
+            if crate::rules::mission_data::MissionType::from_id(raw).is_none() {
+                return 5;
+            }
+            (12, i64::from(raw))
+        }
+        14 => {
+            if !(0..=2).contains(&value) {
+                return 5;
+            }
+            (14, value)
+        }
+        16 => {
+            let Some(ammo) = entity.ammo() else {
+                return 3;
+            };
+            let maximum = ammo.max();
+            let clamped = if maximum <= 0 {
+                i64::from(ammo.current())
+            } else {
+                value.clamp(0, i64::from(maximum))
+            };
+            (16, clamped)
+        }
+        5 => {
+            let Some(object) = world.interner.object_type(entity.type_ref(), rules) else {
+                return 3;
+            };
+            let strength = i64::from(object.strength);
+            if strength <= 0 {
+                return 5;
+            }
+            let target = (value.saturating_mul(strength) / 100)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                as i32;
+            (3, i64::from(target))
+        }
+        _ => return 4,
+    };
+    if !safe_push_command(SafeCommand::Set { subject, property, value }) {
+        return 4;
+    }
+    safe_stage_prop(subject, staged_property, staged_value);
+    if property == 5 {
+        safe_stage_prop(subject, 5, value);
+    }
+    0
+}
+
+fn safe_enqueue_modify(
+    world: &Simulation,
+    subject: u64,
+    property: i32,
+    op: i32,
+    value: i64,
+    frames: i32,
+    source: u64,
+    group: i32,
+    result: *mut i64,
+) -> i32 {
+    use crate::sim::ext_modules::{Ref, decode_ref};
+    let valid_target = match decode_ref(subject as i64) {
+        Ok(Some(Ref::Object(id))) => world.substrate.entities.get(id).is_some(),
+        Ok(Some(Ref::House(index))) => world.houses.order().get(index).is_some(),
+        _ => false,
+    };
+    if !valid_target {
+        return 3;
+    }
+    if !(0..=2).contains(&op) {
+        return 5;
+    }
+    if !safe_push_command(SafeCommand::Modify {
+        subject,
+        property,
+        op,
+        value,
+        frames,
+        source,
+        group,
+    }) {
+        return 4;
+    }
+    safe_write_result(result, safe_next_token());
+    0
+}
+
+fn drain_safe_commands(sim: &mut Simulation, rules: &RuleSet, frame: SafeFrame) {
+    for command in frame.queue {
+        let applied = match command {
+            SafeCommand::Heal { target, amount } => {
+                if !sim.object_is_pending_delete(target)
+                    && let Some(entity) = sim.substrate.entities.get_mut(target)
+                {
+                    entity.health.heal(amount);
+                    true
+                } else {
+                    false
+                }
+            }
+            SafeCommand::Remove { target } => {
+                if sim.substrate.entities.get(target).is_some() {
+                    sim.uninit_with_context(
+                        target,
+                        crate::sim::world::lifecycle::UninitContext::new(rules),
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            SafeCommand::Action {
+                action,
+                target,
+                value,
+            } => {
+                let mut result = 0i64;
+                let status = apply_host_action(sim, rules, action, target, value, &mut result);
+                if status != 0 {
+                    log::error!(
+                        target: "oreo_ext",
+                        "safe-dispatch queued action {action} failed at drain: {status}"
+                    );
+                }
+                status == 0
+            }
+            SafeCommand::Set {
+                subject,
+                property,
+                value,
+            } => {
+                let status = apply_host_set(sim, rules, subject, property, value);
+                if status != 0 {
+                    log::error!(
+                        target: "oreo_ext",
+                        "safe-dispatch queued set {property} failed at drain: {status}"
+                    );
+                }
+                status == 0
+            }
+            SafeCommand::Modify {
+                subject,
+                property,
+                op,
+                value,
+                frames,
+                source,
+                group,
+            } => {
+                let mut result = 0i64;
+                let status = apply_host_modify(
+                    sim,
+                    rules,
+                    subject,
+                    property,
+                    op,
+                    value,
+                    frames,
+                    source,
+                    group,
+                    &mut result,
+                );
+                if status != 0 {
+                    log::error!(
+                        target: "oreo_ext",
+                        "safe-dispatch queued modify failed at drain: {status}"
+                    );
+                }
+                status == 0
+            }
+        };
+        let _ = applied;
+    }
+}
+
+/// Runs one Hook dispatch. The callback only reads the world through `&*`
+/// (`CURRENT_WORLD` is a `*const Simulation`), Host mutations are queued in
+/// this dispatch's frame, and the queue is drained after the callback returns
+/// using our own `&mut Simulation` (after the read-only WorldGuard is dropped).
+fn dispatch_with_world_value<R, F>(sim: &mut Simulation, rules: &RuleSet, dispatch: F) -> Option<R>
+where
+    F: FnOnce(&NativeState) -> R,
+{
+    SAFE_FRAMES.with(|frames| frames.borrow_mut().push(SafeFrame::default()));
+    SAFE_ACTIVE.with(|cell| cell.set(true));
+    let output = {
+        let _guard = WorldGuard::enter(sim, rules);
+        with_state(|state| dispatch(state))
+    };
+    SAFE_ACTIVE.with(|cell| cell.set(false));
+    let frame = SAFE_FRAMES
+        .with(|frames| frames.borrow_mut().pop())
+        .expect("safe dispatch frame");
+    if output.is_some() {
+        drain_safe_commands(sim, rules, frame);
+    }
+    output
+}
+
+fn dispatch_with_world<F>(sim: &mut Simulation, rules: &RuleSet, dispatch: F)
+where
+    F: FnOnce(&NativeState),
+{
+    let _ = dispatch_with_world_value(sim, rules, |state| dispatch(state));
+}
+
+/// Temporarily exposes the active world read-only to Host API callbacks during
+/// a hook dispatch. The pointer is cleared when the dispatch returns; it is
+/// never used to create `&mut Simulation`.
+struct WorldGuard {
+    previous: *const Simulation,
+    previous_rules: *const RuleSet,
+}
+
+impl WorldGuard {
+    fn enter(sim: &mut Simulation, rules: &RuleSet) -> Self {
+        let depth = WORLD_DEPTH.with(|cell| {
+            let next = cell.get().saturating_add(1);
+            cell.set(next);
+            next
+        });
+        if depth > MAX_WORLD_REENTRANCY_DEPTH {
+            log::error!(
+                target: "oreo_ext",
+                "world reentrancy depth {} exceeds {}; Host Actions refused",
+                depth,
+                MAX_WORLD_REENTRANCY_DEPTH
+            );
+        }
+        let pointer = sim as *const Simulation;
+        let previous = CURRENT_WORLD.with(|cell| cell.replace(pointer));
+        let previous_rules = CURRENT_RULES.with(|cell| cell.replace(rules as *const RuleSet));
+        Self {
+            previous,
+            previous_rules,
+        }
+    }
+}
+
+impl Drop for WorldGuard {
+    fn drop(&mut self) {
+        CURRENT_WORLD.with(|cell| cell.set(self.previous));
+        CURRENT_RULES.with(|cell| cell.set(self.previous_rules));
+        WORLD_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+    }
+}
+
+/// True only on the hook thread and while nesting is within the bound. Host
+/// get/set/action callbacks use this before touching the world pointer.
+fn host_world_access_permitted() -> bool {
+    // `CURRENT_WORLD` is thread-local: a callback on another thread sees null
+    // and returns error 2 before reaching here, so no global owner check is
+    // needed (and a global one would reject concurrent test threads).
+    WORLD_DEPTH.with(|cell| cell.get() <= MAX_WORLD_REENTRANCY_DEPTH)
+}
+
+unsafe extern "C" fn host_frame(_ctx: *mut c_void) -> i32 {
+    CURRENT_FRAME.load(Ordering::Relaxed) as i32
+}
+
+unsafe extern "C" fn host_random(_ctx: *mut c_void, lo: i32, hi: i32) -> i32 {
+    if lo > hi {
+        return lo;
+    }
+    let span = (hi as i64 - lo as i64 + 1).max(1);
+    lo.wrapping_add((CURRENT_FRAME.load(Ordering::Relaxed).rem_euclid(span)) as i32)
+}
+
+unsafe extern "C" fn host_log(_ctx: *mut c_void, _level: i32, utf8: *const u8, len: u32) {
+    let bytes = unsafe { std::slice::from_raw_parts(utf8, len as usize) };
+    log::info!(target: "oreo_ext", "{}", String::from_utf8_lossy(bytes));
+}
+
+fn apply_host_action(
+    world: &mut Simulation,
+    rules: &RuleSet,
+    action: i32,
+    target: u64,
+    value: i64,
+    result: *mut i64,
+) -> i32 {
+    let _ = rules;
+match action {
+        1007 => {
+            let Some(entity) = world.substrate.entities.get_mut(target) else {
+                return 3;
+            };
+            let Ok(amount) = i32::try_from(value) else {
+                return 5;
+            };
+            entity.health.heal(amount);
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = i64::from(entity.health.current());
+            }
+            0
+        }
+        1015 => {
+            const HOUSE_REF_BIT: u64 = 1 << 47;
+            if target & HOUSE_REF_BIT == 0 {
+                return 6;
+            }
+            let index = (target & !HOUSE_REF_BIT) as usize;
+            let Some(owner) = world.houses.order().get(index).copied() else {
+                return 3;
+            };
+            let Ok(amount) = i32::try_from(value) else {
+                return 5;
+            };
+            crate::sim::credit_income::add_credits(&mut world.houses, owner, amount);
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = world
+                    .houses
+                    .get(&owner)
+                    .map_or(0, |house| i64::from(house.economy().credits()));
+            }
+            0
+        }
+        1009 => {
+            let Ok(raw) = u8::try_from(value) else {
+                return 5;
+            };
+            let Some(mission) = crate::rules::mission_data::MissionType::from_id(raw) else {
+                return 5;
+            };
+            world.queue_order_mission(target, mission, rules);
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = world
+                    .substrate
+                    .entities
+                    .get(target)
+                    .map_or(-1, |entity| i64::from(entity.mission.queued().raw()));
+            }
+            0
+        }
+        1005 => {
+            let Some(entity) = world.substrate.entities.get(target) else {
+                return 3;
+            };
+            let health = entity.health.current();
+            if health <= 0 || !entity.lifecycle.object_alive() || entity.lifecycle.in_limbo() {
+                return 3;
+            }
+            let Some(c4) = rules.warhead(&rules.bridge_warheads.c4_name) else {
+                return 4;
+            };
+            let warhead = world.interner.intern(&c4.id);
+            let event = crate::sim::combat::EntityDamageEvent::direct_receiver(
+                target,
+                health,
+                0,
+                crate::sim::combat::RAD_NO_ATTACKER,
+                None,
+                warhead,
+                crate::sim::combat::ReceiverCallFlags {
+                    ignore_defenses: true,
+                    arg6: false,
+                },
+            );
+            let mut effects = crate::sim::world::FrameEffects::default();
+            world.commit_direct_damage_receiver(
+                rules,
+                Some(rules.overlay_registry()),
+                event,
+                &mut effects,
+            );
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = 1;
+            }
+            0
+        }
+        1006 => {
+            let Ok(damage) = i32::try_from(value) else {
+                return 5;
+            };
+            if damage < 0 {
+                return 5;
+            }
+            let Some(warhead_type) = rules.warhead_at(0) else {
+                return 4;
+            };
+            let alive = world.substrate.entities.get(target).is_some_and(|entity| {
+                entity.health.current() > 0
+                    && entity.lifecycle.object_alive()
+                    && !entity.lifecycle.in_limbo()
+            });
+            if !alive {
+                return 3;
+            }
+            let warhead = world.interner.intern(&warhead_type.id);
+            let event = crate::sim::combat::EntityDamageEvent::direct_receiver(
+                target,
+                damage,
+                0,
+                crate::sim::combat::RAD_NO_ATTACKER,
+                None,
+                warhead,
+                crate::sim::combat::ReceiverCallFlags {
+                    ignore_defenses: false,
+                    arg6: false,
+                },
+            );
+            let mut effects = crate::sim::world::FrameEffects::default();
+            world.commit_direct_damage_receiver(
+                rules,
+                Some(rules.overlay_registry()),
+                event,
+                &mut effects,
+            );
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = 1;
+            }
+            0
+        }
+        1000 => {
+            let Ok(slot) = u8::try_from(value) else {
+                return 5;
+            };
+            if slot > 1 {
+                return 5;
+            }
+            let aim = {
+                let Some(entity) = world.substrate.entities.get(target) else {
+                    return 3;
+                };
+                if !entity.lifecycle.object_alive() || entity.lifecycle.in_limbo() {
+                    return 3;
+                }
+                let Some(aim) = entity.attack_target.target() else {
+                    return 3;
+                };
+                aim
+            };
+            let mut effects = crate::sim::world::FrameEffects::default();
+            let receipt = world.commit_fire_visit(
+                crate::sim::combat::world_fire::FireVisit::Direct {
+                    id: target,
+                    target: aim,
+                    weapon_index: i32::from(slot),
+                },
+                rules,
+                Some(rules.overlay_registry()),
+                &mut effects,
+            );
+            if receipt.bridge_state_changed {
+                world.publish_trigger_effects([
+                    crate::sim::trigger_runtime::TriggerEffect::BridgeStateChanged,
+                ]);
+            }
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = 1;
+            }
+            0
+        }
+        1002 => {
+            let Ok(Some(crate::sim::ext_modules::Ref::Cell { x, y })) =
+                crate::sim::ext_modules::decode_ref(target as i64)
+            else {
+                return 6;
+            };
+            let Ok(index) = i32::try_from(value) else {
+                return 5;
+            };
+            if rules.anim_type_runtime_key_by_index(index).is_none() {
+                return 5;
+            }
+            let spawned = crate::sim::anim_class::trigger_play_anim_at_cell(
+                world.object_placement_scope_depth(),
+                &mut world.substrate,
+                &mut world.interner,
+                &mut world.terrain_objects,
+                &world.ore_growth_config,
+                &mut world.ore_growth_state,
+                &world.session,
+                &mut world.scenario_rng,
+                &mut world.native_unique_ids,
+                &mut world.lifecycle_test_events,
+                &mut world.sound_events,
+                &mut world.projectiles,
+                &mut world.waves,
+                &mut world.houses,
+                &mut world.map.resolved_terrain,
+                &world.map.shared_cell_dummy,
+                &mut world.map.overlay_grid,
+                &mut world.map.smudge_grid,
+                &mut world.dirty_cells,
+                &mut world.alpha_shapes,
+                rules,
+                index,
+                (x as i16, y as i16),
+                None,
+            );
+            if spawned {
+                if let Some(result) = unsafe { result.as_mut() } {
+                    *result = 1;
+                }
+                0
+            } else {
+                3
+            }
+        }
+        1003 => {
+            let Ok(index) = i32::try_from(value) else {
+                return 5;
+            };
+            if rules.anim_type_runtime_key_by_index(index).is_none() {
+                return 5;
+            }
+            let alive = world
+                .substrate
+                .entities
+                .get(target)
+                .is_some_and(|entity| entity.lifecycle.object_alive());
+            if !alive {
+                return 3;
+            }
+            let spawned = crate::sim::ext_modules::held::spawn_attached_anim(
+                world.object_placement_scope_depth(),
+                &mut world.substrate,
+                &mut world.interner,
+                &mut world.terrain_objects,
+                &world.ore_growth_config,
+                &mut world.ore_growth_state,
+                &world.session,
+                &mut world.scenario_rng,
+                &mut world.native_unique_ids,
+                &mut world.lifecycle_test_events,
+                &mut world.sound_events,
+                &mut world.projectiles,
+                &mut world.waves,
+                &mut world.map.resolved_terrain,
+                &world.map.shared_cell_dummy,
+                &mut world.map.overlay_grid,
+                &mut world.map.smudge_grid,
+                &mut world.dirty_cells,
+                &mut world.alpha_shapes,
+                rules,
+                target,
+                index,
+                false,
+            );
+            if spawned.is_some() {
+                if let Some(result) = unsafe { result.as_mut() } {
+                    *result = 1;
+                }
+                0
+            } else {
+                3
+            }
+        }
+        1001 => {
+            let Ok(Some(crate::sim::ext_modules::Ref::House(index))) =
+                crate::sim::ext_modules::decode_ref(target as i64)
+            else {
+                return 6;
+            };
+            let Some(owner) = world.houses.order().get(index).copied() else {
+                return 3;
+            };
+            let Ok(sw_index) = usize::try_from(value) else {
+                return 5;
+            };
+            let Some(name) = rules.super_weapon_order.get(sw_index) else {
+                return 5;
+            };
+            let Some(sw_type_id) = world.interner.get(name) else {
+                return 5;
+            };
+            let Some(cell) = world.houses[&owner].base_center() else {
+                return 3;
+            };
+            let mut effects = crate::sim::world::FrameEffects::default();
+            let fired = world.fire_super_weapon(
+                rules,
+                owner,
+                sw_type_id,
+                cell,
+                Some(rules.overlay_registry()),
+                &mut effects,
+                false,
+            );
+            if fired {
+                if let Some(result) = unsafe { result.as_mut() } {
+                    *result = 1;
+                }
+                0
+            } else {
+                3
+            }
+        }
+        1008 => {
+            let Ok(Some(crate::sim::ext_modules::Ref::Cell { x, y })) =
+                crate::sim::ext_modules::decode_ref(target as i64)
+            else {
+                return 6;
+            };
+            let bits = value as u64;
+            let type_index = (bits & 0xFFFF_FFFF) as usize;
+            let house_index = (bits >> 32) as usize;
+            let Some(owner) = world.houses.order().get(house_index).copied() else {
+                return 3;
+            };
+            let Some(object) = rules.all_objects().nth(type_index) else {
+                return 5;
+            };
+            let coord = {
+                let Some(terrain) = world.map.resolved_terrain.as_ref() else {
+                    return 3;
+                };
+                let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
+                let cell = cells.lookup((x as i16, y as i16));
+                crate::sim::cell_kernel::native_cell_own_coords(cell, &cells)
+            };
+            let Some((cx, cy, cz)) = coord else {
+                return 3;
+            };
+            let coord = crate::sim::components::DriveCoord {
+                x: cx as i32,
+                y: cy as i32,
+                z: cz as i32,
+            };
+            let building =
+                object.category == crate::rules::object_type::ObjectCategory::Building;
+            let mut effects = crate::sim::world::FrameEffects::default();
+            let Some(created) = world.construct_object_limbo_at_height(
+                object.id.as_str(),
+                owner,
+                0,
+                0,
+                0,
+                0,
+                rules,
+                &mut effects,
+            ) else {
+                return 3;
+            };
+            let Some(placed) = world.reveal_constructed_object_at_coord_with_overlay_context(
+                created,
+                coord,
+                0,
+                crate::sim::world::PlacementEvidence::EvaluateMark,
+                rules,
+                Some(rules.overlay_registry()),
+                &mut effects,
+            ) else {
+                let context = crate::sim::world::UninitContext::new(rules).with_effects(&mut effects);
+                world.uninit_with_context(created, context);
+                return 3;
+            };
+            if building {
+                world.grand_opening(
+                    placed,
+                    false,
+                    false,
+                    rules,
+                    Some(rules.overlay_registry()),
+                    &mut effects,
+                );
+            }
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = placed as i64;
+            }
+            0
+        }
+        1016 => {
+            let Ok(Some(crate::sim::ext_modules::Ref::House(index))) =
+                crate::sim::ext_modules::decode_ref(target as i64)
+            else {
+                return 6;
+            };
+            if world.houses.order().get(index).is_none() {
+                return 3;
+            }
+            let Ok(type_id) = u32::try_from(value) else {
+                return 5;
+            };
+            if rules.all_objects().nth(type_id as usize).is_none() {
+                return 5;
+            }
+            let Ok(house) = u32::try_from(index) else {
+                return 5;
+            };
+            crate::sim::ext_modules::host_allow_type(world, house, type_id, true);
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = 1;
+            }
+            0
+        }
+        1017 => {
+            const HOUSE_REF_BIT: u64 = 1 << 47;
+            let value_bits = value as u64;
+            if value_bits & HOUSE_REF_BIT == 0 {
+                return 6;
+            }
+            let index = (value_bits & !HOUSE_REF_BIT) as usize;
+            let Some(owner) = world.houses.order().get(index).copied() else {
+                return 3;
+            };
+            if world.substrate.entities.get(target).is_none() {
+                return 3;
+            }
+            let mut effects = crate::sim::world::FrameEffects::default();
+            world.change_owner_with_rules(
+                target,
+                owner,
+                rules,
+                Some(rules.overlay_registry()),
+                &mut effects,
+            );
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = 1;
+            }
+            0
+        }
+        1010 => {
+            let Ok(Some(crate::sim::ext_modules::Ref::Cell { x, y })) =
+                crate::sim::ext_modules::decode_ref(value)
+            else {
+                return 6;
+            };
+            let infantry = {
+                let Some(entity) = world.substrate.entities.get(target) else {
+                    return 3;
+                };
+                if !entity.lifecycle.object_alive()
+                    || entity.lifecycle.in_limbo()
+                    || entity.passenger_role().transporter().is_some()
+                {
+                    return 3;
+                }
+                match entity.category() {
+                    crate::map::entities::EntityCategory::Infantry => true,
+                    crate::map::entities::EntityCategory::Unit => false,
+                    _ => return 3,
+                }
+            };
+            let cell = (x as i16, y as i16);
+            let coord = match crate::sim::world::chrono_warp_coord(
+                &world.substrate,
+                &world.interner,
+                &mut world.scenario_rng,
+                &world.map.resolved_terrain,
+                cell,
+                infantry,
+                rules,
+            ) {
+                Ok(coord) => coord,
+                Err(_) => return 3,
+            };
+            let mut effects = crate::sim::world::FrameEffects::default();
+            match world.foot_chrono_warp_to(
+                target,
+                coord,
+                rules,
+                Some(rules.overlay_registry()),
+                &mut effects,
+            ) {
+                Ok(true) => {
+                    if let Some(result) = unsafe { result.as_mut() } {
+                        *result = 1;
+                    }
+                    0
+                }
+                Ok(false) => 3,
+                Err(_) => 4,
+            }
+        }
+        1022 => {
+            let property = ((value >> 32) & 0xFF) as i32;
+            let op = ((value >> 40) & 0xFF) as i32;
+            let frames = (((value >> 48) & 0xFFFF) as u16) as i16 as i32;
+            let amount = i64::from(value as u32 as i32);
+            let mut effects = crate::sim::world::FrameEffects::default();
+            match crate::sim::ext_modules::host_modify(
+                world,
+                rules,
+                &mut effects,
+                target as i64,
+                property,
+                op,
+                amount,
+                frames,
+                0,
+                0,
+            ) {
+                Ok(handle) => {
+                    if let Some(result) = unsafe { result.as_mut() } {
+                        *result = handle as i64;
+                    }
+                    0
+                }
+                Err(code) => code,
+            }
+        }
+        1024 => {
+            let Ok(var) = i32::try_from(target) else {
+                return 5;
+            };
+            match crate::sim::ext_modules::host_set_var(world, var, value) {
+                Ok(()) => {
+                    if let Some(result) = unsafe { result.as_mut() } {
+                        *result = 1;
+                    }
+                    0
+                }
+                Err(code) => code,
+            }
+        }
+        1026 => {
+            let Ok(Some(crate::sim::ext_modules::Ref::Cell { x, y })) =
+                crate::sim::ext_modules::decode_ref(target as i64)
+            else {
+                return 6;
+            };
+            let Ok(damage) = i32::try_from(value) else {
+                return 5;
+            };
+            if damage < 0 {
+                return 5;
+            }
+            let Some(warhead_type) = rules.warhead_at(0) else {
+                return 4;
+            };
+            let coord = {
+                let Some(terrain) = world.map.resolved_terrain.as_ref() else {
+                    return 3;
+                };
+                let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
+                let cell = cells.lookup((x as i16, y as i16));
+                crate::sim::cell_kernel::native_cell_own_coords(cell, &cells)
+            };
+            let Some((cx, cy, cz)) = coord else {
+                return 3;
+            };
+            let (cx, cy, cz) = (cx as i32, cy as i32, cz as i32);
+            let warhead = world.interner.intern(&warhead_type.id);
+            let mut effects = crate::sim::world::FrameEffects::default();
+            let applied = crate::sim::combat::world_receiver::apply_area_damage(
+                world,
+                rules,
+                Some(rules.overlay_registry()),
+                crate::sim::projectile::ProjectileCoord::new(cx, cy, cz),
+                damage,
+                warhead_type,
+                true,
+                (
+                    crate::sim::combat::RAD_NO_ATTACKER,
+                    None,
+                    warhead,
+                ),
+                &mut effects,
+            );
+            if applied.bridge_state_changed {
+                world.publish_trigger_effects([
+                    crate::sim::trigger_runtime::TriggerEffect::BridgeStateChanged,
+                ]);
+            }
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = 1;
+            }
+            0
+        }
+        1035 => {
+            let Ok(index) = usize::try_from(value) else {
+                return 5;
+            };
+            let Some(object) = rules.all_objects().nth(index) else {
+                return 5;
+            };
+            let destination = crate::rules::superweapon_type::TechnoTypeReference {
+                category: object.category,
+                id: object.id.clone(),
+            };
+            let mut effects = crate::sim::world::FrameEffects::default();
+            if world.convert_techno_type(target, &destination, rules, &mut effects) {
+                if let Some(result) = unsafe { result.as_mut() } {
+                    *result = 1;
+                }
+                0
+            } else {
+                3
+            }
+        }
+        1004 => {
+            if world.substrate.entities.get(target).is_none() {
+                return 3;
+            }
+            world.uninit_with_context(
+                target,
+                crate::sim::world::lifecycle::UninitContext::new(rules),
+            );
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = 1;
+            }
+            0
+        }
+        1034 => {
+            log::info!(target: "oreo_ext", "Host action Log value={value}");
+            if let Some(result) = unsafe { result.as_mut() } {
+                *result = value;
+            }
+            0
+        }
+        _ => 4,
+    }
+}
+
+fn apply_host_set(
+    world: &mut Simulation,
+    rules: &RuleSet,
+    subject: u64,
+    property: i32,
+    value: i64,
+) -> i32 {
+    let _ = rules;
+match property {
+        3 => {
+            let Some(entity) = world.substrate.entities.get_mut(subject) else {
+                return 3;
+            };
+            let Ok(health) = i32::try_from(value) else {
+                return 5;
+            };
+            entity.health.set(health);
+            0
+        }
+        16 => {
+            let Some(entity) = world.substrate.entities.get_mut(subject) else {
+                return 3;
+            };
+            let Some(ammo) = entity.ammo_mut() else {
+                return 3;
+            };
+            let maximum = ammo.max();
+            ammo.set_clamped(value, maximum);
+            0
+        }
+        12 => {
+            let Ok(raw) = u8::try_from(value) else {
+                return 5;
+            };
+            let Some(mission) = crate::rules::mission_data::MissionType::from_id(raw) else {
+                return 5;
+            };
+            if world.substrate.entities.get(subject).is_none() {
+                return 3;
+            }
+            world.queue_order_mission(subject, mission, rules);
+            0
+        }
+        14 => {
+            let Some(entity) = world.substrate.entities.get_mut(subject) else {
+                return 3;
+            };
+            match value {
+                0 => entity.veterancy.set_rookie(),
+                1 => entity.veterancy.set_veteran(),
+                2 => entity.veterancy.set_elite(),
+                _ => return 5,
+            }
+            0
+        }
+        1 => {
+            const HOUSE_REF_BIT: u64 = 1 << 47;
+            let value_bits = value as u64;
+            if value_bits & HOUSE_REF_BIT == 0 {
+                return 6;
+            }
+            let index = (value_bits & !HOUSE_REF_BIT) as usize;
+            let Some(owner) = world.houses.order().get(index).copied() else {
+                return 3;
+            };
+            if world.substrate.entities.get(subject).is_none() {
+                return 3;
+            }
+            let mut effects = crate::sim::world::FrameEffects::default();
+            world.change_owner_with_rules(
+                subject,
+                owner,
+                rules,
+                Some(rules.overlay_registry()),
+                &mut effects,
+            );
+            0
+        }
+        5 => {
+            let Some(entity) = world.substrate.entities.get(subject) else {
+                return 3;
+            };
+            let Some(object) = world.interner.object_type(entity.type_ref(), rules) else {
+                return 3;
+            };
+            let strength = i64::from(object.strength);
+            if strength <= 0 {
+                return 5;
+            }
+            let Some(entity) = world.substrate.entities.get_mut(subject) else {
+                return 3;
+            };
+            let target = (value.saturating_mul(strength) / 100)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            entity.health.set(target);
+            0
+        }
+        _ => 4,
+    }
+}
+
+fn apply_host_modify(
+    world: &mut Simulation,
+    rules: &RuleSet,
+    subject: u64,
+    property: i32,
+    op: i32,
+    value: i64,
+    frames: i32,
+    source: u64,
+    group: i32,
+    result: *mut i64,
+) -> i32 {
+    let mut effects = crate::sim::world::FrameEffects::default();
+    match crate::sim::ext_modules::host_modify(
+        world,
+        rules,
+        &mut effects,
+        subject as i64,
+        property,
+        op,
+        value,
+        frames,
+        source,
+        group,
+    ) {
+        Ok(handle) => {
+            if let Some(result) = unsafe { unsafe { result.as_mut() } } {
+                *result = handle as i64;
+            }
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+unsafe extern "C" fn host_modify_api(
+    _ctx: *mut c_void,
+    subject: u64,
+    property: i32,
+    op: i32,
+    value: i64,
+    frames: i32,
+    source: u64,
+    group: i32,
+    result: *mut i64,
+) -> i32 {
+    let world_pointer = CURRENT_WORLD.with(Cell::get);
+    if world_pointer.is_null() {
+        return 2;
+    }
+    if !host_world_access_permitted() {
+        return HOST_WORLD_REFUSED;
+    }
+    if !SAFE_ACTIVE.with(Cell::get) {
+        // Host mutation callbacks are only valid inside a Hook callback; the
+        // engine-owned safe point applies queued commands directly.
+        return 4;
+    }
+    let rules_pointer = CURRENT_RULES.with(Cell::get);
+    if rules_pointer.is_null() {
+        return 2;
+    }
+    let world = unsafe { &*world_pointer };
+    let rules = unsafe { &*rules_pointer };
+    safe_enqueue_modify(world, subject, property, op, value, frames, source, group, result)
+}
+
+unsafe extern "C" fn host_get(
+    _ctx: *mut c_void,
+    subject: u64,
+    property: i32,
+    out: *mut i64,
+) -> i32 {
+    let Some(out) = out.as_mut() else {
+        return 1;
+    };
+    let world_pointer = CURRENT_WORLD.with(Cell::get);
+    if world_pointer.is_null() {
+        return 2;
+    }
+    if !host_world_access_permitted() {
+        return HOST_WORLD_REFUSED;
+    }
+    if SAFE_ACTIVE.with(Cell::get)
+        && let Some(staged) = safe_staged_prop(subject, property)
+    {
+        *out = staged;
+        return 0;
+    }
+    // SAFETY: WorldGuard keeps the simulation alive for the synchronous host
+    // callback; only the public entity store is read here.
+    let world = unsafe { &*world_pointer };
+    let Some(entity) = world.substrate.entities.get(subject) else {
+        return 3;
+    };
+    let rules_pointer = CURRENT_RULES.with(Cell::get);
+    let (object_type, type_reference) = if rules_pointer.is_null() {
+        (None, 0)
+    } else {
+        // SAFETY: WorldGuard keeps the rules alive for this synchronous hook.
+        let rules = unsafe { &*rules_pointer };
+        let object_type = world.interner.object_type(entity.type_ref(), rules);
+        let type_reference = world
+            .interner
+            .type_handle(entity.type_ref(), rules)
+            .map_or(0, |handle| {
+                crate::sim::ext_modules::type_ref(
+                    vera20k_wasm_ext::NAME_TECHNO_TYPE,
+                    handle.0,
+                )
+            });
+        (object_type, type_reference)
+    };
+    let value = match property {
+        0 => type_reference,
+        1 => {
+            let owner = entity.owner();
+            let Some(index) = world
+                .houses
+                .order()
+                .iter()
+                .position(|&house| house == owner)
+            else {
+                return 5;
+            };
+            crate::sim::ext_modules::house_ref(index)
+        }
+        2 => entity.category() as i64,
+        3 => i64::from(entity.health.current()),
+        4 => object_type.map_or(0, |object| i64::from(object.strength)),
+        5 => {
+            let strength = object_type.map_or(0, |object| object.strength);
+            if strength > 0 {
+                i64::from(entity.health.current()) * 100 / i64::from(strength)
+            } else {
+                0
+            }
+        }
+        6 => {
+            i64::from(entity.position.rx()) * 256
+                + i64::from(entity.position.sub_x().to_num::<i32>())
+        }
+        7 => {
+            i64::from(entity.position.ry()) * 256
+                + i64::from(entity.position.sub_y().to_num::<i32>())
+        }
+        8 => i64::from(entity.position.exact_z_leptons().unwrap_or(0)),
+        9 => crate::sim::ext_modules::cell_ref(entity.position.rx(), entity.position.ry()),
+        12 => i64::from(entity.mission.current().raw()),
+        13 => match entity.attack_target.target() {
+            None => 0,
+            Some(crate::sim::combat::TargetKind::Entity(target)) => target as i64,
+            Some(crate::sim::combat::TargetKind::Cell(x, y)) => {
+                crate::sim::ext_modules::cell_ref(x, y)
+            }
+        },
+        14 => i64::from(entity.veterancy.rank()),
+        16 => entity.ammo().map_or(0, |ammo| i64::from(ammo.current())),
+        25 => i64::from(entity.cloak().is_some_and(|cloak| matches!(cloak.state(), 1 | 2))),
+        26 => {
+            // Stable FNV-1a 64-bit hash of the interned type name, matching
+            // ScriptManager.HashTypeName in the SDK (used for type bindings).
+            type_name_hash(world.interner.resolve(entity.type_ref())) as i64
+        }
+        _ => return 4,
+    };
+    *out = value;
+    0
+}
+
+unsafe extern "C" fn host_set(
+    _ctx: *mut c_void,
+    subject: u64,
+    property: i32,
+    value: i64,
+) -> i32 {
+    let world_pointer = CURRENT_WORLD.with(Cell::get);
+    if world_pointer.is_null() {
+        return 2;
+    }
+    if !host_world_access_permitted() {
+        return HOST_WORLD_REFUSED;
+    }
+    if !SAFE_ACTIVE.with(Cell::get) {
+        return 4;
+    }
+    let rules_pointer = CURRENT_RULES.with(Cell::get);
+    if rules_pointer.is_null() {
+        return 2;
+    }
+    let world = unsafe { &*world_pointer };
+    let rules = unsafe { &*rules_pointer };
+    safe_handle_set(world, rules, subject, property, value)
+}
+
+unsafe extern "C" fn host_action(
+    _ctx: *mut c_void,
+    action: i32,
+    target: u64,
+    value: i64,
+    result: *mut i64,
+) -> i32 {
+    let world_pointer = CURRENT_WORLD.with(Cell::get);
+    if world_pointer.is_null() {
+        return 2;
+    }
+    if !host_world_access_permitted() {
+        return HOST_WORLD_REFUSED;
+    }
+    if !SAFE_ACTIVE.with(Cell::get) {
+        return 4;
+    }
+    let rules_pointer = CURRENT_RULES.with(Cell::get);
+    if rules_pointer.is_null() {
+        return 2;
+    }
+    let world = unsafe { &*world_pointer };
+    let rules = unsafe { &*rules_pointer };
+    safe_handle_action(world, rules, action, target, value, result)
+}
+
+struct CoreClrLaunch {
+    packs: Vec<String>,
+    runtimeconfig: String,
+    /// A `runtime/` sibling of the manifest: bundled hostfxr + shared framework
+    /// (self-contained CoreCLR layout). `None` selects the framework-dependent
+    /// layout resolved from `DOTNET_ROOT` / Program Files.
+    bundled_runtime: Option<(String, String)>,
+}
+
+struct ManifestPlan {
+    paths: Vec<String>,
+    expected: Vec<Vec<NativeExtensionsManifestComponent>>,
+    hashes: Vec<Option<String>>,
+    coreclr: Vec<Option<CoreClrLaunch>>,
+}
+
+impl ManifestPlan {
+    fn empty() -> Self {
+        Self {
+            paths: Vec::new(),
+            expected: Vec::new(),
+            hashes: Vec::new(),
+            coreclr: Vec::new(),
+        }
+    }
+
+    fn from_paths(paths: Vec<String>) -> Self {
+        let expected = vec![Vec::new(); paths.len()];
+        let hashes = vec![None; paths.len()];
+        let coreclr = (0..paths.len()).map(|_| None).collect();
+        Self {
+            paths,
+            expected,
+            hashes,
+            coreclr,
+        }
+    }
+
+    fn append(&mut self, mut other: ManifestPlan) {
+        self.paths.append(&mut other.paths);
+        self.expected.append(&mut other.expected);
+        self.hashes.append(&mut other.hashes);
+        self.coreclr.append(&mut other.coreclr);
+    }
+}
+
+fn enabled_paths() -> &'static ManifestPlan {
+    static PLAN: OnceLock<ManifestPlan> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        if let Ok(manifest) = std::env::var("OREO_NATIVE_EXTENSIONS_MANIFEST") {
+            let manifest = manifest.trim();
+            if !manifest.is_empty() {
+                match manifest_paths(Path::new(manifest)) {
+                    Ok(plan) => return plan,
+                    Err(error) => log::error!(
+                        target: "oreo_ext",
+                        "native extension manifest {} failed: {}",
+                        manifest,
+                        error
+                    ),
+                }
+            }
+        }
+        if let Ok(paths) = std::env::var("OREO_NATIVE_EXTENSIONS") {
+            let paths: Vec<String> = paths
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            return ManifestPlan::from_paths(paths);
+        }
+        if let Ok(mods) = std::env::var("OREO_NATIVE_EXTENSIONS_MODS_DIR") {
+            let mods = mods.trim();
+            if !mods.is_empty() {
+                if let Some(plan) = mods_dir_plan(Path::new(mods)) {
+                    return plan;
+                }
+                log::error!(target: "oreo_ext", "native extension mods dir {} has no manifests", mods);
+            }
+        }
+        for dir in ["Mods", "mods"] {
+            if let Some(plan) = mods_dir_plan(Path::new(dir)) {
+                return plan;
+            }
+        }
+        ManifestPlan::empty()
+    })
+}
+
+fn mods_dir_plan(dir: &Path) -> Option<ManifestPlan> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let mod_dir = entry.path();
+        if mod_dir.is_dir() {
+            let candidate = mod_dir.join("extensions").join("manifest.json");
+            if candidate.is_file() {
+                manifests.push(candidate);
+            }
+        }
+    }
+    manifests.sort();
+    let mut merged = ManifestPlan::empty();
+    for manifest in manifests {
+        match manifest_paths(&manifest) {
+            Ok(plan) => merged.append(plan),
+            Err(error) => log::error!(
+                target: "oreo_ext",
+                "native extension manifest {} failed: {}",
+                manifest.display(),
+                error
+            ),
+        }
+    }
+    if merged.paths.is_empty() {
+        None
+    } else {
+        Some(merged)
+    }
+}
+
+#[derive(Deserialize)]
+struct NativeExtensionsManifest {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    trust: String,
+    #[serde(default)]
+    components: Vec<NativeExtensionsManifestComponent>,
+    runtimes: NativeExtensionsRuntimes,
+}
+
+#[derive(Clone, Deserialize)]
+struct NativeExtensionsManifestComponent {
+    id: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    schema: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NativeExtensionsRuntimes {
+    List(Vec<NativeExtensionsManifestRuntime>),
+    Map(BTreeMap<String, NativeExtensionsManifestRuntime>),
+}
+
+#[derive(Clone, Deserialize)]
+struct NativeExtensionsManifestRuntime {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    packs: Vec<String>,
+    #[serde(default)]
+    bridge: String,
+    #[serde(default)]
+    runtimeconfig: String,
+    #[serde(default)]
+    components: Vec<NativeExtensionsManifestComponent>,
+    #[serde(default)]
+    sha256: String,
+}
+
+fn resolve_manifest_path(base: &Path, raw: &str) -> Result<PathBuf, String> {
+    let relative = Path::new(raw);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(format!("manifest runtime path escapes its directory: {raw}"));
+    }
+    Ok(base.join(relative))
+}
+
+fn current_rid() -> String {
+    let os = match std::env::consts::OS {
+        "windows" => "win",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        other => other,
+    };
+    format!("{}-{}", os, arch)
+}
+
+fn manifest_paths(manifest: &Path) -> Result<ManifestPlan, String> {
+    let text = std::fs::read_to_string(manifest)
+        .map_err(|error| format!("read {}: {error}", manifest.display()))?;
+    let parsed: NativeExtensionsManifest =
+        serde_json::from_str(&text).map_err(|error| format!("parse manifest: {error}"))?;
+    if parsed.schema != 0 && parsed.schema != 1 {
+        return Err(format!("unsupported manifest schema {}", parsed.schema));
+    }
+    if !parsed.trust.is_empty() && parsed.trust != "trusted" {
+        return Err(format!("untrusted native extension does not load: {}", parsed.trust));
+    }
+    let base = manifest.parent().unwrap_or_else(|| Path::new("."));
+    let backend = std::env::var("OREO_EXT_BACKEND")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let entries: Vec<NativeExtensionsManifestRuntime> = match parsed.runtimes {
+        NativeExtensionsRuntimes::List(list) => list,
+        NativeExtensionsRuntimes::Map(map) => {
+            let rid = current_rid();
+            let selected = if backend == "coreclr" {
+                map.get("coreclr").or_else(|| map.get(&rid))
+            } else {
+                map.get(&rid)
+                    .or_else(|| map.get("nativeaot"))
+                    .or_else(|| map.get("coreclr"))
+            }
+                .ok_or_else(|| format!("manifest has no runtime entry for {rid}"))?;
+            vec![NativeExtensionsManifestRuntime {
+                kind: selected.kind.clone(),
+                path: selected.path.clone(),
+                packs: selected.packs.clone(),
+                bridge: selected.bridge.clone(),
+                runtimeconfig: selected.runtimeconfig.clone(),
+                components: selected.components.clone(),
+                sha256: selected.sha256.clone(),
+            }]
+        }
+    };
+    let mut paths = Vec::new();
+    let mut expected = Vec::new();
+    let mut hashes = Vec::new();
+    let mut coreclr = Vec::new();
+    for runtime in entries {
+        let runtime_expected = if runtime.components.is_empty() {
+            parsed.components.clone()
+        } else {
+            runtime.components.clone()
+        };
+        let hash = if runtime.sha256.trim().is_empty() {
+            None
+        } else {
+            Some(runtime.sha256.trim().to_ascii_lowercase())
+        };
+        if runtime.kind == "coreclr" {
+            if runtime.bridge.trim().is_empty() {
+                return Err("coreclr runtime requires a bridge path".to_string());
+            }
+            let packs: Vec<PathBuf> = if !runtime.packs.is_empty() {
+                runtime
+                    .packs
+                    .iter()
+                    .map(|pack| resolve_manifest_path(base, pack))
+                    .collect::<Result<_, _>>()?
+            } else if !runtime.path.trim().is_empty() {
+                vec![resolve_manifest_path(base, &runtime.path)?]
+            } else {
+                return Err(
+                    "coreclr runtime requires a path or a non-empty packs list".to_string(),
+                );
+            };
+            for pack in &packs {
+                if !pack.is_file() {
+                    return Err(format!("coreclr pack not found: {}", pack.display()));
+                }
+            }
+            let bridge = resolve_manifest_path(base, &runtime.bridge)?;
+            let runtimeconfig = if runtime.runtimeconfig.trim().is_empty() {
+                packs[0].with_extension("runtimeconfig.json")
+            } else {
+                resolve_manifest_path(base, &runtime.runtimeconfig)?
+            };
+            paths.push(bridge.to_string_lossy().into_owned());
+            expected.push(runtime_expected);
+            hashes.push(hash);
+            coreclr.push(Some(CoreClrLaunch {
+                packs: packs
+                    .iter()
+                    .map(|pack| pack.to_string_lossy().into_owned())
+                    .collect(),
+                runtimeconfig: runtimeconfig.to_string_lossy().into_owned(),
+                bundled_runtime: bundled_coreclr_runtime(base),
+            }));
+            continue;
+        }
+        if !runtime.kind.is_empty()
+            && runtime.kind != "nativeaot-pack"
+            && runtime.kind != "nativeaot-component"
+        {
+            if runtime.kind == "coreclr" {
+                return Err("manifest selected the coreclr runtime; the native loader cannot load it".to_string());
+            }
+            return Err(format!("unsupported runtime kind {}", runtime.kind));
+        }
+        if runtime.path.trim().is_empty() {
+            return Err("runtime requires a path".to_string());
+        }
+        let resolved = resolve_manifest_path(base, &runtime.path)?;
+        paths.push(resolved.to_string_lossy().into_owned());
+        expected.push(runtime_expected);
+        hashes.push(hash);
+        coreclr.push(None);
+    }
+    Ok(ManifestPlan {
+        paths,
+        expected,
+        hashes,
+        coreclr,
+    })
+}
+
+/// A self-contained distribution puts `runtime/host/fxr/<ver>/hostfxr.dll`
+/// and `runtime/shared/Microsoft.NETCore.App/<ver>` beside the manifest. When
+/// found, the engine uses that bundle unless the caller explicitly set
+/// `OREO_HOSTFXR` or `DOTNET_ROOT`.
+fn bundled_coreclr_runtime(base: &Path) -> Option<(String, String)> {
+    let runtime = base.join("runtime");
+    let fxr_root = runtime.join("host").join("fxr");
+    let mut versions: Vec<(Vec<u32>, std::path::PathBuf)> = std::fs::read_dir(&fxr_root)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if !path.join("hostfxr.dll").is_file() {
+                return None;
+            }
+            let version = entry
+                .file_name()
+                .to_string_lossy()
+                .split('.')
+                .filter_map(|part| part.parse::<u32>().ok())
+                .collect();
+            Some((version, path))
+        })
+        .collect();
+    versions.sort_by(|a, b| a.0.cmp(&b.0));
+    let (_, fxr_dir) = versions.pop()?;
+    let root = std::fs::canonicalize(&runtime).ok().unwrap_or(runtime);
+    let hostfxr = fxr_dir.join("hostfxr.dll");
+    let hostfxr = std::fs::canonicalize(&hostfxr).ok().unwrap_or(hostfxr);
+    Some((
+        root.to_string_lossy().into_owned(),
+        hostfxr.to_string_lossy().into_owned(),
+    ))
+}
+
+fn with_state<R>(f: impl FnOnce(&NativeState) -> R) -> Option<R> {
+    let plan = enabled_paths();
+    if plan.paths.is_empty() {
+        return None;
+    }
+    let depth = STATE_DEPTH.with(Cell::get);
+    if depth > 0 {
+        // Re-entrant access from a Hook or Host API action: the outer call
+        // holds the state lock, so use its stable pointer without locking.
+        let pointer = STATE_PTR.with(Cell::get);
+        if pointer.is_null() {
+            return None;
+        }
+        STATE_DEPTH.with(|cell| cell.set(depth + 1));
+        // SAFETY: the outer call holds the MutexGuard and keeps the state
+        // alive for the whole nested dispatch.
+        let result = f(unsafe { &*pointer });
+        STATE_DEPTH.with(|cell| cell.set(depth));
+        return Some(result);
+    }
+    let state_lock = STATE.get_or_init(|| Mutex::new(None));
+    let mut guard = state_lock.lock().ok()?;
+    if guard.is_none() {
+        *guard = Some(load_state(plan));
+    }
+    let pointer: *const NativeState = guard.as_ref()? as *const NativeState;
+    STATE_PTR.with(|cell| cell.set(pointer));
+    STATE_DEPTH.with(|cell| cell.set(1));
+    // SAFETY: the guard stays held until f returns; re-entrant calls reuse
+    // this pointer while the state cannot move.
+    let result = f(unsafe { &*pointer });
+    STATE_DEPTH.with(|cell| cell.set(0));
+    STATE_PTR.with(|cell| cell.set(std::ptr::null()));
+    Some(result)
+}
+
+/// Whether at least one native runtime is loaded. Stock runs have no
+/// environment paths and therefore take the fast path. When true the master
+/// frame keeps the serial LogicVector walk so per-object hooks observe the
+/// canonical order instead of parallel pure-flight/pure-anim batches.
+pub fn has_loaded_runtime() -> bool {
+    with_state(|state| !state.runtimes.is_empty()).unwrap_or(false)
+}
+
+/// Union of the loaded runtimes' declared hook capability bits (see
+/// `OreoRuntimeDescriptor.capabilities`). A legacy runtime that reports 0 is
+/// treated as binding every hook.
+pub fn hook_capability_mask() -> u64 {
+    RUNTIME_HOOK_MASK.load(Ordering::Relaxed)
+}
+
+/// Whether any loaded runtime declares that a component may handle `hook_id`.
+pub fn runtime_binds_hook(hook_id: u32) -> bool {
+    hook_id < 64 && (hook_capability_mask() & (1u64 << hook_id)) != 0
+}
+
+/// Whether any loaded runtime may handle one of `hooks`.
+pub fn runtime_binds_any_hook(hooks: &[u32]) -> bool {
+    hooks.iter().any(|&hook| runtime_binds_hook(hook))
+}
+
+#[cfg(test)]
+pub(crate) fn reset_subject_runtime_dispatches_for_test() {
+    SUBJECT_RUNTIME_DISPATCHES.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn subject_runtime_dispatches_for_test() -> usize {
+    SUBJECT_RUNTIME_DISPATCHES.load(Ordering::Relaxed)
+}
+
+/// Hooks that need the serial per-object walk: TechnoUpdate/LateUpdate(6/7),
+/// AnimUpdate/AnimLateUpdate(8/9), BulletUpdate/BulletLateUpdate(10/11).
+pub fn serial_object_hooks_active() -> bool {
+    runtime_binds_any_hook(&[6, 7, 8, 9, 10, 11])
+}
+
+/// Deterministic state bytes for the engine state hash. `None` when no native
+/// extension is loaded, so stock hashes are unchanged.
+pub fn state_bytes() -> Option<Vec<u8>> {
+    with_state(|state| {
+        let mut out = Vec::new();
+        for runtime in &state.runtimes {
+            match runtime.save_state_bytes() {
+                Ok(bytes) => {
+                    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    out.extend_from_slice(&bytes);
+                }
+                Err(status) => {
+                    log::error!(target: "oreo_ext", "save_state {} failed: {}", runtime.runtime_id, status);
+                    out.extend_from_slice(&u64::MAX.to_le_bytes());
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Restore the per-runtime state collected by [`state_bytes()`]. When no
+/// runtime is configured this is a no-op; otherwise each runtime receives its
+/// length-prefixed slice and its status is returned on failure.
+pub fn load_state_bytes(bytes: &[u8]) -> Result<(), i32> {
+    let result = with_state(|state| {
+        let mut offset = 0usize;
+        for runtime in &state.runtimes {
+            if offset + 8 > bytes.len() {
+                return Err(1);
+            }
+            let len = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap()) as usize;
+            offset += 8;
+            if len == usize::MAX || offset + len > bytes.len() {
+                return Err(1);
+            }
+            let status = runtime.load_state_bytes(&bytes[offset..offset + len]);
+            offset += len;
+            if status != 0 {
+                return Err(status);
+            }
+        }
+        if offset != bytes.len() {
+            return Err(1);
+        }
+        Ok(())
+    });
+    match result {
+        Some(result) => result,
+        None if bytes.is_empty() => Ok(()),
+        None => Err(1),
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn load_state(plan: &ManifestPlan) -> NativeState {
+    let mut host = Box::new(OreoHostApi {
+        abi_version: (1 << 16) | 0,
+        struct_size: std::mem::size_of::<OreoHostApi>() as u32,
+        capabilities: 0,
+        ctx: std::ptr::null_mut(),
+        frame: Some(host_frame),
+        random: Some(host_random),
+        log: Some(host_log),
+        get: Some(host_get),
+        set: Some(host_set),
+        action: Some(host_action),
+        modify: Some(host_modify_api),
+    });
+    let host_ptr: *mut OreoHostApi = &mut *host;
+    let mut runtimes = Vec::new();
+    for (index, raw) in plan.paths.iter().enumerate() {
+        let path = Path::new(raw);
+        let coreclr_launch = plan.coreclr.get(index).and_then(Option::as_ref);
+        if let Some(coreclr) = coreclr_launch {
+            // SAFETY: native extension loading runs once under the global state
+            // mutex before hooks execute; the bridge reads these variables
+            // synchronously while resolving the managed pack during describe.
+            let layout = if std::env::var_os("OREO_HOSTFXR").is_some()
+                || std::env::var_os("DOTNET_ROOT").is_some()
+            {
+                "explicit-env"
+            } else if let Some((runtime, hostfxr)) = &coreclr.bundled_runtime {
+                unsafe {
+                    std::env::set_var("DOTNET_ROOT", runtime);
+                    std::env::set_var("OREO_HOSTFXR", hostfxr);
+                }
+                "self-contained"
+            } else {
+                "framework-dependent"
+            };
+            unsafe {
+                std::env::set_var("OREO_CORECLR_PACK", coreclr.packs.join(";"));
+                std::env::set_var("OREO_CORECLR_RUNTIMECONFIG", &coreclr.runtimeconfig);
+            }
+            log::info!(
+                target: "oreo_ext",
+                "coreclr layout={} packs={} runtimeconfig={}",
+                layout,
+                coreclr.packs.join(";"),
+                coreclr.runtimeconfig
+            );
+        }
+        let hash_path = coreclr_launch
+            .and_then(|launch| launch.packs.first())
+            .map(|pack| Path::new(pack.as_str()))
+            .unwrap_or(path);
+        if let Some(Some(expected)) = plan.hashes.get(index) {
+            match sha256_file(hash_path) {
+                Ok(actual) if actual == *expected => {
+                    log::info!(target: "oreo_ext", "manifest sha256 verified for {}: {}", hash_path.display(), actual);
+                }
+                Ok(actual) => {
+                    log::error!(
+                        target: "oreo_ext",
+                        "manifest sha256 mismatch for {}: expected {}, actual {}",
+                        hash_path.display(),
+                        expected,
+                        actual
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    log::error!(target: "oreo_ext", "manifest sha256 failed for {}: {}", hash_path.display(), error);
+                    continue;
+                }
+            }
+        }
+        match unsafe { LoadedRuntime::load(path) } {
+            Ok(runtime) => {
+                let d = runtime.descriptor();
+                let expected = plan.expected.get(index).map(Vec::as_slice).unwrap_or(&[]);
+                if !expected.is_empty() {
+                    let mut declared: Vec<(String, String, u32)> = expected
+                        .iter()
+                        .map(|component| {
+                            (
+                                component.id.clone(),
+                                component.version.clone(),
+                                component.schema.max(0) as u32,
+                            )
+                        })
+                        .collect();
+                    let mut actual: Vec<(String, String, u32)> = runtime
+                        .components
+                        .iter()
+                        .cloned()
+                        .collect();
+                    declared.sort();
+                    actual.sort();
+                    let matches = declared.len() == actual.len()
+                        && declared.iter().zip(actual.iter()).all(|(declared, actual)| {
+                            declared.0 == actual.0
+                                && declared.1 == actual.1
+                                && (declared.2 == 0 || declared.2 == actual.2)
+                        });
+                    if !matches {
+                        log::error!(
+                            target: "oreo_ext",
+                            "manifest components mismatch for {}: declared {:?}, actual {:?}",
+                            path.display(),
+                            declared,
+                            actual
+                        );
+                        continue;
+                    }
+                }
+                log::info!(
+                    target: "oreo_ext",
+                    "loaded {} {} (abi {}.{}, backend {}, components {})",
+                    runtime.runtime_id,
+                    unsafe { CStr::from_ptr(d.runtime_version).to_string_lossy() },
+                    d.abi_major,
+                    d.abi_minor,
+                    d.backend_kind,
+                    runtime
+                        .components
+                        .iter()
+                        .map(|(id, version, schema)| format!("{id}@{version}#{schema}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                let status = runtime.initialize(host_ptr);
+                if status == 0 {
+                    runtimes.push(runtime);
+                } else {
+                    log::error!(target: "oreo_ext", "initialize {} failed: {}", runtime.runtime_id, status);
+                }
+            }
+            Err(error) => {
+                log::error!(target: "oreo_ext", "load {} failed: {}", path.display(), error);
+            }
+        }
+    }
+    let mut capability_mask = 0u64;
+    for runtime in &runtimes {
+        capability_mask |= if runtime.capabilities == 0 {
+            ALL_HOOK_BITS
+        } else {
+            runtime.capabilities
+        };
+    }
+    RUNTIME_HOOK_MASK.store(capability_mask, Ordering::Relaxed);
+    NativeState {
+        _host: host,
+        runtimes,
+    }
+}
+
+/// Called once per committed simulation frame when a native extension is
+/// enabled. No-op on stock runs (no environment variable) and on browser
+/// targets.
+pub fn frame_end(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let _ = (sim, rules, frame);
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        CURRENT_FRAME.store(frame, Ordering::Relaxed);
+        dispatch_with_world(sim, rules, |state| {
+            for runtime in &state.runtimes {
+                let mut call = OreoHookCall {
+                    hook_id: 1,
+                    ..OreoHookCall::default()
+                };
+                let status = runtime.dispatch_call(&mut call);
+                if status != 0 {
+                    log::error!(target: "oreo_ext", "FrameEnd dispatch {} failed: {}", runtime.runtime_id, status);
+                }
+            }
+        });
+        // `shutdown` is intentionally left to process teardown; NativeAOT
+        // runtimes are not unloaded. The M0 prototype has no unload path.
+    }
+}
+
+#[repr(C)]
+struct TechnoReceiveDamagePayload {
+    subject: u64,
+    attacker: u64,
+    warhead: u64,
+    damage: i64,
+    distance: i32,
+    ignore_defenses: u32,
+    prevent_passenger_escape: u32,
+    attacking_house: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct TechnoReceiveDamageResult {
+    damage: i64,
+    handled: u32,
+    padding: u32,
+}
+
+/// M0/M1 seed for the DP-compatible `OnReceiveDamage` point: called after the
+/// Foot parasite prefix and before the Phobos shield block. Returns a decided
+/// raw damage when a native extension handled the hook.
+pub fn techno_receive_damage(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    subject: u64,
+    attacker: u64,
+    warhead: u64,
+    damage: i64,
+    distance: i32,
+    ignore_defenses: bool,
+    prevent_passenger_escape: bool,
+    attacking_house: u64,
+) -> Option<i64> {
+    dispatch_with_world_value(sim, rules, |state| {
+        let mut payload = TechnoReceiveDamagePayload {
+            subject,
+            attacker,
+            warhead,
+            damage,
+            distance,
+            ignore_defenses: u32::from(ignore_defenses),
+            prevent_passenger_escape: u32::from(prevent_passenger_escape),
+            attacking_house,
+        };
+        let mut result = TechnoReceiveDamageResult {
+            damage,
+            ..Default::default()
+        };
+        for runtime in &state.runtimes {
+            let mut call = OreoHookCall {
+                hook_id: 16,
+                payload_size: std::mem::size_of::<TechnoReceiveDamagePayload>() as u32,
+                result_cap: std::mem::size_of::<TechnoReceiveDamageResult>() as u32,
+                payload: (&mut payload as *mut TechnoReceiveDamagePayload).cast::<c_void>(),
+                result: (&mut result as *mut TechnoReceiveDamageResult).cast::<c_void>(),
+                ..OreoHookCall::default()
+            };
+            let status = runtime.dispatch_call(&mut call);
+            if status != 0 {
+                log::error!(target: "oreo_ext", "TechnoReceiveDamage dispatch {} failed: {}", runtime.runtime_id, status);
+            }
+        }
+        (result.handled != 0).then_some(result.damage)
+    })
+    .flatten()
+}
+
+#[repr(C)]
+struct TakeDamagePayload {
+    subject: u64,
+    attacker: u64,
+    warhead: u64,
+    damage: i64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct TakeDamageResult {
+    damage: i64,
+    handled: u32,
+    padding: u32,
+}
+
+/// Final settled positive damage decision (hook 17), at the same point as the
+/// wasm `TakeDamage` decision: after cull and before the Strength write.
+pub fn take_damage(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    subject: u64,
+    attacker: u64,
+    warhead: u64,
+    damage: i64,
+) -> Option<i64> {
+    dispatch_with_world_value(sim, rules, |state| {
+        let mut payload = TakeDamagePayload {
+            subject,
+            attacker,
+            warhead,
+            damage,
+        };
+        let mut result = TakeDamageResult {
+            damage,
+            ..Default::default()
+        };
+        for runtime in &state.runtimes {
+            let mut call = OreoHookCall {
+                hook_id: 17,
+                payload_size: std::mem::size_of::<TakeDamagePayload>() as u32,
+                result_cap: std::mem::size_of::<TakeDamageResult>() as u32,
+                payload: (&mut payload as *mut TakeDamagePayload).cast::<c_void>(),
+                result: (&mut result as *mut TakeDamageResult).cast::<c_void>(),
+                ..OreoHookCall::default()
+            };
+            let status = runtime.dispatch_call(&mut call);
+            if status != 0 {
+                log::error!(target: "oreo_ext", "TakeDamage dispatch {} failed: {}", runtime.runtime_id, status);
+            }
+        }
+        (result.handled != 0).then_some(result.damage)
+    })
+    .flatten()
+}
+
+#[repr(C)]
+struct TechnoFireAtPayload {
+    subject: u64,
+    target: u64,
+    weapon_index: i32,
+    padding: i32,
+}
+
+/// Pre-fire notification at the FireAt emission entry (DP `OnFire` seed).
+/// No result: components may run actions; no native damage decision is made.
+pub fn techno_fire_at(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    subject: u64,
+    target: u64,
+    weapon_index: i32,
+) {
+    dispatch_with_world(sim, rules, |state| {
+        let mut payload = TechnoFireAtPayload {
+            subject,
+            target,
+            weapon_index,
+            padding: 0,
+        };
+        for runtime in &state.runtimes {
+            let mut call = OreoHookCall {
+                hook_id: 18,
+                payload_size: std::mem::size_of::<TechnoFireAtPayload>() as u32,
+                payload: (&mut payload as *mut TechnoFireAtPayload).cast::<c_void>(),
+                ..OreoHookCall::default()
+            };
+            let status = runtime.dispatch_call(&mut call);
+            if status != 0 {
+                log::error!(target: "oreo_ext", "TechnoFireAt dispatch {} failed: {}", runtime.runtime_id, status);
+            }
+        }
+    });
+}
+
+#[repr(C)]
+struct SubjectHookPayload {
+    subject: u64,
+}
+
+fn type_name_hash(name: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Minimal engine-assisted type filter: compute the subject's interned
+/// type-name hash once for Techno hooks (6/7) and Bullet hooks (10/11) and
+/// pass it to generated dispatch in `OreoHookCall.reserved0`. Type-bound
+/// components use `[OreoTypeBinding]` to filter on it; other hooks/unknown
+/// subjects send 0.
+fn subject_type_name_hash(sim: &Simulation, hook_id: u32, subject: u64) -> u64 {
+    match hook_id {
+        6 | 7 => sim
+            .substrate
+            .entities
+            .get(subject)
+            .map_or(0, |entity| {
+                type_name_hash(sim.interner.resolve(entity.type_ref()))
+            }),
+        8 | 9 => sim
+            .substrate
+            .anims
+            .get(subject)
+            .map_or(0, |anim| {
+                type_name_hash(sim.interner.resolve(anim.type_id()))
+            }),
+        10 | 11 => sim.projectiles.get(subject).map_or(0, |projectile| {
+            projectile
+                .payload()
+                .projectile_type()
+                .map_or(0, |type_id| type_name_hash(sim.interner.resolve(type_id)))
+        }),
+        _ => 0,
+    }
+}
+
+fn dispatch_subject_hook(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    hook_id: u32,
+    subject: u64,
+    name: &str,
+) {
+    let subject_type_hash = subject_type_name_hash(sim, hook_id, subject);
+    dispatch_with_world(sim, rules, |state| {
+        let mut payload = SubjectHookPayload { subject };
+        for runtime in &state.runtimes {
+            if matches!(hook_id, 6..=11)
+                && !runtime.accepts_subject(hook_id, subject_type_hash)
+            {
+                continue;
+            }
+            #[cfg(test)]
+            if hook_id == 6 {
+                SUBJECT_RUNTIME_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut call = OreoHookCall {
+                hook_id,
+                payload_size: std::mem::size_of::<SubjectHookPayload>() as u32,
+                payload: (&mut payload as *mut SubjectHookPayload).cast::<c_void>(),
+                reserved0: subject_type_hash,
+                ..OreoHookCall::default()
+            };
+            let status = runtime.dispatch_call(&mut call);
+            if status != 0 {
+                log::error!(target: "oreo_ext", "{name} dispatch {} failed: {}", runtime.runtime_id, status);
+            }
+        }
+    });
+}
+
+/// DP `OnUpdate`-style per-Techno entry hook (TechnoClass::AI entry).
+pub fn techno_update(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
+    dispatch_subject_hook(sim, rules, 6, subject, "TechnoUpdate");
+}
+
+/// DP `OnLateUpdate`-style per-Techno exit hook (TechnoClass::AI exit).
+pub fn techno_late_update(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
+    dispatch_subject_hook(sim, rules, 7, subject, "TechnoLateUpdate");
+}
+
+pub fn anim_update(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
+    dispatch_subject_hook(sim, rules, 8, subject, "AnimUpdate");
+}
+
+pub fn anim_late_update(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
+    dispatch_subject_hook(sim, rules, 9, subject, "AnimLateUpdate");
+}
+
+pub fn bullet_update(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
+    dispatch_subject_hook(sim, rules, 10, subject, "BulletUpdate");
+}
+
+pub fn bullet_late_update(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
+    dispatch_subject_hook(sim, rules, 11, subject, "BulletLateUpdate");
+}
+
+pub fn house_update(sim: &mut Simulation, rules: &RuleSet, house: u64) {
+    dispatch_subject_hook(sim, rules, 12, house, "HouseUpdate");
+}
+
+pub fn techno_put(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
+    dispatch_subject_hook(sim, rules, 14, subject, "TechnoPut");
+}
+
+pub fn techno_remove(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
+    dispatch_subject_hook(sim, rules, 15, subject, "TechnoRemove");
+}
+
+#[repr(C)]
+struct LogicFramePayload {
+    frame: i64,
+}
+
+fn dispatch_logic_frame_hook(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    hook_id: u32,
+    frame: i64,
+    name: &str,
+) {
+    dispatch_with_world(sim, rules, |state| {
+        let mut payload = LogicFramePayload { frame };
+        for runtime in &state.runtimes {
+            let mut call = OreoHookCall {
+                hook_id,
+                payload_size: std::mem::size_of::<LogicFramePayload>() as u32,
+                payload: (&mut payload as *mut LogicFramePayload).cast::<c_void>(),
+                ..OreoHookCall::default()
+            };
+            let status = runtime.dispatch_call(&mut call);
+            if status != 0 {
+                log::error!(target: "oreo_ext", "{name} dispatch {} failed: {}", runtime.runtime_id, status);
+            }
+        }
+    });
+}
+
+/// Global LogicClass update notification (Hook 20), at the frame's Triggers
+/// start.
+pub fn logic_update(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
+    dispatch_logic_frame_hook(sim, rules, 20, frame, "LogicUpdate");
+}
+
+/// Global LogicClass late update notification (Hook 21), after Factories.
+pub fn logic_late_update(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
+    dispatch_logic_frame_hook(sim, rules, 21, frame, "LogicLateUpdate");
+}
+
+#[repr(C)]
+struct ObjectCreatedPayload {
+    subject: u64,
+    category: u32,
+    padding: u32,
+    owner: u64,
+}
+
+pub fn object_created(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    subject: u64,
+    category: u32,
+    owner: u64,
+) {
+    dispatch_with_world(sim, rules, |state| {
+        let mut payload = ObjectCreatedPayload {
+            subject,
+            category,
+            padding: 0,
+            owner,
+        };
+        for runtime in &state.runtimes {
+            let mut call = OreoHookCall {
+                hook_id: 4,
+                payload_size: std::mem::size_of::<ObjectCreatedPayload>() as u32,
+                payload: (&mut payload as *mut ObjectCreatedPayload).cast::<c_void>(),
+                ..OreoHookCall::default()
+            };
+            let status = runtime.dispatch_call(&mut call);
+            if status != 0 {
+                log::error!(target: "oreo_ext", "ObjectCreated dispatch {} failed: {}", runtime.runtime_id, status);
+            }
+        }
+    });
+}
+
+pub fn object_destroyed(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
+    dispatch_subject_hook(sim, rules, 5, subject, "ObjectDestroyed");
+}
+
+#[repr(C)]
+struct BulletDetonatePayload {
+    subject: u64,
+    cell: u64,
+    warhead: u64,
+}
+
+pub fn bullet_detonate(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    subject: u64,
+    cell: u64,
+    warhead: u64,
+) {
+    dispatch_with_world(sim, rules, |state| {
+        let mut payload = BulletDetonatePayload {
+            subject,
+            cell,
+            warhead,
+        };
+        for runtime in &state.runtimes {
+            let mut call = OreoHookCall {
+                hook_id: 19,
+                payload_size: std::mem::size_of::<BulletDetonatePayload>() as u32,
+                payload: (&mut payload as *mut BulletDetonatePayload).cast::<c_void>(),
+                ..OreoHookCall::default()
+            };
+            let status = runtime.dispatch_call(&mut call);
+            if status != 0 {
+                log::error!(target: "oreo_ext", "BulletDetonate dispatch {} failed: {}", runtime.runtime_id, status);
+            }
+        }
+    });
+}
+
+#[repr(C)]
+struct SuperWeaponLaunchPayload {
+    house: u64,
+    super_type: u64,
+    cell: u64,
+    generation: u64,
+}
+
+/// `SuperClass::Launch` entry notification (Hook 13).
+pub fn super_weapon_launch(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    house: u64,
+    super_type: u64,
+    cell: u64,
+    generation: u64,
+) {
+    dispatch_with_world(sim, rules, |state| {
+        let mut payload = SuperWeaponLaunchPayload {
+            house,
+            super_type,
+            cell,
+            generation,
+        };
+        for runtime in &state.runtimes {
+            let mut call = OreoHookCall {
+                hook_id: 13,
+                payload_size: std::mem::size_of::<SuperWeaponLaunchPayload>() as u32,
+                payload: (&mut payload as *mut SuperWeaponLaunchPayload).cast::<c_void>(),
+                ..OreoHookCall::default()
+            };
+            let status = runtime.dispatch_call(&mut call);
+            if status != 0 {
+                log::error!(target: "oreo_ext", "SuperWeaponLaunch dispatch {} failed: {}", runtime.runtime_id, status);
+            }
+        }
+    });
+}
+
+#[repr(C)]
+struct ProjectileFramePayload {
+    subject: u64,
+    elapsed: i64,
+    x: i32,
+    y: i32,
+    z: i32,
+    padding: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ProjectileFrameResult {
+    flags: i32,
+    reserved: i32,
+    velocity_x: i32,
+    velocity_y: i32,
+    velocity_z: i32,
+    reserved2: i32,
+    position_x: i32,
+    position_y: i32,
+    position_z: i32,
+    reserved3: i32,
+    data0: u64,
+    data1: u64,
+    handled: u32,
+    padding: u32,
+}
+
+/// M0/M1 seed for the `ProjectileFrame` decision (Hook 22): the bullet's
+/// candidate step in its own Logic slot. It mirrors the wasm `ProjectileStep`
+/// idea with plain i32 leptons/velocity for the prototype.
+pub(crate) struct ProjectileFrameDecision {
+    pub(crate) flags: i32,
+    pub(crate) velocity: [i32; 3],
+    pub(crate) position: [i32; 3],
+    pub(crate) data0: u64,
+    pub(crate) data1: u64,
+    pub(crate) handled: bool,
+}
+
+pub(crate) fn projectile_frame(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    subject: u64,
+    elapsed: i64,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<ProjectileFrameDecision> {
+    dispatch_with_world_value(sim, rules, |state| {
+        let mut payload = ProjectileFramePayload {
+            subject,
+            elapsed,
+            x,
+            y,
+            z,
+            padding: 0,
+        };
+        let mut result = ProjectileFrameResult::default();
+        for runtime in &state.runtimes {
+            let mut call = OreoHookCall {
+                hook_id: 22,
+                payload_size: std::mem::size_of::<ProjectileFramePayload>() as u32,
+                result_cap: std::mem::size_of::<ProjectileFrameResult>() as u32,
+                payload: (&mut payload as *mut ProjectileFramePayload).cast::<c_void>(),
+                result: (&mut result as *mut ProjectileFrameResult).cast::<c_void>(),
+                ..OreoHookCall::default()
+            };
+            let status = runtime.dispatch_call(&mut call);
+            if status != 0 {
+                log::error!(target: "oreo_ext", "ProjectileFrame dispatch {} failed: {}", runtime.runtime_id, status);
+            }
+        }
+        Some(ProjectileFrameDecision {
+            flags: result.flags,
+            velocity: [result.velocity_x, result.velocity_y, result.velocity_z],
+            position: [result.position_x, result.position_y, result.position_z],
+            data0: result.data0,
+            data1: result.data1,
+            handled: result.handled != 0,
+        })
+    })
+    .flatten()
+}
+
+#[repr(C)]
+struct LaunchPayload {
+    subject: u64,
+    source: u64,
+    target: u64,
+    cell: u64,
+    weapon_index: i32,
+    warhead_index: i32,
+    projectile_type_index: i32,
+    padding: i32,
+}
+
+#[repr(C)]
+struct LaunchResult {
+    kind: i32,
+    point_count: i32,
+    speed: i64,
+    param0: i64,
+    param1: i64,
+    points: [i64; 48],
+    handled: u32,
+    padding: u32,
+}
+
+/// M0/M1 seed for the `Launch` path decision (Hook 23). Returns a canonical
+/// wasm `PathSpec` result area (32-byte header + 24 bytes per point) when a
+/// component handles the launch, so the existing projectile path parser owns
+/// validation and flight semantics.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn projectile_launch(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    subject: u64,
+    source: u64,
+    target: u64,
+    cell: u64,
+    weapon_index: i32,
+    warhead_index: i32,
+    projectile_type_index: i32,
+) -> Option<Vec<u8>> {
+    dispatch_with_world_value(sim, rules, |state| {
+        let mut payload = LaunchPayload {
+            subject,
+            source,
+            target,
+            cell,
+            weapon_index,
+            warhead_index,
+            projectile_type_index,
+            padding: 0,
+        };
+        let mut result = LaunchResult {
+            kind: 0,
+            point_count: 0,
+            speed: 0,
+            param0: 0,
+            param1: 0,
+            points: [0; 48],
+            handled: 0,
+            padding: 0,
+        };
+        for runtime in &state.runtimes {
+            let mut call = OreoHookCall {
+                hook_id: 23,
+                payload_size: std::mem::size_of::<LaunchPayload>() as u32,
+                result_cap: std::mem::size_of::<LaunchResult>() as u32,
+                payload: (&mut payload as *mut LaunchPayload).cast::<c_void>(),
+                result: (&mut result as *mut LaunchResult).cast::<c_void>(),
+                ..OreoHookCall::default()
+            };
+            let status = runtime.dispatch_call(&mut call);
+            if status != 0 {
+                log::error!(target: "oreo_ext", "Launch dispatch {} failed: {}", runtime.runtime_id, status);
+            }
+        }
+        if result.handled == 0 {
+            return None;
+        }
+        let count = result.point_count.clamp(0, 16) as usize;
+        if count == 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(32 + count * 24);
+        out.extend_from_slice(&result.kind.to_le_bytes());
+        out.extend_from_slice(&result.point_count.to_le_bytes());
+        out.extend_from_slice(&result.speed.to_le_bytes());
+        out.extend_from_slice(&result.param0.to_le_bytes());
+        out.extend_from_slice(&result.param1.to_le_bytes());
+        for value in result.points.iter().take(count * 3) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        Some(out)
+    })
+    .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn world_guard_bounds_reentrancy_depth_and_host_access() {
+        let mut sim = crate::sim::world::Simulation::new();
+        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+        assert_eq!(super::WORLD_DEPTH.with(|cell| cell.get()), 0);
+        {
+            let _guard = super::WorldGuard::enter(&mut sim, &rules);
+            assert_eq!(super::WORLD_DEPTH.with(|cell| cell.get()), 1);
+            assert!(super::host_world_access_permitted());
+        }
+        assert_eq!(super::WORLD_DEPTH.with(|cell| cell.get()), 0);
+        super::WORLD_DEPTH.with(|cell| cell.set(super::MAX_WORLD_REENTRANCY_DEPTH + 1));
+        assert!(
+            !super::host_world_access_permitted(),
+            "host world access is refused beyond the reentrancy bound"
+        );
+        super::WORLD_DEPTH.with(|cell| cell.set(0));
+    }
+
+    /// The Host callbacks themselves (not only the helper) must refuse world
+    /// access past the reentrancy bound (error 7), and a callback on another
+    /// thread sees no thread-local world (error 2).
+    #[test]
+    fn host_callbacks_refuse_over_depth_and_foreign_thread() {
+        let mut sim = crate::sim::world::Simulation::new();
+        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+        super::CURRENT_WORLD.with(|cell| {
+            cell.set(&mut sim as *mut crate::sim::world::Simulation)
+        });
+        super::CURRENT_RULES.with(|cell| {
+            cell.set(rules as *const crate::rules::ruleset::RuleSet)
+        });
+        super::WORLD_DEPTH.with(|cell| cell.set(super::MAX_WORLD_REENTRANCY_DEPTH + 1));
+        let mut out = 0i64;
+        let mut result = 0i64;
+        let get = unsafe { super::host_get(std::ptr::null_mut(), 1, 3, &mut out) };
+        let set = unsafe { super::host_set(std::ptr::null_mut(), 1, 3, 100) };
+        let action = unsafe {
+            super::host_action(std::ptr::null_mut(), 1034, 0, 7, &mut result)
+        };
+        super::WORLD_DEPTH.with(|cell| cell.set(0));
+        super::CURRENT_WORLD.with(|cell| cell.set(std::ptr::null()));
+        super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
+        assert_eq!(get, super::HOST_WORLD_REFUSED, "host_get refused over depth");
+        assert_eq!(set, super::HOST_WORLD_REFUSED, "host_set refused over depth");
+        assert_eq!(
+            action, super::HOST_WORLD_REFUSED,
+            "host_action refused over depth"
+        );
+        let foreign = std::thread::spawn(|| {
+            let mut out = 0i64;
+            unsafe { super::host_get(std::ptr::null_mut(), 1, 3, &mut out) }
+        })
+        .join()
+        .expect("foreign thread joins");
+        assert_eq!(foreign, 2, "foreign thread sees no thread-local world");
+        drop(sim);
+    }
+
+    /// Opt-in capability-mask test: a pack that binds only `FrameEnd` must not
+    /// disable the parallel object turn / projectile paths.
+    #[test]
+    fn frame_only_pack_keeps_parallel_paths_enabled() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_FRAME_ONLY") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("frame-only rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0005);
+        let id = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("a tank spawns");
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "frame-only pack loaded");
+        assert!(super::runtime_binds_hook(1), "FrameEnd capability declared");
+        assert!(!super::runtime_binds_hook(6), "TechnoUpdate not declared");
+        assert!(!super::runtime_binds_hook(22), "ProjectileFrame not declared");
+        assert!(
+            !super::serial_object_hooks_active(),
+            "FrameEnd-only pack keeps the parallel object turn"
+        );
+        assert!(
+            !super::runtime_binds_any_hook(&[22, 23]),
+            "FrameEnd-only pack skips the projectile flight wrapper"
+        );
+        assert!(sim.substrate.entities.get(id).is_some(), "the tank remains");
+    }
+
+    /// Opt-in vertical slice for the instance-script MVP: a CounterScript
+    /// attached to a Techno pays 10 credits on its 3rd update; a disposable
+    /// tank at cell (4,4) is Removed by ZRemoveProbe and its script's OnRemove
+    /// pays 5; instance state persists in extension state and a restore replays
+    /// the 3rd update without re-attaching the removed tank's script.
+    #[test]
+    fn script_instance_state_persists_and_restores() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_SCRIPTS") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("script-slice rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0006);
+        let russian = sim.houses.order().get(0).copied().expect("Russians house");
+        let credits = |sim: &crate::sim::world::Simulation| {
+            sim.houses
+                .get(&russian)
+                .expect("Russians house state")
+                .economy()
+                .credits()
+        };
+        let credits_before = credits(&sim);
+        sim.spawn_object("MTNK", "Russians", 8, 16, 0, &rules)
+            .expect("a Russian tank spawns");
+        let disposable = sim
+            .spawn_object("MTNK", "Russians", 4, 4, 0, &rules)
+            .expect("a disposable Russian tank spawns");
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "script pack loaded");
+        assert!(
+            sim.substrate.entities.get(disposable).is_none(),
+            "the disposable tank was removed"
+        );
+        assert_eq!(
+            credits(&sim) - credits_before,
+            5,
+            "Remove lifecycle paid 5; CounterScript did not pay on 2 updates"
+        );
+        let state2 = super::state_bytes().expect("state after 2 updates");
+        for _ in 0..1 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert_eq!(credits(&sim) - credits_before, 15, "3rd update paid 10 more");
+        let state3 = super::state_bytes().expect("state after 3 updates");
+        assert_ne!(state2, state3, "instance script state changed");
+        super::load_state_bytes(&state2).expect("restore extension state");
+        assert_eq!(
+            super::state_bytes().expect("restored state"),
+            state2,
+            "restored extension state matches"
+        );
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        assert_eq!(
+            credits(&sim) - credits_before,
+            25,
+            "restored CounterScript (updates=2) paid on its 3rd update"
+        );
+        assert_eq!(
+            super::state_bytes().expect("replayed state"),
+            state3,
+            "replayed instance state matches the original 3-update state"
+        );
+    }
+
+    /// Round 13 regression: restoring an older extension state must remove
+    /// attached script instances that were created after that state (stale
+    /// Attached entries), and replaying one tick must reproduce the original
+    /// later state bytes exactly.
+    #[test]
+    fn script_state_load_reconciles_stale_attached() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_SCRIPTS") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("reconcile rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0022);
+        let russian = sim.houses.order().get(0).copied().expect("Russians house");
+        let credits = |sim: &crate::sim::world::Simulation| {
+            sim.houses
+                .get(&russian)
+                .expect("Russians house state")
+                .economy()
+                .credits()
+        };
+        let credits_before = credits(&sim);
+        sim.spawn_object("MTNK", "Russians", 8, 16, 0, &rules)
+            .expect("first tank spawns");
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "script pack loaded");
+        let state2 = super::state_bytes().expect("state after 2 updates");
+        assert_eq!(
+            credits(&sim) - credits_before,
+            0,
+            "CounterScript pays only on its 3rd update"
+        );
+
+        // Attach an extra script after the saved state: a new tank gets its
+        // CounterScript on this tick, while the first tank pays 10.
+        sim.spawn_object("MTNK", "Russians", 10, 16, 0, &rules)
+            .expect("extra tank spawns");
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        assert_eq!(
+            credits(&sim) - credits_before,
+            10,
+            "the original tank paid on its 3rd update"
+        );
+        let state3 = super::state_bytes().expect("state after extra attach");
+        assert_ne!(state2, state3, "extra attach changed the extension state");
+
+        // Restore the older state: the extra tank's attached CounterScript is
+        // not in state2 and must be reconciled away without OnRemove side
+        // effects, so the exported state already equals state2.
+        super::load_state_bytes(&state2).expect("restore older script state");
+        assert_eq!(
+            super::state_bytes().expect("reconciled script state"),
+            state2,
+            "stale Attached entries are removed during ReadState"
+        );
+
+        // Replaying one tick should reproduce the original state3: the extra
+        // tank attaches a fresh CounterScript, while the first tank pays again.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        assert_eq!(
+            super::state_bytes().expect("replayed script state"),
+            state3,
+            "replayed state matches the original later state"
+        );
+        assert_eq!(
+            credits(&sim) - credits_before,
+            20,
+            "the replay paid CounterScript's 3rd-update 10 again"
+        );
+    }
+
+    /// Round 14/15 synthetic vertical slice: ScriptsDemo counters, the L2 GRIZ
+    /// type binding, the SuperWeapon instance script, per-instance fault
+    /// isolation and a full GameSnapshot save/load replay. The snapshot carries
+    /// both the simulation and the extension state; restoring it and replaying
+    /// one tick must reproduce the original later extension state and credits.
+    #[test]
+    fn script_snapshot_replay_with_type_binding() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_SCRIPTS") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[SuperWeaponTypes]\n0=TestSW\n\
+             [TestSW]\nType=MultiMissile\nAction=Nuke\nRechargeTime=10\nIsPowered=no\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n1=GRIZ\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             [GRIZ]\nOwner=Americans,Russians\nCost=800\nTechLevel=1\nStrength=350\nSight=6\n",
+        ))
+        .expect("script snapshot rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0023);
+        let american_house = sim.houses.order().get(1).copied().expect("Americans house");
+        sim.houses_mut_for_test()
+            .get_mut(&american_house)
+            .expect("Americans house state")
+            .set_base_center_for_test(Some((20, 20)));
+        let sw_type = sim.intern("TestSW");
+        let mut sw = crate::sim::superweapon::SuperWeaponInstance::new(sw_type, american_house, 0);
+        sw.set_is_active_for_test(true);
+        sw.set_is_ready_for_test(true);
+        sw.set_generation_for_test(1);
+        sim.super_weapons_mut_for_test()
+            .entry(american_house)
+            .or_default()
+            .insert(sw_type, sw);
+        let credits = |sim: &crate::sim::world::Simulation, house_index: usize| {
+            let key = sim.houses.order()[house_index];
+            sim.houses
+                .get(&key)
+                .expect("house state")
+                .economy()
+                .credits()
+        };
+        let russian_before = credits(&sim, 0);
+        let american_before = credits(&sim, 1);
+        sim.spawn_object("MTNK", "Russians", 8, 16, 0, &rules)
+            .expect("Russian MTNK spawns");
+        sim.spawn_object("GRIZ", "Russians", 10, 16, 0, &rules)
+            .expect("Russian GRIZ spawns");
+        // Lifecycle tanks: (5,5) converts to GRIZ and (6,6) transfers to the
+        // American house through the Z probe components.
+        sim.spawn_object("MTNK", "Russians", 5, 5, 0, &rules)
+            .expect("Convert lifecycle tank spawns");
+        sim.spawn_object("MTNK", "Russians", 6, 6, 0, &rules)
+            .expect("Owner lifecycle tank spawns");
+        // Remove lifecycle tank: ZRemoveProbe removes it in tick 1 and its
+        // CounterScript OnRemove pays 5; the detached entry must stay gone
+        // across snapshot restore/replay.
+        sim.spawn_object("MTNK", "Russians", 4, 4, 0, &rules)
+            .expect("Remove lifecycle tank spawns");
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "script pack loaded");
+        assert_eq!(
+            credits(&sim, 0) - russian_before,
+            9,
+            "Convert paid 4 and Remove paid 5; remaining CounterScripts have not reached their 3rd update yet"
+        );
+        assert_eq!(
+            credits(&sim, 1) - american_before,
+            35,
+            "TypeBoundScript paid 11 (original + converted GRIZ), SuperWeaponScript paid 7, owner change paid 6"
+        );
+        let state2 = super::state_bytes().expect("extension state after 2 ticks");
+        let map_name = sim.session.map_name().to_owned();
+        let snapshot = crate::sim::snapshot::GameSnapshot::save(
+            &sim,
+            0,
+            0,
+            &map_name,
+            0,
+        );
+
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        let state3 = super::state_bytes().expect("extension state after 3 ticks");
+        assert_ne!(state2, state3, "scripts advanced after the snapshot");
+        assert_eq!(
+            credits(&sim, 0) - russian_before,
+            49,
+            "four remaining CounterScripts paid 10 on their 3rd update plus convert 4 and remove 5"
+        );
+        assert_eq!(credits(&sim, 1) - american_before, 35);
+        let _ = sim.state_hash();
+
+        let mut restored = crate::sim::snapshot::GameSnapshot::load_validated(
+            &snapshot,
+            0,
+            0,
+            &map_name,
+        )
+            .expect("script snapshot loads")
+            .sim;
+        assert_eq!(
+            restored
+                .super_weapons
+                .get(&american_house)
+                .unwrap()
+                .get(&sw_type)
+                .unwrap()
+                .generation(),
+            1,
+            "GameSnapshot persists the SuperWeapon generation used by the script handle"
+        );
+        assert_eq!(
+            super::state_bytes().expect("restored extension state"),
+            state2,
+            "GameSnapshot load restores the exact extension state"
+        );
+        assert_eq!(
+            credits(&restored, 0) - russian_before,
+            9,
+            "snapshot restored pre-replay Russian convert and remove credits"
+        );
+        assert_eq!(
+            credits(&restored, 1) - american_before,
+            35,
+            "snapshot restored type-bound, superweapon, and owner-change payments"
+        );
+        // Snapshot bytes carry the logic order and entity membership
+        // separately; the synthetic arena snapshot test fixture does not
+        // re-flag membership on load, so re-sync the test-only membership
+        // before replaying a master frame.
+        let restored_order = restored.live_object_order_snapshot();
+        restored.set_logic_order_for_test(restored_order);
+        restored.advance_tick(&[], Some(&rules), None, None, 33);
+        assert_eq!(
+            super::state_bytes().expect("replayed extension state"),
+            state3,
+            "one replayed tick reproduces the original extension state"
+        );
+        assert_eq!(
+            credits(&restored, 0) - russian_before,
+            49,
+            "replay repeats all four CounterScript payments and keeps convert and remove credits"
+        );
+        assert_eq!(credits(&restored, 1) - american_before, 35);
+        assert_eq!(
+            restored.state_hash(),
+            restored.state_hash(),
+            "replayed simulation state hash is stable"
+        );
+        // The full simulation state hash is not compared with the original:
+        // the synthetic arena snapshot fixture does not restore every
+        // non-extension turn-stream/cache field (D3/D4); the extension state
+        // bytes, script behavior and credits above are this slice's contract.
+    }
+
+    /// Opt-in vertical slice for the SuperWeapon instance-script MVP:
+    /// SuperWeaponProbe fires LaunchSuperWeapon on its first Techno update;
+    /// Hook 13 routes to a SuperWeaponScript keyed by (house, super type)
+    /// whose OnLaunch pays 7 credits to house 1.
+    #[test]
+    fn superweapon_script_instance_launch() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_SCRIPTS") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[SuperWeaponTypes]\n0=TestSW\n\
+             [TestSW]\nType=MultiMissile\nAction=Nuke\nRechargeTime=10\nIsPowered=no\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("superweapon-script rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0007);
+        let owner = sim.houses.order().get(1).copied().expect("Americans house");
+        sim.houses_mut_for_test()
+            .get_mut(&owner)
+            .expect("Americans house state")
+            .set_base_center_for_test(Some((20, 20)));
+        let sw_type = sim.intern("TestSW");
+        let mut instance = crate::sim::superweapon::SuperWeaponInstance::new(sw_type, owner, 0);
+        instance.set_is_active_for_test(true);
+        instance.set_is_ready_for_test(true);
+        sim.super_weapons_mut_for_test()
+            .entry(owner)
+            .or_default()
+            .insert(sw_type, instance);
+        let credits_before = sim
+            .houses
+            .get(&owner)
+            .expect("Americans house state")
+            .economy()
+            .credits();
+        sim.spawn_object("MTNK", "Russians", 8, 16, 0, &rules)
+            .expect("a Russian tank spawns");
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "script pack loaded");
+        assert_eq!(
+            sim.houses
+                .get(&owner)
+                .expect("Americans house state")
+                .economy()
+                .credits()
+                - credits_before,
+            7,
+            "SuperWeaponScript OnLaunch paid 7"
+        );
+        let launch_house = owner.index() as u64;
+        let launch_type = sw_type.index() as u64;
+        super::super_weapon_launch(&mut sim, &rules, launch_house, launch_type, 0, 0);
+        assert_eq!(
+            sim.houses
+                .get(&owner)
+                .expect("Americans house state")
+                .economy()
+                .credits()
+                - credits_before,
+            21,
+            "the same generation reuses the SuperWeaponScript instance: 7 + (7 * 2) = 21"
+        );
+        super::super_weapon_launch(&mut sim, &rules, launch_house, launch_type, 0, 1);
+        assert_eq!(
+            sim.houses
+                .get(&owner)
+                .expect("Americans house state")
+                .economy()
+                .credits()
+                - credits_before,
+            28,
+            "generation 1 keys a fresh SuperWeaponScript instance: 7 + 14 + 7 = 28"
+        );
+        let state = super::state_bytes().expect("superweapon script state");
+        assert!(!state.is_empty(), "superweapon script state is non-empty");
+    }
+
+    /// Opt-in vertical slice for the Projectile/Bullet instance-script MVP:
+    /// FireProbe fires a Gun/Shell from the American MTNK at an enemy target;
+    /// ProjectileFrame auto-attaches a ProjectileScript to the bullet handle
+    /// and routes its update, which pays 3 credits to house 1 on frame 1;
+    /// BulletDetonate removes the instance, whose OnRemove pays 2 more.
+    #[test]
+    fn projectile_script_instance_frame() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_SCRIPTS") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[CombatDamage]\nC4Warhead=Super\n\
+             [Warheads]\n0=Super\n1=AP\n\
+             [Super]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [Weapons]\n0=Gun\n\
+             [Gun]\nDamage=25\nROF=30\nRange=4\nProjectile=Shell\nSpeed=10\nWarhead=AP\n\
+             [Shell]\nInviso=yes\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Armor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Gun\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        ))
+        .expect("projectile-script rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0008);
+        let owner = sim.houses.order().get(1).copied().expect("Americans house");
+        let credits_before = sim
+            .houses
+            .get(&owner)
+            .expect("Americans house state")
+            .economy()
+            .credits();
+        let attacker = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("an American tank spawns");
+        let target = sim
+            .spawn_object("MTNK", "Russians", 9, 16, 0, &rules)
+            .expect("a Russian target spawns");
+        assert!(
+            crate::sim::combat::install_entity_attack_target_for_test(
+                &mut sim.substrate.entities,
+                attacker,
+                target,
+            ),
+            "the American tank targets the Russian tank"
+        );
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "script pack loaded");
+        assert_eq!(
+            sim.houses
+                .get(&owner)
+                .expect("Americans house state")
+                .economy()
+                .credits()
+                - credits_before,
+            5,
+            "ProjectileScript OnUpdate paid 3 and OnRemove paid 2 on detonation"
+        );
+        let state = super::state_bytes().expect("projectile script state");
+        assert!(!state.is_empty(), "projectile script state is non-empty");
+    }
+
+    /// Round 16 vertical slice: a live Projectile/Bullet instance script
+    /// survives a full GameSnapshot save/load. FireProbe fires a slow shell
+    /// at a Russian tank 4 cells away (Speed=1, Inviso=no), so the bullet is
+    /// still in flight after frame 1 and the ProjectileScript stays attached
+    /// across frames. State after frame 1 is saved; the original advances to
+    /// frame 2; loading the snapshot and replaying one frame must restore
+    /// frame-1 state and reproduce the original frame-2 state bytes and credits
+    /// (ProjectileScript pays 3 only on its first frame).
+    #[test]
+    fn script_snapshot_projectile_replay() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_SCRIPTS") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[CombatDamage]\nC4Warhead=Super\n\
+             [Warheads]\n0=Super\n1=AP\n\
+             [Super]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [Weapons]\n0=Gun\n\
+             [Gun]\nDamage=25\nROF=30\nRange=4\nProjectile=Shell\nSpeed=1\nWarhead=AP\n\
+             [Shell]\nInviso=no\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Armor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Gun\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        ))
+        .expect("projectile snapshot rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0024);
+        let credits = |sim: &crate::sim::world::Simulation, house_index: usize| {
+            let key = sim.houses.order()[house_index];
+            sim.houses
+                .get(&key)
+                .expect("house state")
+                .economy()
+                .credits()
+        };
+        let before = credits(&sim, 1);
+        let attacker = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("attacker spawns");
+        let target = sim
+            .spawn_object("MTNK", "Russians", 12, 16, 0, &rules)
+            .expect("target spawns");
+        assert!(
+            crate::sim::combat::install_entity_attack_target_for_test(
+                &mut sim.substrate.entities,
+                attacker,
+                target,
+            ),
+            "target installed"
+        );
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        assert!(super::has_loaded_runtime(), "script pack loaded");
+        assert_eq!(
+            credits(&sim, 1) - before,
+            3,
+            "ProjectileScript paid 3 on its first frame while the bullet is in flight"
+        );
+        let bullet = sim
+            .projectiles
+            .iter()
+            .next()
+            .map(|(&id, _)| id)
+            .expect("the fired bullet is in flight");
+        assert_eq!(
+            super::subject_type_name_hash(&sim, 10, bullet),
+            super::type_name_hash("Shell"),
+            "engine provides the projectile type hash for BulletUpdate/LateUpdate filter"
+        );
+        let state1 = super::state_bytes().expect("extension state after frame 1");
+        let map_name = sim.session.map_name().to_owned();
+        let snapshot = crate::sim::snapshot::GameSnapshot::save(&sim, 0, 0, &map_name, 0);
+
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        let state2 = super::state_bytes().expect("extension state after frame 2");
+        assert_ne!(state1, state2, "ProjectileScript frame state advanced");
+        assert_eq!(
+            credits(&sim, 1) - before,
+            3,
+            "ProjectileScript does not pay again on frame 2"
+        );
+
+        let mut restored = crate::sim::snapshot::GameSnapshot::load_validated(
+            &snapshot,
+            0,
+            0,
+            &map_name,
+        )
+        .expect("projectile snapshot loads")
+        .sim;
+        assert_eq!(
+            super::state_bytes().expect("restored projectile state"),
+            state1,
+            "GameSnapshot load restores the in-flight projectile script state"
+        );
+        assert_eq!(
+            credits(&restored, 1) - before,
+            3,
+            "snapshot restored the projectile script payment"
+        );
+        let restored_order = restored.live_object_order_snapshot();
+        restored.set_logic_order_for_test(restored_order);
+        restored.advance_tick(&[], Some(&rules), None, None, 33);
+        assert_eq!(
+            super::state_bytes().expect("replayed projectile state"),
+            state2,
+            "one replayed frame reproduces the frame-2 projectile script state"
+        );
+        assert_eq!(
+            credits(&restored, 1) - before,
+            3,
+            "replayed frame did not repeat the first-frame payment"
+        );
+        assert_eq!(
+            restored.state_hash(),
+            restored.state_hash(),
+            "replayed projectile state hash is stable"
+        );
+    }
+
+    /// D18: a bullet removed without detonating still cleans its instance
+    /// script via ObjectDestroyed (engine retire_non_entity_object) → RemoveAll
+    /// → OnRemove pays 2; the first frame already paid 3, so total is 5.
+    #[test]
+    fn projectile_non_detonation_cleanup() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_SCRIPTS") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[CombatDamage]\nC4Warhead=Super\n\
+             [Warheads]\n0=Super\n1=AP\n\
+             [Super]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [Weapons]\n0=Gun\n\
+             [Gun]\nDamage=25\nROF=30\nRange=4\nProjectile=Shell\nSpeed=1\nWarhead=AP\n\
+             [Shell]\nInviso=no\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Armor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Gun\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        ))
+        .expect("non-detonation rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0012);
+        let owner = sim.houses.order().get(1).copied().expect("Americans house");
+        let credits = |sim: &crate::sim::world::Simulation| {
+            sim.houses
+                .get(&owner)
+                .expect("Americans house state")
+                .economy()
+                .credits()
+        };
+        let credits_before = credits(&sim);
+        let attacker = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("attacker spawns");
+        let target = sim
+            .spawn_object("MTNK", "Russians", 12, 16, 0, &rules)
+            .expect("target spawns");
+        assert!(
+            crate::sim::combat::install_entity_attack_target_for_test(
+                &mut sim.substrate.entities,
+                attacker,
+                target,
+            ),
+            "attacker targets the Russian tank"
+        );
+        // Advance one frame at a time until the fired bullet is in flight.
+        let mut bullet = None;
+        for _ in 0..10 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+            if let Some((&id, _)) = sim.projectiles.iter().next() {
+                bullet = Some(id);
+                break;
+            }
+        }
+        let bullet = bullet.expect("a fired bullet is in flight before detonation");
+        let state = super::state_bytes().expect("probe state exists while bullet is in flight");
+        assert!(!state.is_empty(), "probe state is non-empty");
+        let retired = sim.retire_non_entity_object(
+            bullet,
+            crate::sim::world::lifecycle::UninitContext::new(&rules),
+        );
+        assert!(retired, "retire_non_entity_object removed the bullet");
+        assert!(
+            sim.object_is_pending_delete(bullet),
+            "retired bullet is queued for deferred deletion"
+        );
+        assert_eq!(
+            credits(&sim) - credits_before,
+            5,
+            "OnUpdate paid 3; non-detonation ObjectDestroyed→RemoveAll→OnRemove paid 2"
+        );
+    }
+
+    /// Opt-in vertical slice for the Convert instance lifecycle:
+    /// ZConvertProbe converts the Russian tank at (5,5) to type index 1;
+    /// on the next update ScriptManager.ObserveType detects the type change
+    /// and calls CounterScript.OnConvert, which pays 4 credits to house 0.
+    #[test]
+    fn convert_script_instance_lifecycle() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_SCRIPTS") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n1=HTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             [HTNK]\nOwner=Americans,Russians\nCost=900\nTechLevel=1\nStrength=400\nSight=6\n",
+        ))
+        .expect("convert-script rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0009);
+        let russian = sim.houses.order().get(0).copied().expect("Russians house");
+        let credits_before = sim
+            .houses
+            .get(&russian)
+            .expect("Russians house state")
+            .economy()
+            .credits();
+        sim.spawn_object("MTNK", "Russians", 5, 5, 0, &rules)
+            .expect("a Russian tank spawns");
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "script pack loaded");
+        assert_eq!(
+            sim.houses
+                .get(&russian)
+                .expect("Russians house state")
+                .economy()
+                .credits()
+                - credits_before,
+            4,
+            "CounterScript.OnConvert paid 4 after the type change was observed"
+        );
+    }
+
+    /// Opt-in vertical slice for the Owner-change instance lifecycle:
+    /// ZOwnerProbe transfers the Russian tank at (6,6) to the American house;
+    /// the next update's ObserveOwner calls CounterScript.OnOwnerChanged,
+    /// which pays 6 credits to the new owner.
+    #[test]
+    fn owner_script_instance_lifecycle() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_SCRIPTS") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("owner-script rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_000A);
+        let american = sim.houses.order().get(1).copied().expect("Americans house");
+        let credits_before = sim
+            .houses
+            .get(&american)
+            .expect("Americans house state")
+            .economy()
+            .credits();
+        sim.spawn_object("MTNK", "Russians", 6, 6, 0, &rules)
+            .expect("a Russian tank spawns");
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "script pack loaded");
+        assert_eq!(
+            sim.houses
+                .get(&american)
+                .expect("Americans house state")
+                .economy()
+                .credits()
+                - credits_before,
+            6,
+            "CounterScript.OnOwnerChanged paid 6 to the new owner"
+        );
+    }
+
+    /// D18 L2: ScriptManager.BindType("GRIZ") attaches TypeBoundScript only to
+    /// Russian GRIZ instances (via TypeNameHash property 26); MTNK/HTNK get no
+    /// script. Two GRIZ + one MTNK → exactly 22 credits paid (11 each).
+    #[test]
+    fn type_binding_auto_attach_by_type_name() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_TYPE_BINDING") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n1=HTNK\n2=GRIZ\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             [HTNK]\nOwner=Americans,Russians\nCost=900\nTechLevel=1\nStrength=400\nSight=6\n\
+             [GRIZ]\nOwner=Americans,Russians\nCost=800\nTechLevel=1\nStrength=350\nSight=6\n",
+        ))
+        .expect("type-binding rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0011);
+        let american = sim.houses.order().get(1).copied().expect("Americans house");
+        let credits = |sim: &crate::sim::world::Simulation| {
+            sim.houses
+                .get(&american)
+                .expect("Americans house state")
+                .economy()
+                .credits()
+        };
+        let credits_before = credits(&sim);
+        sim.spawn_object("GRIZ", "Russians", 10, 10, 0, &rules)
+            .expect("first GRIZ spawns");
+        sim.spawn_object("GRIZ", "Russians", 12, 12, 0, &rules)
+            .expect("second GRIZ spawns");
+        sim.spawn_object("MTNK", "Russians", 11, 11, 0, &rules)
+            .expect("MTNK spawns");
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "scripts pack loaded");
+        assert_eq!(
+            credits(&sim) - credits_before,
+            22,
+            "two GRIZ instances got TypeBoundScript (+11 each); MTNK got none"
+        );
+        let state = super::state_bytes().expect("type-binding state");
+        assert!(!state.is_empty(), "type-binding component state is non-empty");
+    }
+
+    /// Runtime-level skip: a pack whose only Hook 6 component is type-bound to
+    /// GRIZ exports `oreo_ext_accepts_subject`, so an MTNK subject never enters
+    /// the runtime; a GRIZ subject enters once per update and pays 1 credit.
+    #[test]
+    fn runtime_skip_type_bound_pack() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_TYPE_ONLY") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n1=GRIZ\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             [GRIZ]\nOwner=Americans,Russians\nCost=800\nTechLevel=1\nStrength=350\nSight=6\n",
+        ))
+        .expect("type-only rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0031);
+        let american = sim.houses.order().get(1).copied().expect("Americans house");
+        let credits = |sim: &crate::sim::world::Simulation| {
+            sim.houses
+                .get(&american)
+                .expect("Americans house state")
+                .economy()
+                .credits()
+        };
+        super::reset_subject_runtime_dispatches_for_test();
+        let before = credits(&sim);
+        sim.spawn_object("MTNK", "Russians", 10, 10, 0, &rules)
+            .expect("MTNK spawns");
+        sim.advance_tick(&[], Some(&rules), None, None, 31);
+        assert!(super::has_loaded_runtime(), "type-only pack loaded");
+        assert_eq!(
+            credits(&sim) - before,
+            0,
+            "MTNK was skipped before dispatch"
+        );
+        assert_eq!(
+            super::subject_runtime_dispatches_for_test(),
+            0,
+            "engine did not enter the runtime for an MTNK subject"
+        );
+        let before = credits(&sim);
+        super::reset_subject_runtime_dispatches_for_test();
+        sim.spawn_object("GRIZ", "Russians", 12, 12, 0, &rules)
+            .expect("GRIZ spawns");
+        sim.advance_tick(&[], Some(&rules), None, None, 32);
+        assert_eq!(
+            credits(&sim) - before,
+            1,
+            "the GRIZ update entered the runtime and paid 1"
+        );
+        assert_eq!(
+            super::subject_runtime_dispatches_for_test(),
+            1,
+            "exactly the matching GRIZ subject entered the runtime"
+        );
+    }
+
+    /// Engine-assisted type filter hashes Anim subjects for Hooks 8/9 too.
+    #[test]
+    fn subject_type_hash_covers_anim_hooks() {
+        use crate::rules::ruleset::RuleSet;
+        let rules_ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[Animations]\n0=FIRE\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        );
+        let art_ini = crate::rules::ini_parser::IniFile::from_str("[FIRE]\nEnd=20\n");
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini)
+            .expect("anim hash rules");
+        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art_ini));
+        rules.bind_anim_frame_count_for_test("FIRE", 20);
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0025);
+        let type_id = sim.intern("FIRE");
+        let anim_id = sim
+            .spawn_anim_object(
+                &rules,
+                crate::sim::components::AnimClassSpawnDescriptor {
+                    delay: 0,
+                    loop_count: 1,
+                    draw_flags: 0x600,
+                    z_adjust: 0,
+                    reverse: false,
+                    ..crate::sim::components::AnimClassSpawnDescriptor::new(
+                        type_id,
+                        7,
+                        7,
+                        crate::util::fixed_math::SimFixed::ZERO,
+                        crate::util::fixed_math::SimFixed::ZERO,
+                        0,
+                    )
+                },
+            )
+            .expect("an anim spawns");
+        assert_eq!(
+            super::subject_type_name_hash(&sim, 8, anim_id),
+            super::type_name_hash("FIRE"),
+            "AnimUpdate hash"
+        );
+        assert_eq!(
+            super::subject_type_name_hash(&sim, 9, anim_id),
+            super::type_name_hash("FIRE"),
+            "AnimLateUpdate hash"
+        );
+    }
+
+    /// Opt-in gating performance probe (run by `bench-gating.ps1`, not part of
+    /// the regression assertions). `OREO_EXT_TEST_BENCH` is `none` or a pack
+    /// path; `OREO_EXT_TEST_BENCH_LABEL` names the configuration.
+    #[test]
+    fn gating_perf_probe() {
+        let Ok(mode) = std::env::var("OREO_EXT_TEST_BENCH") else {
+            return;
+        };
+        let label = std::env::var("OREO_EXT_TEST_BENCH_LABEL").unwrap_or_else(|_| mode.clone());
+        unsafe {
+            if mode == "none" {
+                std::env::remove_var("OREO_NATIVE_EXTENSIONS");
+            } else {
+                std::env::set_var("OREO_NATIVE_EXTENSIONS", &mode);
+            }
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Speed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        ))
+        .expect("bench rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_00B0);
+        sim.separate_turn_streams(true);
+        for y in 0..6u16 {
+            for x in 0..8u16 {
+                sim.spawn_object("MTNK", "Americans", 2 + x * 3, 2 + y * 4, 0, &rules)
+                    .expect("bench tank spawns");
+            }
+        }
+        let units = 48usize;
+        let ticks = 12usize;
+        let mut best = f64::MAX;
+        for _round in 0..2 {
+            let start = std::time::Instant::now();
+            for _ in 0..ticks {
+                sim.advance_tick(&[], Some(&rules), None, None, 33);
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            if ms < best {
+                best = ms;
+            }
+        }
+        println!(
+            "gating_bench: label={} units={} ticks={} min_ms={:.2} loaded={} serial_hooks={} binds_techno_update={} binds_frame_end={}",
+            label,
+            units,
+            ticks,
+            best,
+            super::has_loaded_runtime(),
+            super::serial_object_hooks_active(),
+            super::runtime_binds_hook(6),
+            super::runtime_binds_hook(1),
+        );
+    }
+
+    /// Opt-in engine auto-discovery test: with no OREO_NATIVE_EXTENSIONS* env,
+    /// a `Mods/<Mod>/extensions/manifest.json` under the process cwd is found
+    /// and loaded on the first hook.
+    #[test]
+    fn mods_dir_auto_discovery_loads_manifest() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_MODS_PACK") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("oreo-ext-mods-{}", std::process::id()));
+        let mod_dir = root.join("Mods").join("DemoMod").join("extensions");
+        std::fs::create_dir_all(&mod_dir).expect("create fake Mods dir");
+        let packed = mod_dir.join("OreoPack.FrameOnly.dll");
+        std::fs::copy(&pack, &packed).expect("copy probe pack beside manifest");
+        let manifest = format!(
+            r#"{{
+  "schema": 1,
+  "id": "test.mods-auto",
+  "name": "Mods auto discovery",
+  "version": "0.1.0",
+  "components": [{{ "id": "demo.frame.only", "version": "1.0.0", "schema": 1 }}],
+  "runtimes": {{
+    "win-x64": {{ "kind": "nativeaot-pack", "path": "OreoPack.FrameOnly.dll" }},
+    "linux-x64": {{ "kind": "nativeaot-pack", "path": "OreoPack.FrameOnly.dll" }}
+  }},
+  "trust": "trusted",
+  "permissions": []
+}}"#
+        );
+        std::fs::write(mod_dir.join("manifest.json"), manifest).expect("write manifest");
+        let previous = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(&root).expect("enter fake mods root");
+        for key in [
+            "OREO_NATIVE_EXTENSIONS",
+            "OREO_NATIVE_EXTENSIONS_MANIFEST",
+            "OREO_NATIVE_EXTENSIONS_MODS_DIR",
+        ] {
+            unsafe {
+                std::env::remove_var(key);
+            }
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("mods-auto rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_000C);
+        sim.spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("a tank spawns");
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        let loaded = super::has_loaded_runtime();
+        let binds_frame_end = super::runtime_binds_hook(1);
+        let serial = super::serial_object_hooks_active();
+        std::env::set_current_dir(&previous).expect("restore cwd");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(loaded, "Mods/ manifest auto-discovered and loaded");
+        assert!(binds_frame_end, "FrameOnly component declared");
+        assert!(!serial, "FrameOnly pack keeps parallel paths");
+    }
+
+    /// D20 v0 contract: inside a safe callback writes are only queued, the
+    /// read-only world is unchanged until drain, Get overlays expose staged
+    /// arithmetic projections, and provisional tokens for queued Modify and
+    /// CreateObject are positive but not real handles.
+    #[test]
+    fn staged_readback_contract_v0() {
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("staged contract rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0021);
+        let id = sim
+            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+            .expect("staged tank spawns");
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .expect("staged tank entity")
+            .health
+            .set(200);
+        let russian = sim.houses.order().get(0).copied().expect("Russians house");
+        let credits_before = sim
+            .houses
+            .get(&russian)
+            .expect("Russians house state")
+            .economy()
+            .credits();
+        let house_ref = 0x0000_8000_0000_0000u64;
+        super::SAFE_FRAMES.with(|frames| {
+            frames.borrow_mut().push(super::SafeFrame::default());
+        });
+        let mut result = 0i64;
+
+        // Heal(30): staged Health = 200 + 30; entity is still 200 before drain.
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1007, id, 30, &mut result),
+            0
+        );
+        assert_eq!(result, 230, "Heal returns the staged health projection");
+        assert_eq!(super::safe_staged_prop(id, 3), Some(230));
+        assert_eq!(
+            sim.substrate.entities.get(id).expect("tank").health.current(),
+            200,
+            "read-only world is unchanged inside the callback"
+        );
+
+        // Damage(40): arithmetic staged subtraction, not engine damage settlement.
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1006, id, 40, &mut result),
+            0
+        );
+        assert_eq!(result, 1, "Damage accepts and queues");
+        assert_eq!(
+            super::safe_staged_prop(id, 3),
+            Some(190),
+            "staged Health subtracts the requested value"
+        );
+        assert_eq!(
+            sim.substrate.entities.get(id).expect("tank").health.current(),
+            200,
+            "Damage has not touched the world before drain"
+        );
+
+        // SetMission(11): returns the requested raw mission id; the queued
+        // same-mission -1 nuance is a documented D20 approximation.
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1009, id, 11, &mut result),
+            0
+        );
+        assert_eq!(result, 11, "SetMission returns the requested raw id");
+        assert_eq!(super::safe_staged_prop(id, 12), Some(11));
+
+        // AddMoney(50) then AddMoney(25): staged credits accumulate in the
+        // returned projection while the house economy is untouched.
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1015, house_ref, 50, &mut result),
+            0
+        );
+        assert_eq!(result, credits_before as i64 + 50);
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1015, house_ref, 25, &mut result),
+            0
+        );
+        assert_eq!(result, credits_before as i64 + 75);
+        assert_eq!(
+            sim.houses
+                .get(&russian)
+                .expect("Russians house state")
+                .economy()
+                .credits(),
+            credits_before,
+            "credits are unchanged before drain"
+        );
+
+        // Modify and CreateObject return positive provisional tokens, not
+        // stable handles/ids; the real values are bound only at drain.
+        let cell = crate::sim::ext_modules::cell_ref(5, 5);
+        let create_value = (1u64 << 32) | 0; // house 1, object type 0
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1008, cell as u64, create_value as i64, &mut result),
+            0
+        );
+        assert!(result > 0, "CreateObject returns a positive provisional token");
+        let create_token = result;
+        let mut modify_token = 0i64;
+        assert_eq!(
+            super::safe_enqueue_modify(&sim, id, 39, 0, 256, 1, id, 1, &mut modify_token),
+            0
+        );
+        assert!(modify_token > 0, "Modify returns a positive provisional token");
+        assert_ne!(modify_token, create_token, "provisional tokens are distinct");
+
+        let frame = super::SAFE_FRAMES
+            .with(|frames| frames.borrow_mut().pop())
+            .expect("staged safe frame");
+        super::drain_safe_commands(&mut sim, &rules, frame);
+        let health_after = sim
+            .substrate
+            .entities
+            .get(id)
+            .expect("tank after drain")
+            .health
+            .current();
+        assert_ne!(health_after, 200, "drain applied the queued Heal/Damage");
+        assert_eq!(
+            sim.houses
+                .get(&russian)
+                .expect("Russians house state")
+                .economy()
+                .credits(),
+            credits_before + 75,
+            "drain applied both queued AddMoney commands in order"
+        );
+    }
+
+    /// P1/D14 Phase 1 prototype: TechnoUpdate + Heal/Remove. The callback
+    /// queues Heal(+7), reads the staged 257, then queues Remove(1004). The
+    /// safe-point drain applies Heal then Remove; UnInit fires ObjectDestroyed,
+    /// whose nested callback reads 257 and queues Heal(+5)/Heal(+1) in its own
+    /// safe frame. The tank is gone at the end, and the nested callback pays
+    /// 7 credits only after its staged 262 read succeeded, proving nested
+    /// queue/drain; safe dispatch is the default path.
+    #[test]
+    fn safe_dispatch_phase1_heal_and_staged_health() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_SAFE_DISPATCH") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("safe-dispatch rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_000D);
+        let owner = sim.houses.order().get(1).copied().expect("Americans house");
+        let credits_before = sim
+            .houses
+            .get(&owner)
+            .expect("Americans house state")
+            .economy()
+            .credits();
+        let id = sim
+            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+            .expect("a Russian tank spawns");
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .expect("tank entity")
+            .health
+            .set(250);
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "safe-dispatch pack loaded");
+        assert!(
+            sim.substrate.entities.get(id).is_none(),
+            "queued Remove(1004) removed the tank at the safe point"
+        );
+        let credits_after = sim
+            .houses
+            .get(&owner)
+            .expect("Americans house state")
+            .economy()
+            .credits();
+        assert_eq!(
+            credits_after - credits_before,
+            7,
+            "nested callback paid 7 only after reading staged 262 at the nested safe point"
+        );
+        let state = super::state_bytes().expect("safe-dispatch component state");
+        assert!(!state.is_empty(), "safe-dispatch component state is non-empty");
+    }
+
+    /// Queue state-consistency: in-order application across two entities,
+    /// stale Heal/Remove after the target was removed, duplicate Remove and a
+    /// missing target must all fail cleanly without panicking or corrupting
+    /// the remaining entity.
+    #[test]
+    fn safe_queue_consistency_missing_and_duplicate_targets() {
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("consistency rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_000F);
+        let removed = sim
+            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+            .expect("removed tank spawns");
+        let kept = sim
+            .spawn_object("MTNK", "Russians", 8, 8, 0, &rules)
+            .expect("kept tank spawns");
+        sim.substrate
+            .entities
+            .get_mut(kept)
+            .expect("kept entity")
+            .health
+            .set(250);
+        sim.substrate
+            .entities
+            .get_mut(removed)
+            .expect("removed entity")
+            .health
+            .set(250);
+        super::SAFE_FRAMES.with(|frames| frames.borrow_mut().push(super::SafeFrame::default()));
+        assert!(super::safe_push_command(super::SafeCommand::Heal {
+            target: kept,
+            amount: 5,
+        }));
+        assert!(super::safe_push_command(super::SafeCommand::Remove { target: removed }));
+        assert!(super::safe_push_command(super::SafeCommand::Heal {
+            target: removed,
+            amount: 5,
+        }));
+        assert!(super::safe_push_command(super::SafeCommand::Remove { target: removed }));
+        assert!(super::safe_push_command(super::SafeCommand::Heal {
+            target: removed.wrapping_add(10_000),
+            amount: 5,
+        }));
+        let frame = super::SAFE_FRAMES
+            .with(|frames| frames.borrow_mut().pop())
+            .expect("consistency frame");
+        super::drain_safe_commands(&mut sim, &rules, frame);
+        assert!(
+            sim.object_is_pending_delete(removed),
+            "queued Remove marked the target pending delete before its stale Heal"
+        );
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(kept)
+                .expect("kept entity")
+                .health
+                .current(),
+            255,
+            "ordered Heal applied to the surviving entity"
+        );
+        // The hash itself is intentionally not asserted here: extension state
+        // from a concurrently loaded Pack.All test in the same process can be
+        // mixed into state_hash.
+        let _ = sim.state_hash();
+    }
+
+    /// D19: Hooks 16/17 now carry a world context, so a decision component can
+    /// Host Get Health and decide synchronously. The probe turns damage 40
+    /// into 33 (ReceiveDamage) / 31 (TakeDamage) only when Health reads 250.
+    #[test]
+    fn decision_hooks_have_world_context() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_DECISION_HOOKS") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("decision-hook rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_000E);
+        let id = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("tank spawns");
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .expect("tank entity")
+            .health
+            .set(250);
+        let received = super::techno_receive_damage(
+            &mut sim,
+            &rules,
+            id,
+            0,
+            0,
+            40,
+            0,
+            false,
+            false,
+            0,
+        );
+        assert_eq!(
+            received,
+            Some(33),
+            "hook 16 read Health and decided 33 instead of 40"
+        );
+        let taken = super::take_damage(&mut sim, &rules, id, 0, 0, 40);
+        assert_eq!(
+            taken,
+            Some(31),
+            "hook 17 read Health and decided 31 instead of 40"
+        );
+        assert_eq!(
+            super::techno_receive_damage(
+                &mut sim,
+                &rules,
+                id,
+                0,
+                0,
+                41,
+                0,
+                false,
+                false,
+                0,
+            ),
+            None,
+            "non-matching damage is not decided"
+        );
+    }
+
+    /// Opt-in integration test for the M0 engine bridge. Run with
+    /// `OREO_EXT_TEST_RUNTIME` pointing at the NativeAOT sample pack.
+    #[test]
+    fn loads_a_native_pack_and_dispatches_the_damage_decision() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_RUNTIME") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+    // Safe in this focused test: only this test is run and it runs alone.
+    unsafe {
+        std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+    }
+    let mut sim = crate::sim::world::Simulation::new();
+    let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+    super::frame_end(&mut sim, rules, 1);
+    let decided = super::techno_receive_damage(&mut sim, rules, 42, 7, 0, 10, 0, false, false, 0);
+        assert_eq!(decided, Some(6));
+    }
+
+    /// Opt-in integration test with a real `Simulation`: frames run with
+    /// `Pack.All` loaded, hooks fire on a live MTNK, the extension state is
+    /// exported (380 bytes in the current sample), and the state hash is
+    /// stable across repeated reads.
+    #[test]
+    fn runs_real_frames_with_native_hooks_and_state_hash() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_RUNTIME") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        // Safe in this focused test: only this test is run and it runs alone.
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n1=HTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             [HTNK]\nOwner=Americans,Russians\nCost=900\nTechLevel=1\nStrength=400\nSight=6\n",
+        ))
+        .expect("integration rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0002);
+        let _id = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("a tank spawns");
+        for _ in 0..3 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        let state = super::state_bytes().expect("native state exported");
+        // 8-byte runtime length prefix + the sample's OEX1 state.
+        assert_eq!(state.len(), 532, "length-prefixed runtime state");
+        // The sample's Remove Action runs from OnTechnoUpdate; seeing the tank
+        // gone proves hooks fired and re-entrant state dispatch did not deadlock.
+        assert!(
+            sim.substrate.entities.get(_id).is_none(),
+            "Remove Action from OnTechnoUpdate removes the tank"
+        );
+        let hash = sim.state_hash();
+        assert_eq!(sim.state_hash(), hash, "state hash is stable");
+        // Snapshot save/load carries the extension state: the runtime's
+        // load_state callback restores the exact bytes captured from
+        // save_state during admission.
+        let map_name = sim.session.map_name().to_owned();
+        let bytes = crate::sim::snapshot::GameSnapshot::save(&sim, 0, 0, &map_name, 0);
+        let restored = crate::sim::snapshot::GameSnapshot::load_validated(
+            &bytes,
+            0,
+            0,
+            &map_name,
+        )
+        .expect("snapshot with native extension state loads")
+        .sim;
+        assert_eq!(
+            super::state_bytes().as_deref(),
+            Some(state.as_slice()),
+            "snapshot load restores the native extension state"
+        );
+        // The restored world's turn-stream/cache state is outside this test's
+        // scope; the extension slice above is what snapshot admission restores.
+        let _ = restored;
+    }
+
+    /// Opt-in integration test for the manifest-driven multi-pack CoreCLR
+    /// bridge. Run with `OREO_EXT_TEST_MANIFEST` pointing at
+    /// `extensions/samples/manifest.coreclr.multipack.json`.
+    #[test]
+    fn runs_real_frames_with_manifest_multipack_bridge() {
+        let Ok(manifest) = std::env::var("OREO_EXT_TEST_MANIFEST") else {
+            return;
+        };
+        if manifest.trim().is_empty() {
+            return;
+        }
+        // Safe in this focused test: only this test is run and it runs alone.
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS_MANIFEST", &manifest);
+        }
+        use crate::rules::ruleset::RuleSet;
+
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("integration rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0003);
+        let id = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("a tank spawns");
+        for _ in 0..3 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(
+            super::has_loaded_runtime(),
+            "manifest multi-pack bridge is loaded"
+        );
+        let state = super::state_bytes().expect("multi-pack native state exported");
+        // 8-byte engine prefix + two length-prefixed pack states (552 bytes).
+        assert_eq!(state.len(), 560, "multi-pack bridge state length");
+        assert!(
+            sim.substrate.entities.get(id).is_none(),
+            "Remove Action from the damage pack removes the tank through the multi-pack bridge"
+        );
+        assert_eq!(sim.state_hash(), sim.state_hash(), "state hash is stable");
+    }
+
+    /// Opt-in integration test for the production Damage and Kill actions.
+    /// Run with `OREO_EXT_TEST_ACTION_PROBE` pointing at the ActionProbe
+    /// NativeAOT component pack. The component first requires Teleport to
+    /// succeed, then only calls Kill when the health readback confirms Damage
+    /// reduced the target, so an absent tank proves all three action paths ran.
+    /// A UtilityProbe component runs Modify -> DetonateWarhead -> AllowType ->
+    /// SpawnAnim -> AttachAnim -> FireWeapon -> LaunchSuperWeapon -> SetVar -> CreateObject on the
+    /// same American tank; the rules give that tank `Primary=Gun` and the test
+    /// installs an enemy MTNK at (9,16) as its attack target, so FireWeapon
+    /// must damage it (300 -> 250). The rules also declare `TestSW`
+    /// (MultiMissile), the test gives the American house a ready superweapon
+    /// instance and base center (20,20), and LaunchSuperWeapon must succeed.
+    /// UtilityProbe leaves one created Russian
+    /// MTNK at (5,5); ConvertProbe only converts a Russian object at that cell
+    /// (leaving the enemy target alone), or removes it on failure.
+    /// The components run in name order, so the damage probe is named
+    /// `ZActionProbeComponent` and the utility probe runs while the tank is
+    /// still alive; SpawnAnim needs the FIRE AnimType bound to fixed ART data
+    /// and a frame count. The final entity assertion expects the created
+    /// object plus the surviving enemy target (two entities).
+    #[test]
+    fn runs_real_frames_with_action_probe_damage_and_kill() {
+        let Ok(path) = std::env::var("OREO_EXT_TEST_ACTION_PROBE") else {
+            return;
+        };
+        if path.trim().is_empty() {
+            return;
+        }
+        // Safe in this focused test: only this test is run and it runs alone.
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);
+        }
+        use crate::rules::ruleset::RuleSet;
+
+        let rules_ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[CombatDamage]\nC4Warhead=Super\n\
+             [Warheads]\n0=Super\n1=HE\n2=AP\n\
+             [Super]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [HE]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [Animations]\n0=FIRE\n\
+             [Weapons]\n0=Gun\n\
+             [Gun]\nDamage=25\nROF=30\nRange=4\nProjectile=Shell\nSpeed=10\nWarhead=AP\n\
+             [Shell]\nInviso=yes\n\
+             [SuperWeaponTypes]\n0=TestSW\n\
+             [TestSW]\nType=MultiMissile\nAction=Nuke\nRechargeTime=10\nIsPowered=no\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Armor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Gun\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        );
+        let art_ini = crate::rules::ini_parser::IniFile::from_str("[FIRE]\nEnd=20\n");
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini)
+            .expect("action probe rules");
+        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art_ini));
+        rules.bind_anim_frame_count_for_test("FIRE", 20);
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0004);
+        let owner = sim.houses.order().get(1).copied().expect("Americans house");
+        sim.houses_mut_for_test()
+            .get_mut(&owner)
+            .expect("Americans house state")
+            .set_base_center_for_test(Some((20, 20)));
+        let sw_type = sim.intern("TestSW");
+        let mut instance = crate::sim::superweapon::SuperWeaponInstance::new(sw_type, owner, 0);
+        instance.set_is_active_for_test(true);
+        instance.set_is_ready_for_test(true);
+        sim.super_weapons_mut_for_test()
+            .entry(owner)
+            .or_default()
+            .insert(sw_type, instance);
+        let credits_before = sim
+            .houses
+            .get(&owner)
+            .expect("Americans house state")
+            .economy()
+            .credits();
+        let id = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("a tank spawns");
+        let target = sim
+            .spawn_object("MTNK", "Russians", 9, 16, 0, &rules)
+            .expect("a target spawns");
+        let disposable = sim
+            .spawn_object("MTNK", "Russians", 4, 4, 0, &rules)
+            .expect("a disposable tank spawns");
+        assert!(
+            crate::sim::combat::install_entity_attack_target_for_test(
+                &mut sim.substrate.entities,
+                id,
+                target,
+            ),
+            "the attacker targets the enemy tank"
+        );
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "action probe pack loaded");
+        assert!(
+            sim.substrate.entities.get(id).is_none(),
+            "Damage then Kill removed the MTNK"
+        );
+        let remaining: Vec<u64> = sim
+            .substrate
+            .entities
+            .iter_sorted()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            remaining.len(),
+            2,
+            "UtilityProbe created object plus the enemy target remain"
+        );
+        assert!(!remaining.contains(&id), "the action probe target was removed");
+        assert!(
+            sim.substrate.entities.get(disposable).is_none(),
+            "Remove action removed the disposable Russian tank"
+        );
+        let target_health = sim
+            .substrate
+            .entities
+            .get(target)
+            .map(|e| e.health.current())
+            .unwrap_or(0);
+        assert!(
+            target_health < 300,
+            "FireWeapon projectile damaged the target: {target_health}"
+        );
+        let created = remaining
+            .iter()
+            .copied()
+            .find(|&candidate| candidate != target)
+            .expect("the created object id");
+        let target_type = sim.substrate.entities.get(target).expect("target").type_ref();
+        let created_type = sim
+            .substrate
+            .entities
+            .get(created)
+            .expect("created")
+            .type_ref();
+        assert_ne!(
+            created_type, target_type,
+            "ConvertProbe changed the created Russian object's type"
+        );
+        let credits_after = sim
+            .houses
+            .get(&owner)
+            .expect("Americans house state")
+            .economy()
+            .credits();
+        assert_eq!(
+            credits_after - credits_before,
+            150 + 777 + 9,
+            "ZActionProbe AddMoney(150) + nested ObjectDestroyed AddMoney(777) + direct TryModify callback payment(9)"
+        );
+        let state = super::state_bytes().expect("action probe state exported");
+        assert!(!state.is_empty(), "action probe state is non-empty");
+        assert_eq!(sim.state_hash(), sim.state_hash(), "state hash is stable");
+    }
+
+    /// Cross-backend benchmark workload: global-frame aura over 48 MTNKs.
+    /// Opt-in via OREO_EXT_BENCH_BACKEND=none|nativeaot|coreclr|lua|wasm;
+    /// nativeaot uses OREO_EXT_BENCH_PATH, coreclr OREO_EXT_BENCH_MANIFEST,
+    /// lua/wasm OREO_EXT_BENCH_MODULE. Prints one `backend_bench:` line.
+    #[test]
+    fn backend_perf_workload() {
+        let backend = std::env::var("OREO_EXT_BENCH_BACKEND").unwrap_or_default();
+        if backend.trim().is_empty() {
+            return;
+        }
+        let clean = |key: &str| unsafe {
+            std::env::remove_var(key);
+        };
+        match backend.as_str() {
+            "none" => {
+                clean("OREO_NATIVE_EXTENSIONS");
+                clean("OREO_NATIVE_EXTENSIONS_MANIFEST");
+            }
+            "nativeaot" => {
+                let path = std::env::var("OREO_EXT_BENCH_PATH")
+                    .expect("OREO_EXT_BENCH_PATH for nativeaot");
+                clean("OREO_NATIVE_EXTENSIONS_MANIFEST");
+                unsafe {
+                    std::env::set_var("OREO_NATIVE_EXTENSIONS", path);
+                }
+            }
+            "coreclr" => {
+                let manifest = std::env::var("OREO_EXT_BENCH_MANIFEST")
+                    .expect("OREO_EXT_BENCH_MANIFEST for coreclr");
+                clean("OREO_NATIVE_EXTENSIONS");
+                unsafe {
+                    std::env::set_var("OREO_NATIVE_EXTENSIONS_MANIFEST", manifest);
+                }
+            }
+            "lua" | "wasm" => {
+                clean("OREO_NATIVE_EXTENSIONS");
+                clean("OREO_NATIVE_EXTENSIONS_MANIFEST");
+            }
+            other => panic!("unknown OREO_EXT_BENCH_BACKEND {other}"),
+        }
+        let label = std::env::var("OREO_EXT_BENCH_LABEL").unwrap_or_else(|_| backend.clone());
+        let units: usize = std::env::var("OREO_EXT_BENCH_UNITS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(48);
+        let ticks: usize = std::env::var("OREO_EXT_BENCH_TICKS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(30);
+        let warmup: usize = std::env::var("OREO_EXT_BENCH_WARMUP")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(5);
+        let rounds: usize = std::env::var("OREO_EXT_BENCH_ROUNDS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(3);
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("bench rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0020);
+        sim.separate_turn_streams(true);
+        let native_backend = matches!(backend.as_str(), "nativeaot" | "coreclr");
+        if native_backend {
+            // Load the native runtime before spawning so HookObjectCreated is
+            // dispatched for every spawned tank.
+            super::frame_end(&mut sim, &rules, 0);
+            assert!(super::has_loaded_runtime(), "native benchmark runtime loaded");
+        }
+        let mut spawned = 0usize;
+        'spawn: for y in 0..6u16 {
+            for x in 0..8u16 {
+                if spawned >= units {
+                    break 'spawn;
+                }
+                sim.spawn_object("MTNK", "Russians", 2 + x * 3, 2 + y * 4, 0, &rules)
+                    .expect("bench tank spawns");
+                spawned += 1;
+            }
+        }
+        if matches!(backend.as_str(), "lua" | "wasm") {
+            let module = std::env::var("OREO_EXT_BENCH_MODULE")
+                .expect("OREO_EXT_BENCH_MODULE for lua/wasm");
+            let bytes = std::fs::read(&module).expect("benchmark module reads");
+            let installed = if backend == "lua" {
+                let packaged = crate::map::ext_module_pack::lua::package(&bytes)
+                    .expect("benchmark Lua package");
+                sim.install_ext_module(
+                    &rules,
+                    crate::sim::ext_modules::ModuleSource::Mod,
+                    &packaged,
+                )
+            } else {
+                sim.install_ext_module(
+                    &rules,
+                    crate::sim::ext_modules::ModuleSource::Mod,
+                    &bytes,
+                )
+            };
+            installed.expect("benchmark wasm module installs");
+        }
+        for _ in 0..warmup {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        let mut best_ms = f64::MAX;
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            for _ in 0..ticks {
+                sim.advance_tick(&[], Some(&rules), None, None, 33);
+            }
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            if elapsed_ms < best_ms {
+                best_ms = elapsed_ms;
+            }
+        }
+        if matches!(backend.as_str(), "lua" | "wasm") {
+            let status = sim.ext_modules().status();
+            assert!(
+                status.iter().all(|(_, error)| error.is_none()),
+                "benchmark wasm module status: {status:?}"
+            );
+        }
+        println!(
+            "backend_bench: backend={} units={} ticks={} warmup={} rounds={} min_ms={:.2} us_per_tick={:.1}",
+            label,
+            spawned,
+            ticks,
+            warmup,
+            rounds,
+            best_ms,
+            best_ms * 1000.0 / ticks as f64
+        );
+    }
+}

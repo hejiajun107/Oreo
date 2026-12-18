@@ -2163,6 +2163,19 @@ pub(super) fn emit_admitted_fire(
     overlay_registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> Option<u64> {
+    // M0/M1 seed: DP `OnFire`-style pre-fire notification at the FireAt
+    // emission entry. This is deliberately before the shot's launch math and
+    // before the wasm `Fire` delivered event; it has no decision result.
+    crate::sim::ext_native::techno_fire_at(
+        world,
+        rules,
+        shot.snap.stable_id,
+        match shot.snap.target {
+            TargetKind::Entity(id) => id,
+            _ => 0,
+        },
+        shot.selected.module_slot() as i32,
+    );
     // Infantry51DF70 clears68D for every direct FireAt caller, including
     // Guard521432 and a launch subsequently refused by Techno6FDD50.
     if shot.snap.category == EntityCategory::Infantry

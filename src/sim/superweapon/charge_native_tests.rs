@@ -31,6 +31,29 @@ fn stock_rules() -> RuleSet {
     .unwrap()
 }
 
+#[test]
+fn grant_generation_increments_only_when_regranted() {
+    let rules = stock_rules();
+    let sw = rules.super_weapon("PsychicDominatorSpecial").unwrap();
+    let id = InternedId::from_index(1);
+    let mut instance = SuperWeaponInstance::new(id, id, 0);
+    assert_eq!(instance.generation(), 0);
+    assert!(instance.apply_grant_state(sw, &rules, 0, false, false));
+    assert_eq!(instance.generation(), 1, "first grant is generation 1");
+    assert!(
+        !instance.apply_grant_state(sw, &rules, 1, false, false),
+        "already active grant is a no-op"
+    );
+    assert_eq!(instance.generation(), 1);
+    instance.deactivate();
+    assert!(instance.apply_grant_state(sw, &rules, 2, false, false));
+    assert_eq!(
+        instance.generation(),
+        2,
+        "re-grant after revocation is a new generation"
+    );
+}
+
 fn int(row: &Value, key: &str) -> i32 {
     row[key].as_i64().unwrap().try_into().unwrap()
 }

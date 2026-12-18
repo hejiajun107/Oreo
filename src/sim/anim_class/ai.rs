@@ -113,6 +113,19 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
     ) -> Result<bool, RuntimeOverlayError> {
+        crate::sim::ext_native::anim_update(self, rules, id);
+        let result = self.visit_anim_inner(id, rules, overlay_registry, frame_effects);
+        crate::sim::ext_native::anim_late_update(self, rules, id);
+        result
+    }
+
+    fn visit_anim_inner(
+        &mut self,
+        id: AnimId,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        frame_effects: &mut FrameEffects<'_>,
+    ) -> Result<bool, RuntimeOverlayError> {
         // One read serves the visit's prefix and gates: most visits end at a
         // gate, and each step that may write the anim re-reads it (VERA-only,
         // results unchanged).

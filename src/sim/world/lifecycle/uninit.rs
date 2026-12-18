@@ -95,6 +95,11 @@ impl Simulation {
     }
 
     pub fn uninit_with_context(&mut self, stable_id: u64, mut context: UninitContext<'_>) {
+        let is_entity = self.substrate.entities.get(stable_id).is_some();
+        if is_entity {
+            crate::sim::ext_native::techno_remove(self, context.rules(), stable_id);
+            crate::sim::ext_native::object_destroyed(self, context.rules(), stable_id);
+        }
         let class = classify_object(
             &self.substrate.logic,
             &self.substrate.entities,

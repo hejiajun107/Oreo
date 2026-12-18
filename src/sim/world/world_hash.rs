@@ -513,6 +513,10 @@ impl Simulation {
         if !self.ext_modules.is_empty() {
             self.ext_modules.hash_state(hasher);
         }
+        if let Some(bytes) = crate::sim::ext_native::state_bytes() {
+            b"oreo-native-extensions-v1".hash(hasher);
+            bytes.hash(hasher);
+        }
         // ObjectClass+0x64, written by trigger action 99 and saved with the object.
         if !self.object_custom_sounds.is_empty() {
             b"object-custom-sounds-v1".hash(hasher);

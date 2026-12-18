@@ -505,6 +505,57 @@ fn admit_bullet(
                 decided,
             );
         }
+        // M0/M1 seed: C# `Launch` path decision.
+        let native_launch = world.projectiles.get(bullet_id).map(|projectile| {
+            let target = match projectile.target() {
+                crate::sim::projectile::ProjectileTarget::Entity(target) => target,
+                _ => 0,
+            };
+            let at = projectile.launch_target();
+            let cell = (u64::from((at.x / 256) as u16) << 32)
+                | u64::from((at.y / 256) as u16);
+            let payload = projectile.payload();
+            let weapon = payload
+                .installed_weapon()
+                .and_then(|weapon| rules.weapon_index(world.interner.resolve(weapon)))
+                .map_or(-1, |index| index as i32);
+            let warhead = rules
+                .warhead_index(world.interner.resolve(payload.warhead))
+                .map_or(-1, |index| index as i32);
+            let projectile_type = payload
+                .projectile_type()
+                .and_then(|id| rules.projectile_index(world.interner.resolve(id)))
+                .map_or(-1, |index| index as i32);
+            (
+                projectile.source_id(),
+                target,
+                cell,
+                weapon,
+                warhead,
+                projectile_type,
+            )
+        });
+        if let Some((source, target, cell, weapon, warhead, projectile_type)) = native_launch
+            && let Some(area) = crate::sim::ext_native::projectile_launch(
+                world,
+                rules,
+                bullet_id,
+                source,
+                target,
+                cell,
+                weapon,
+                warhead,
+                projectile_type,
+            )
+        {
+            crate::sim::ext_modules::projectiles::projectile_launched_from_path(
+                &mut world.ext_modules,
+                &world.projectiles,
+                now,
+                bullet_id,
+                &area,
+            );
+        }
     }
     if delivery.inviso {
         let on_bridge = bullet.target_on_bridge;

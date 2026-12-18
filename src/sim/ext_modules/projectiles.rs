@@ -538,6 +538,31 @@ pub(crate) fn projectile_launched(
     }
 }
 
+/// Bullet `id`'s path from a canonical `PathSpec` result area supplied by a
+/// non-wasm extension face. The existing `Path` constructor owns all range,
+/// point-count, kind and speed validation.
+pub(crate) fn projectile_launched_from_path(
+    ext_modules: &mut ExtModules,
+    projectiles: &ProjectileStore,
+    binary_frame: u32,
+    id: u64,
+    area: &[u8],
+) {
+    let Some(projectile) = projectiles.get(id) else {
+        return;
+    };
+    let Some(spec) = PathSpec::from_bytes(area, area.len()) else {
+        return;
+    };
+    let (start, speed) = (
+        projectile.position(),
+        i64::from(projectile.speed_leptons_per_frame()),
+    );
+    if let Some(path) = Path::new(&spec, start, speed) {
+        ext_modules.projectiles.entry(id, binary_frame).path = Some(path);
+    }
+}
+
 /// A `Fire` plan entry's module data for bullet `id`, before its
 /// launch, so `Launch` reads it ([`ModuleProjectiles::launch_with_data`]).
 pub(crate) fn module_projectile_data(

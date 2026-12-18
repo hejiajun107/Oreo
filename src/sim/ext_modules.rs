@@ -87,7 +87,152 @@ pub mod client_reads;
 mod control;
 mod decide;
 mod events;
-mod held;
+pub(crate) mod held;
+
+/// Host API `AllowType`: apply the held-type rule to a registered house and
+/// object-type index. Kept beside `ExtModules` because `held` stays private.
+pub(crate) fn host_allow_type(sim: &mut crate::sim::world::Simulation, house: u32, type_id: u32, allow: bool) {
+    sim.ext_modules.held.allow_type(house, type_id, allow);
+}
+
+/// Host API `SetVar`: write a global-scope module variable. Scoped variables
+/// need an object/house context the one-value Host API action lacks.
+pub(crate) fn host_set_var(
+    sim: &mut crate::sim::world::Simulation,
+    var: i32,
+    value: i64,
+) -> Result<(), i32> {
+    use vera20k_wasm_ext::{Status, VarScope};
+    match sim.ext_modules.vars.scope(var) {
+        None | Some(VarScope::Global) => {}
+        Some(_) => return Err(3),
+    }
+    match write_module_var(
+        &sim.substrate.entities,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &sim.houses,
+        &mut sim.trigger_runtime,
+        &mut sim.ext_modules,
+        0,
+        var,
+        value,
+    ) {
+        Ok(Status::Ok) => Ok(()),
+        Ok(_) => Err(3),
+        Err(_) => Err(5),
+    }
+}
+
+/// Host API `Modify`: add a timed/fixed modifier to an object or house via
+/// the existing `ModifierStore`. The host writes as `ModuleSource::Map`
+/// (prototype origin); modifier events and factory-rate refreshes are left to
+/// the wasm module phase.
+pub(crate) fn host_modify(
+    sim: &mut crate::sim::world::Simulation,
+    rules: &RuleSet,
+    effects: &mut FrameEffects<'_>,
+    reference: i64,
+    prop: i32,
+    op: i32,
+    value: i64,
+    frames: i32,
+    source: u64,
+    group: i32,
+) -> Result<u64, i32> {
+    use crate::sim::ext_modules::modifiers::{Modifier, ModifierOp, Stat};
+    use vera20k_wasm_ext::property_name;
+    let name = property_name(prop).unwrap_or_default();
+    let Some(stat) = Stat::wired_property(name) else {
+        return Err(4);
+    };
+    let house = match decode_ref(reference) {
+        Ok(None) => return Err(3),
+        Ok(Some(Ref::Object(id))) => {
+            if sim.entities().get(id).is_none() {
+                return Err(3);
+            }
+            None
+        }
+        Ok(Some(Ref::House(index))) => {
+            if sim.houses.order().get(index).is_none() {
+                return Err(3);
+            }
+            Some(index)
+        }
+        Ok(Some(_)) | Err(_) => return Err(6),
+    };
+    if stat.on_house() != house.is_some() {
+        return Err(3);
+    }
+    let op = match op {
+        0 => ModifierOp::Add,
+        1 => ModifierOp::Multiply,
+        2 => ModifierOp::Override,
+        _ => return Err(5),
+    };
+    let frame = sim.session.binary_frame();
+    let modifier = Modifier {
+        target: reference as u64,
+        stat,
+        op,
+        value,
+        expires: u32::try_from(frames)
+            .ok()
+            .map(|frames| frame.saturating_add(frames)),
+        source: source as i64,
+        group,
+        origin: ModuleSource::Map,
+    };
+    let handle = sim.substrate.allocate_stable_id();
+    let before = sim.ext_modules.modifiers.group_count(reference as u64, group);
+    let Some(replaced) = sim.ext_modules.modifiers.insert(
+        &mut sim.substrate.entities,
+        &mut sim.houses,
+        handle,
+        modifier,
+    ) else {
+        return Err(3);
+    };
+    if let Some(index) = house {
+        modifiers::refresh_module_house_rates(
+            &sim.substrate.entities,
+            &sim.interner,
+            &mut sim.production,
+            &sim.houses,
+            &sim.power_states,
+            rules,
+            index,
+        );
+    }
+    modifiers::refresh_rates_after_removal(
+        &sim.substrate.entities,
+        &sim.interner,
+        &mut sim.production,
+        &sim.houses,
+        &sim.power_states,
+        rules,
+        &replaced,
+    );
+    for event in ModuleEvent::modifiers_expired(&replaced) {
+        sim.raise_module_event(rules, effects, event);
+    }
+    if let Some((modifier, start)) =
+        ModuleEvent::modifier_started(&sim.ext_modules.modifiers, handle)
+    {
+        sim.raise_module_event(rules, effects, start);
+        if let Some(stacks) = ModuleEvent::modifier_stacks(
+            &sim.trigger_runtime,
+            &sim.ext_modules.modifiers,
+            &modifier,
+            handle,
+            before,
+        ) {
+            sim.raise_module_event(rules, effects, stacks);
+        }
+    }
+    Ok(handle)
+}
 mod ini_names;
 mod ini_start;
 mod ini_triggers;

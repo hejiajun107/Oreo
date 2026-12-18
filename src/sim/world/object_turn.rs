@@ -1900,7 +1900,11 @@ impl Simulation {
         // A failed visit stops the pass before the next object; the writes
         // of the visits before it remain (this is not a rollback).
         let mut walked = Ok(());
-        if !self.turn_streams || self.idle_sleep.check {
+        // Only per-object (Techno/Anim/Bullet update) hooks need the serial
+        // walk; a runtime bound only to FrameEnd/Logic/etc. keeps the
+        // parallel turn stream.
+        let native_extensions_active = crate::sim::ext_native::serial_object_hooks_active();
+        if !self.turn_streams || self.idle_sleep.check || native_extensions_active {
             let mut walk = super::sim_object_admission::LiveObjectWalk::default();
             // Match the movement pass's order even if some vehicles have
             // already parked. Only participating slots change places. An

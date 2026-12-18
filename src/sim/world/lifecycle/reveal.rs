@@ -365,6 +365,43 @@ impl Simulation {
         &mut self,
         stable_id: u64,
         request: RevealRequest,
+        context: UninitContext<'_>,
+    ) -> RevealOutcome {
+        let rules_pointer = context.rules() as *const crate::rules::ruleset::RuleSet;
+        let outcome = self.try_reveal_entity_with_context_inner(stable_id, request, context);
+        if matches!(&outcome, RevealOutcome::Revealed { .. }) {
+            // SAFETY: the rules reference stored in the context outlives this
+            // call; the raw pointer only bridges the context move into inner.
+            let rules = unsafe { &*rules_pointer };
+            crate::sim::ext_native::techno_put(self, rules, stable_id);
+            if let Some((category, owner)) = self.substrate.entities.get(stable_id).map(|entity| {
+                let owner_house = entity.owner();
+                let owner = self
+                    .houses
+                    .order()
+                    .iter()
+                    .position(|&house| house == owner_house)
+                    .map_or(0, |index| {
+                        crate::sim::ext_modules::house_ref(index) as u64
+                    });
+                (entity.category() as u32, owner)
+            }) {
+                crate::sim::ext_native::object_created(
+                    self,
+                    rules,
+                    stable_id,
+                    category,
+                    owner,
+                );
+            }
+        }
+        outcome
+    }
+
+    fn try_reveal_entity_with_context_inner(
+        &mut self,
+        stable_id: u64,
+        request: RevealRequest,
         mut context: UninitContext<'_>,
     ) -> RevealOutcome {
         let Some(entity) = self.substrate.entities.get(stable_id) else {

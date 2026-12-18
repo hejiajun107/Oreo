@@ -837,6 +837,19 @@ fn launch(
     frame_effects: &mut FrameEffects<'_>,
 ) -> Option<LaunchRoute> {
     use super::paradrop::ParaDropKind;
+    let generation = sim
+        .super_weapons
+        .get(&owner)
+        .and_then(|supers| supers.get(&sw_type_id))
+        .map_or(0, |instance| u64::from(instance.generation()));
+    crate::sim::ext_native::super_weapon_launch(
+        sim,
+        rules,
+        owner.index() as u64,
+        sw_type_id.index() as u64,
+        (u64::from(rx) << 32) | u64::from(ry),
+        generation,
+    );
     let ares = rules.ares_form();
     let launch_kind = if ares {
         sw.kind.ares_handler_kind()

@@ -14,6 +14,11 @@ use crate::sim::game_options::{GameOptions, RoomBans};
 use crate::sim::rng::SimRng;
 use crate::skirmish_modes::SkirmishGameMode;
 
+/// Headless/test convenience: the stock Battle launch session for a map and
+/// AI opponent list. Defined beside `headless_scenario::load` so the loader
+/// and tests share one constructor.
+pub use crate::headless_scenario::battle_session;
+
 /// `MPModesMD.ini` `[Battle] 1=`, the mode every fixed developer and capture
 /// launch selects.
 pub const BATTLE_MODE_ID: i32 = 1;

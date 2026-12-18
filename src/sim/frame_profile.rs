@@ -178,16 +178,20 @@ impl Drop for Area {
 /// Count the time until the guard drops toward `slot`. It costs one
 /// thread-local check when nothing is measuring, and no clock read inside
 /// an area of the same slot, whose time it already counts.
-pub(crate) fn area(slot: usize) -> Area {
-    Area {
-        outer: AREAS.with_borrow_mut(|areas| {
-            areas
-                .as_mut()
-                .filter(|areas| areas.in_object_pass)
-                .map(|areas| areas.switch_to(slot))
-        }),
+    pub(crate) fn area(slot: usize) -> Area {
+        Area {
+            outer: AREAS.with_borrow_mut(|areas| {
+                areas
+                    .as_mut()
+                    .filter(|areas| areas.in_object_pass)
+                    .and_then(|areas| {
+                        // A nested area in the slot that is already counting
+                        // reads no clock and leaves that slot's span open.
+                        (areas.current != slot).then(|| areas.switch_to(slot))
+                    })
+            }),
+        }
     }
-}
 
 /// A running [`particle_area`]. Accumulates wall time spent ticking particle
 /// systems into the frame's dedicated particle counter without changing phase

@@ -307,6 +307,7 @@ fn snapshot_restore_rejects_truncated_overlay_cell_storage() {
 
     #[derive(serde::Serialize)]
     struct OverlayGridWire {
+        violet_walls: std::collections::BTreeMap<(u16, u16), (i64, u8, u8, u8)>,
         width: u16,
         height: u16,
         cells: Vec<OverlayCell>,
@@ -314,6 +315,7 @@ fn snapshot_restore_rejects_truncated_overlay_cell_storage() {
     }
 
     let malformed_bytes = save_codec::serialize(&OverlayGridWire {
+        violet_walls: std::collections::BTreeMap::new(),
         width: 2,
         height: 1,
         cells: vec![OverlayCell::default()],
@@ -349,6 +351,7 @@ fn snapshot_restore_rejects_truncated_retained_wall_neighbor_storage() {
 
     #[derive(serde::Serialize)]
     struct OverlayGridWire {
+        violet_walls: std::collections::BTreeMap<(u16, u16), (i64, u8, u8, u8)>,
         width: u16,
         height: u16,
         cells: Vec<OverlayCell>,
@@ -356,6 +359,7 @@ fn snapshot_restore_rejects_truncated_retained_wall_neighbor_storage() {
     }
 
     let malformed_bytes = save_codec::serialize(&OverlayGridWire {
+        violet_walls: std::collections::BTreeMap::new(),
         width: 2,
         height: 1,
         cells: vec![OverlayCell::default(); 2],

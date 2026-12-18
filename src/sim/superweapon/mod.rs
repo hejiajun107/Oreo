@@ -519,6 +519,12 @@ pub struct SuperWeaponInstance {
     native_unique_id: Option<i32>,
     /// Which SuperWeaponType this instance represents (interned ID of the INI section name).
     type_id: InternedId,
+    /// Identity generation for script/event consumers. Zero for synthetic
+    /// fixtures that construct an inactive instance directly; increments every
+    /// time a grant transitions the instance from inactive to active (a fresh
+    /// grant after revocation is a new generation of the same house/type slot).
+    #[serde(default)]
+    generation: u32,
     /// Which house owns this instance.
     owner: InternedId,
     /// Whether the SW is granted (owning building exists and is alive).
@@ -984,6 +990,7 @@ impl SuperWeaponInstance {
         Self {
             native_unique_id: None,
             type_id,
+            generation: 0,
             owner,
             is_active: false,
             is_ready: false,
@@ -1019,6 +1026,15 @@ impl SuperWeaponInstance {
 
     pub(crate) const fn native_unique_id(&self) -> Option<i32> {
         self.native_unique_id
+    }
+
+    pub(crate) const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_generation_for_test(&mut self, value: u32) {
+        self.generation = value;
     }
 
     /// Launch case 10's arm (`0x006CD135..0x006CD162`).
@@ -1068,10 +1084,11 @@ impl SuperWeaponInstance {
         one_time: bool,
         on_hold: bool,
     ) -> bool {
-        if self.is_active {
-            return false;
-        }
-        self.is_active = true;
+    if self.is_active {
+        return false;
+    }
+    self.generation = self.generation.wrapping_add(1);
+    self.is_active = true;
         self.one_time = one_time;
         let frame = current_frame as i32;
         if !one_time && self.is_suspended && self.can_lose {

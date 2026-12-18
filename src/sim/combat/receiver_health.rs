@@ -144,20 +144,38 @@ impl super::object_health::ObjectHealthHost for ReceiverHealthHost<'_, '_, '_> {
     /// before Strength is written; see `sim::ext_modules::decide`.
     fn decide_damage(&mut self, damage: i32) -> i32 {
         use vera20k_wasm_ext::triggers::EVENT_TAKE_DAMAGE;
-        if !self.execute_world_callbacks
-            || !self.world.trigger_runtime.module_decides(EVENT_TAKE_DAMAGE)
-        {
+        if !self.execute_world_callbacks {
             return damage;
         }
-        let event = self.take_damage_event(damage);
-        let ask = crate::sim::ext_modules::DecideAsk::new(event, i64::from(damage), |answer| {
-            Some(answer.clamp(0, i64::from(i32::MAX)))
-        });
-        self.world
-            .decide(self.rules, ask)
-            .answer
-            .and_then(|answer| i32::try_from(answer).ok())
-            .unwrap_or(damage)
+        let mut decided = damage;
+        if self.world.trigger_runtime.module_decides(EVENT_TAKE_DAMAGE) {
+            let event = self.take_damage_event(decided);
+            let ask = crate::sim::ext_modules::DecideAsk::new(event, i64::from(decided), |answer| {
+                Some(answer.clamp(0, i64::from(i32::MAX)))
+            });
+            decided = self
+                .world
+                .decide(self.rules, ask)
+                .answer
+                .and_then(|answer| i32::try_from(answer).ok())
+                .unwrap_or(decided);
+        }
+        // C# native TakeDamage decision at the same final-damage point.
+        if let Some(native) = crate::sim::ext_native::take_damage(
+            &mut self.world,
+            self.rules,
+            self.event.target_id,
+            if self.event.attacker_id == RAD_NO_ATTACKER {
+                0
+            } else {
+                self.event.attacker_id
+            },
+            0,
+            i64::from(decided),
+        ) {
+            decided = native.clamp(0, i64::from(i32::MAX)) as i32;
+        }
+        decided
     }
 
     /// Wasm module `TakeDamage` (RFC 0001 appendix 4.3): after the Strength

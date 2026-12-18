@@ -364,6 +364,9 @@ pub struct GameSnapshot {
         deserialize_with = "deserialize_manager_stores"
     )]
     manager_stores: ManagerStores,
+    /// Deterministic state exported by loaded C# native extension runtimes.
+    #[serde(default)]
+    ext_native_state: Box<Vec<u8>>,
 }
 
 /// Custom matches resume state outside the native save body. Stock player
@@ -455,6 +458,8 @@ pub enum SnapshotError {
     MissingLocalView,
     #[error("invalid saved module projectile path")]
     InvalidModuleProjectilePath,
+    #[error("invalid native extension state: {0}")]
+    InvalidNativeExtensionState(String),
     #[error("snapshot contains an invalid simulation random number cursor")]
     InvalidRandomCursor,
     #[error("snapshot map continuation does not match the saved scenario rules and authority")]
@@ -804,6 +809,7 @@ struct GameSnapshotRef<'a> {
     scenario_resources: Option<&'a SavedScenarioResourcesRef<'a>>,
     continuation: Option<SnapshotContinuation<&'a [ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>>,
     manager_stores: ManagerStoresRef<'a>,
+    ext_native_state: Vec<u8>,
 }
 
 impl GameSnapshot {
@@ -869,6 +875,7 @@ impl GameSnapshot {
                 }
             }),
             manager_stores: ManagerStoresRef::capture(sim),
+            ext_native_state: crate::sim::ext_native::state_bytes().unwrap_or_default(),
         };
         let mut bytes = save_codec::serialize(&snapshot)?;
         if let Some(view) = local_view {
@@ -1291,6 +1298,15 @@ impl GameSnapshot {
         }
         Self::validate_admitted(&mut snapshot)?;
         snapshot.install_manager_stores();
+        if !snapshot.ext_native_state.is_empty() {
+            crate::sim::ext_native::load_state_bytes(&snapshot.ext_native_state).map_err(
+                |status| {
+                    SnapshotError::InvalidNativeExtensionState(format!(
+                        "load_state_bytes failed with status {status}"
+                    ))
+                },
+            )?;
+        }
         Ok(snapshot)
     }
 

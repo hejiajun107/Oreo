@@ -3979,6 +3979,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2",
  "simd-adler32",
  "smallvec",
  "syn 3.0.9",

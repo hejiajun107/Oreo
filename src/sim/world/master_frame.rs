@@ -364,7 +364,13 @@ impl Simulation {
             lane,
             poll_triggers,
         };
-        self.run_logic_suffix(&mut inputs, request, frame, 0, None, frame_clock)
+        let result = self.run_logic_suffix(&mut inputs, request, frame, 0, None, frame_clock);
+        if let Ok(output) = &result
+            && output.tick.frame_committed
+        {
+            crate::sim::ext_native::frame_end(self, rules, output.tick.tick as i64);
+        }
+        result
     }
 
     fn run_logic_suffix(
@@ -376,6 +382,9 @@ impl Simulation {
         finishing_step: Option<bool>,
         mut frame_clock: Option<crate::sim::frame_profile::FrameClock>,
     ) -> Result<MasterFrameOutput, FrameAdvanceError> {
+        if first_step == 0 {
+            crate::sim::ext_native::logic_update(self, inputs.rules, self.session.tick() as i64);
+        }
         for (logic_step, &step) in LOGIC_STEPS.iter().enumerate().skip(first_step) {
             let mut finish_trigger_modules = step == FrameStep::Triggers;
             if let Some(resume_modules) = finishing_step.filter(|_| logic_step == first_step) {
@@ -424,6 +433,13 @@ impl Simulation {
                     inputs,
                     frame_clock,
                 ));
+            }
+            if step == FrameStep::Factories {
+                crate::sim::ext_native::logic_late_update(
+                    self,
+                    inputs.rules,
+                    self.session.tick() as i64,
+                );
             }
             if let (Some(clock), Some(slot)) = (frame_clock.as_mut(), step.profile_slot()) {
                 clock.stamp(slot);
@@ -2261,5 +2277,37 @@ impl Simulation {
                 bridge_state_changed,
             },
         }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Simulation {
+    /// Test helper mirroring the multiplayer checksum fold without running a
+    /// full frame. Some checksum paths consume one Scenario RNG sample, so the
+    /// receiver is `&mut self` just like the production call in `run_late_region`.
+    pub(crate) fn multiplayer_frame_checksum_for_test(
+        &mut self,
+    ) -> Result<
+        crate::sim::multiplayer_checksum::MultiplayerChecksumFrame,
+        crate::sim::multiplayer_checksum::MultiplayerChecksumError,
+    > {
+        crate::sim::multiplayer_checksum::compute_multiplayer_frame_checksum(
+            &self.substrate.logic,
+            &self.substrate.display,
+            &self.substrate.entities,
+            &self.substrate.anims,
+            &self.substrate.voxel_anims,
+            &self.substrate.spotlights,
+            &self.substrate.particle_systems,
+            &self.terrain_objects,
+            &mut self.scenario_rng,
+            &self.projectiles,
+            &self.waves,
+            &self.houses,
+            self.map.smudge_grid.as_ref(),
+            &self.trigger_runtime,
+            &self.ext_modules,
+            self.session.binary_frame(),
+        )
     }
 }

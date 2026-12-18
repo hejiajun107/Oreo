@@ -587,7 +587,9 @@ impl Simulation {
         // `Launch` path, asked here, after the head, the Trailer, target
         // resolution and the frame fuse, before the candidate step. The
         // handler only reads, so nothing moves between this and the flight.
-        let module_motion = if module_flight_active(&self.trigger_runtime, &self.ext_modules) {
+        let module_motion = if module_flight_active(&self.trigger_runtime, &self.ext_modules)
+            || crate::sim::ext_native::runtime_binds_any_hook(&[22, 23])
+        {
             let shared_cell_dummy = effective_shared_cell_dummy(
                 self.map.resolved_terrain.as_ref(),
                 &self.map.shared_cell_dummy,
@@ -626,13 +628,63 @@ impl Simulation {
                     id,
                 )
                 .map(|ask| self.decide(rules, ask));
-                crate::sim::ext_modules::projectiles::projectile_motion(
+                let mut motion = crate::sim::ext_modules::projectiles::projectile_motion(
                     &mut self.ext_modules,
                     &self.projectiles,
                     now,
                     id,
                     decided,
-                )
+                );
+                if let Some(projectile) = self.projectiles.get(id) {
+                    let position = projectile.position();
+                    if let Some(step) = crate::sim::ext_native::projectile_frame(
+                        self,
+                        rules,
+                        id,
+                        i64::from(now),
+                        position.x,
+                        position.y,
+                        position.z,
+                    ) && step.handled
+                    {
+                        let current = position;
+                        let clamp_axis = |from: i32, to: i32| -> i32 {
+                            let from = i64::from(from);
+                            let low = from - 2048;
+                            let high = from + 2048;
+                            i64::from(to).clamp(low, high) as i32
+                        };
+                        motion = Some(crate::sim::projectile::ModuleMotion {
+                            velocity: (step.flags & 2 != 0).then(|| {
+                                let components = step.velocity.map(|v| {
+                                    let value = (f64::from(v) / 65536.0).clamp(-2048.0, 2048.0);
+                                    crate::util::native_x87::NativeF64Bits::from_bits(value.to_bits())
+                                });
+                                crate::sim::projectile::ProjectileVelocity::from_native(components)
+                            }),
+                            position: (step.flags & 4 != 0).then(|| {
+                                crate::sim::projectile::ProjectileCoord::new(
+                                    clamp_axis(current.x, step.position[0]),
+                                    clamp_axis(current.y, step.position[1]),
+                                    clamp_axis(current.z, step.position[2]),
+                                )
+                            }),
+                            detonate: step.flags & 1 != 0,
+                        });
+                        if step.flags & 8 != 0 {
+                            let mut data = [0u8; 16];
+                            data[..8].copy_from_slice(&step.data0.to_le_bytes());
+                            data[8..].copy_from_slice(&step.data1.to_le_bytes());
+                            crate::sim::ext_modules::projectiles::module_projectile_data(
+                                &mut self.ext_modules,
+                                now,
+                                id,
+                                data,
+                            );
+                        }
+                    }
+                }
+                motion
             } else {
                 None
             }
@@ -913,6 +965,33 @@ impl Simulation {
     /// UnInit synchronously here, so compacting removal is visible before the
     /// scheduler increments its cursor.
     pub(super) fn object_ai_visit_one_with_effects(
+        &mut self,
+        id: u64,
+        rules: &RuleSet,
+        ctx: &mut ObjectAiCtx<'_>,
+    ) -> ObjectAiOutcome {
+        // Keep the stock path free of extra entity/projectile lookups when no
+        // runtime binds the per-object Techno/Bullet update hooks.
+        if !crate::sim::ext_native::runtime_binds_any_hook(&[6, 7, 10, 11]) {
+            return self.object_ai_visit_one_with_effects_inner(id, rules, ctx);
+        }
+        let is_techno_entity = self.substrate.entities.get(id).is_some();
+        let is_projectile = self.projectiles.get(id).is_some();
+        if is_techno_entity {
+            crate::sim::ext_native::techno_update(self, rules, id);
+        } else if is_projectile {
+            crate::sim::ext_native::bullet_update(self, rules, id);
+        }
+        let outcome = self.object_ai_visit_one_with_effects_inner(id, rules, ctx);
+        if is_techno_entity {
+            crate::sim::ext_native::techno_late_update(self, rules, id);
+        } else if is_projectile {
+            crate::sim::ext_native::bullet_late_update(self, rules, id);
+        }
+        outcome
+    }
+
+    fn object_ai_visit_one_with_effects_inner(
         &mut self,
         id: u64,
         rules: &RuleSet,

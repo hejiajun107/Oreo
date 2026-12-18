@@ -460,6 +460,17 @@ impl Simulation {
         if detonations.is_empty() {
             return false;
         }
+        for detonation in detonations {
+            let cell = (u64::from((detonation.impact.x / 256) as u16) << 32)
+                | u64::from((detonation.impact.y / 256) as u16);
+            crate::sim::ext_native::bullet_detonate(
+                self,
+                rules,
+                detonation.projectile_id,
+                cell,
+                detonation.payload.warhead.index() as u64,
+            );
+        }
         let mut run =
             crate::sim::combat::world_receiver::ReceiverRun::default().with_effects(frame_effects);
         let commit = crate::sim::combat::world_receiver::commit_projectiles(

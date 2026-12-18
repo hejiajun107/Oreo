@@ -858,7 +858,7 @@ fn assert_concurrent_effects(types: [&str; 2]) {
 
     let _ares = crate::rules::ares_switch::read_ares_way(true);
     let (rules, mut sim, first_house) = world_with(concurrent_effects_rules(), 64, &[]);
-    *sim.map.overlay_grid = Some(OverlayGrid::new(64, 64));
+    sim.map.overlay_grid = Some(OverlayGrid::new(64, 64));
     sim.set_playfield_bounds_for_test(Some(crate::sim::arena_fixture::OPEN_PLAYFIELD));
     sim.set_playfield_size_height_for_test(Some(20));
     sim.resolve_rule_animation_lists(&rules);
@@ -917,8 +917,8 @@ fn assert_concurrent_effects(types: [&str; 2]) {
         .unwrap();
     restored.resolve_type_handles(&rules);
     restored.resolve_rule_animation_lists(&rules);
-    assert_eq!(*restored.lightning_storm, *sim.lightning_storm);
-    assert_eq!(*restored.psychic_dominator, *sim.psychic_dominator);
+    assert_eq!(restored.lightning_storm, sim.lightning_storm);
+    assert_eq!(restored.psychic_dominator, sim.psychic_dominator);
 
     for (run, world) in [("original", &mut sim), ("restored", &mut restored)] {
         for _ in 0..70 {

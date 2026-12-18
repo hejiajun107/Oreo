@@ -352,6 +352,7 @@ impl Simulation {
             let kind = if let Some(kind) = resumed_kind.take() {
                 Some(kind)
             } else {
+                crate::sim::ext_native::house_update(self, rules, owner.index() as u64);
                 // Ares 3.0 10024B40 (hook 0x004F8440): UpdateTogglePower
                 // 100228A0 at the head of HouseClass::Update.
                 if rules.ares() {

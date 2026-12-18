@@ -53,6 +53,62 @@ use crate::sim::world::sim_house_ownership::house_added_to_game;
 use crate::sim::world::spotlight::construct_spotlight;
 use crate::sim::world::world_spawn::entity_object_type;
 
+/// The native Hook 4 `ObjectCreated` fields computed from the revealed
+/// entity after `TechnoPut` and its safe-point drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObjectCreatedNotice {
+    category: u32,
+    owner: u64,
+}
+
+/// Test-only observation at the Hook 4 callsite (see
+/// [`Simulation::object_created_notice_after_put`] for the production guard).
+#[cfg(test)]
+mod object_created_probe {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// `(subject, category, owner)` actually handed to
+        /// `ext_native::object_created` on this thread.
+        static NOTICES: RefCell<Vec<(u64, u32, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(subject: u64, category: u32, owner: u64) {
+        NOTICES.with(|notices| notices.borrow_mut().push((subject, category, owner)));
+    }
+
+    pub(super) fn take() -> Vec<(u64, u32, u64)> {
+        NOTICES.with(|notices| std::mem::take(&mut *notices.borrow_mut()))
+    }
+}
+
+/// Test-only stand-in for the effect of commands that `OnTechnoPut` queues
+/// and `techno_put`'s safe point drains before it returns. Without a native
+/// runtime loaded, `techno_put` is a no-op; this seam lets a regression test
+/// run the real reveal path and perform the drain's `UnInit` at the exact
+/// point an `OnTechnoPut`-queued `Remove(subject)` would. Never compiled
+/// outside `cfg(test)` and unset by default.
+#[cfg(test)]
+type AfterTechnoPutHookForTest = Box<dyn FnOnce(&mut Simulation)>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_TECHNO_PUT_FOR_TEST: std::cell::RefCell<Option<AfterTechnoPutHookForTest>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn install_after_techno_put_hook_for_test(hook: impl FnOnce(&mut Simulation) + 'static) {
+    AFTER_TECHNO_PUT_FOR_TEST.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_after_techno_put_hook_for_test(sim: &mut Simulation) {
+    if let Some(hook) = AFTER_TECHNO_PUT_FOR_TEST.with(|slot| slot.borrow_mut().take()) {
+        hook(sim);
+    }
+}
+
 impl Simulation {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn trace_lifecycle_for_test(&mut self, event: LifecycleTestEvent) {
@@ -374,28 +430,58 @@ impl Simulation {
             // call; the raw pointer only bridges the context move into inner.
             let rules = unsafe { &*rules_pointer };
             crate::sim::ext_native::techno_put(self, rules, stable_id);
-            if let Some((category, owner)) = self.substrate.entities.get(stable_id).map(|entity| {
-                let owner_house = entity.owner();
-                let owner = self
-                    .houses
-                    .order()
-                    .iter()
-                    .position(|&house| house == owner_house)
-                    .map_or(0, |index| {
-                        crate::sim::ext_modules::house_ref(index) as u64
-                    });
-                (entity.category() as u32, owner)
-            }) {
+            // Test-only seam: a test may install the effect of a queued
+            // `Remove(subject)` drained by `techno_put`'s safe point here,
+            // without needing a native runtime. In production this is a no-op.
+            #[cfg(test)]
+            run_after_techno_put_hook_for_test(self);
+            if let Some(notice) = self.object_created_notice_after_put(stable_id) {
+                #[cfg(test)]
+                object_created_probe::record(stable_id, notice.category, notice.owner);
                 crate::sim::ext_native::object_created(
                     self,
                     rules,
                     stable_id,
-                    category,
-                    owner,
+                    notice.category,
+                    notice.owner,
                 );
             }
         }
         outcome
+    }
+
+    /// The Hook 4 `ObjectCreated` payload, read after `TechnoPut` (Hook 14)
+    /// and its safe-point drain. `None` suppresses the notification when the
+    /// subject is no longer a live revealed object: it left the entity store,
+    /// its `object_alive` flag was cleared, or it is queued for pending
+    /// deletion. In particular an `OnTechnoPut` callback that queues
+    /// `Remove(subject)` drains UnInit here, which fires
+    /// `TechnoRemove` (Hook 15) and `ObjectDestroyed` (Hook 5) before
+    /// `TechnoPut` returns. Firing `ObjectCreated` after that would report
+    /// Destroyed before Created for the same subject, so it is skipped.
+    ///
+    /// `owner` is the house-array position in `houses.order()` as a
+    /// `house_ref` (`HOUSE_REF_BIT | index`); an owner with no registered
+    /// house state is reported as the sentinel `0`, matching the other
+    /// house-bearing extension events, never as house index 0.
+    fn object_created_notice_after_put(&self, stable_id: u64) -> Option<ObjectCreatedNotice> {
+        let entity = self.substrate.entities.get(stable_id)?;
+        if !entity.lifecycle.object_alive || self.object_is_pending_delete(stable_id) {
+            return None;
+        }
+        let owner_house = entity.owner();
+        let owner = self
+            .houses
+            .order()
+            .iter()
+            .position(|&house| house == owner_house)
+            .map_or(0, |index| {
+                crate::sim::ext_modules::house_ref(index) as u64
+            });
+        Some(ObjectCreatedNotice {
+            category: entity.category() as u32,
+            owner,
+        })
     }
 
     fn try_reveal_entity_with_context_inner(
@@ -1324,5 +1410,178 @@ fn light_building_at_unlimbo(
             None,
             context,
         );
+    }
+}
+
+#[cfg(test)]
+mod object_created_hook_tests {
+    use super::*;
+    use crate::sim::arena_fixture::{clear_ground_ini, rival_arena};
+    use crate::sim::ext_modules::house_ref;
+    use crate::sim::world::FrameEffects;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn hook_rules() -> RuleSet {
+        RuleSet::from_ini(&clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("lifecycle hook rules")
+    }
+
+    /// A normal reveal notifies Hook 4 once with the entity's category and
+    /// its owner house encoded as `house_ref(order position)`.
+    #[test]
+    fn reveal_notifies_object_created_with_category_and_house_ref() {
+        let rules = hook_rules();
+        let mut sim = rival_arena(&rules, 0x7055_0000_0D71);
+        let _ = object_created_probe::take();
+        let id = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("MTNK reveals");
+        let american = sim.interner.get("Americans").expect("Americans interned");
+        let index = sim
+            .houses
+            .order()
+            .iter()
+            .position(|&house| house == american)
+            .expect("Americans house registered");
+        assert_eq!(
+            object_created_probe::take(),
+            vec![(id, EntityCategory::Unit as u32, house_ref(index) as u64)],
+            "ObjectCreated carries subject, category and HOUSE_REF_BIT | order index"
+        );
+    }
+
+    /// Regression: an `OnTechnoPut` callback queues `Remove(subject)`. The
+    /// 1C safe point drains it inside `techno_put`, so UnInit runs
+    /// TechnoRemove (15) and ObjectDestroyed (5) before `techno_put` returns.
+    /// Hook 4 must not then fire for the dead, pending-delete subject.
+    #[test]
+    fn on_techno_put_remove_suppresses_object_created_after_destroy() {
+        let rules = Rc::new(hook_rules());
+        let removed = Rc::new(Cell::new(None));
+        let hook_rules = Rc::clone(&rules);
+        let hook_removed = Rc::clone(&removed);
+        install_after_techno_put_hook_for_test(move |sim| {
+            let ids: Vec<u64> = sim
+                .substrate
+                .entities
+                .iter_sorted()
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(ids.len(), 1, "only the subject is live in this arena");
+            let subject = ids[0];
+            hook_removed.set(Some(subject));
+            // What the queued Remove's drain does to the subject.
+            sim.uninit_with_rules(subject, &hook_rules);
+        });
+        let mut sim = rival_arena(&rules, 0x7055_0000_0D72);
+        let _ = object_created_probe::take();
+        let id = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("MTNK still returns the stable id reveal admitted");
+        assert_eq!(
+            removed.get(),
+            Some(id),
+            "the simulated OnTechnoPut -> Remove drain ran for the subject"
+        );
+        assert!(
+            sim.object_is_pending_delete(id),
+            "the drained Remove queued the subject for pending deletion"
+        );
+        let entity = sim
+            .substrate
+            .entities
+            .get(id)
+            .expect("the dead subject is retained until the tail drain");
+        assert!(
+            !entity.lifecycle.object_alive,
+            "UnInit cleared object_alive before TechnoPut returned"
+        );
+        assert!(
+            object_created_probe::take().is_empty(),
+            "ObjectCreated must not follow ObjectDestroyed for a removed subject"
+        );
+        let started = sim.session().started();
+        sim.process_pending_delete_with(
+            &rules,
+            &mut FrameEffects::default(),
+            1,
+            started,
+        );
+        assert!(
+            sim.substrate.entities.get(id).is_none(),
+            "the subject finalized at the pending-delete drain"
+        );
+        assert!(
+            object_created_probe::take().is_empty(),
+            "finalizing the removed subject raises no deferred ObjectCreated"
+        );
+    }
+
+    /// The post-TechnoPut guard covers every non-live representation of the
+    /// subject, and keeps the house-state fallback as the sentinel `0`.
+    #[test]
+    fn object_created_guard_rejects_dead_or_queued_subjects_and_keeps_owner_fallback() {
+        let rules = hook_rules();
+        let mut sim = rival_arena(&rules, 0x7055_0000_0D73);
+        let _ = object_created_probe::take();
+        let id = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("MTNK reveals");
+        let _ = object_created_probe::take();
+        assert!(
+            sim.object_created_notice_after_put(id).is_some(),
+            "a live revealed entity with a registered owner is admitted"
+        );
+
+        // An owner with no registered HouseState is reported as 0, not the
+        // first house's reference.
+        let unknown_owner = sim.interner.intern("UnregisteredHouse");
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .expect("revealed MTNK")
+            .set_owner_for_test(unknown_owner);
+        assert_eq!(
+            sim.object_created_notice_after_put(id),
+            Some(ObjectCreatedNotice {
+                category: EntityCategory::Unit as u32,
+                owner: 0,
+            })
+        );
+
+        // Clearing object_alive alone refuses the notification even before
+        // the pending-delete ticket is added.
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .expect("revealed MTNK")
+            .lifecycle
+            .object_alive = false;
+        assert_eq!(sim.object_created_notice_after_put(id), None);
+
+        // Restoring liveness but queueing pending deletion still refuses it.
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .expect("revealed MTNK")
+            .lifecycle
+            .object_alive = true;
+        sim.uninit_with_rules(id, &rules);
+        assert!(sim.object_is_pending_delete(id));
+        assert_eq!(sim.object_created_notice_after_put(id), None);
+
+        // A subject that left the store has no payload at all.
+        sim.process_pending_delete_with(
+            &rules,
+            &mut FrameEffects::default(),
+            1,
+            sim.session().started(),
+        );
+        assert_eq!(sim.object_created_notice_after_put(id), None);
     }
 }

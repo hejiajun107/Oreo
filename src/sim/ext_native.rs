@@ -367,14 +367,24 @@ impl LoadedRuntime {
             .ok()
             .map(|ptr| std::mem::transmute::<*mut c_void, LastErrorFn>(ptr));
         let raw_descriptor = (describe)();
-        if let Some(message) = query_last_error(last_error) {
-            return Err(format!(
-                "runtime {} failed to load: {message}",
-                path.display()
-            ));
-        }
-        let descriptor = Self::validate_descriptor(raw_descriptor)
-            .map_err(|error| format!("invalid runtime {}: {error}", path.display()))?;
+        // D6: `oreo_ext_last_error()` is the root cause only when the raw
+        // descriptor is unusable (NULL, or fails validation such as an ABI-0
+        // descriptor left by a failed load). A healthy descriptor wins even
+        // if a runtime still exports a stale or informational non-empty error
+        // string; the bridge may clear or replace it at any time, so it must
+        // never reject a healthy runtime.
+        let descriptor = match Self::validate_descriptor(raw_descriptor) {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                return Err(match query_last_error(last_error) {
+                    Some(message) => format!(
+                        "runtime {} failed to load: {message} (descriptor: {error})",
+                        path.display()
+                    ),
+                    None => format!("invalid runtime {}: {error}", path.display()),
+                });
+            }
+        };
         let d = &*descriptor;
         let runtime_id = CStr::from_ptr(d.runtime_id).to_string_lossy().into_owned();
         let mut components = Vec::new();
@@ -1069,35 +1079,51 @@ fn drain_safe_commands(sim: &mut Simulation, rules: &RuleSet, frame: SafeFrame) 
                 }
                 status == 0
             }
-            SafeCommand::Action {
-                action,
-                target,
-                value,
-            } => {
-                let mut result = 0i64;
-                let status = apply_host_action(sim, rules, action, target, value, &mut result);
-                if status != 0 {
+    SafeCommand::Action {
+        action,
+        target,
+        value,
+    } => {
+        if pending_delete_entity(sim, target) {
+            log::warn!(
+                target: "oreo_ext",
+                "safe-dispatch queued action {action} target={target} skipped at drain: target is pending deletion"
+            );
+            false
+        } else {
+        let mut result = 0i64;
+        let status = apply_host_action(sim, rules, action, target, value, &mut result);
+        if status != 0 {
                     log::error!(
                         target: "oreo_ext",
                         "safe-dispatch queued action {action} failed at drain: {status}"
                     );
-                }
-                status == 0
-            }
-            SafeCommand::Set {
-                subject,
-                property,
-                value,
-            } => {
-                let status = apply_host_set(sim, rules, subject, property, value);
-                if status != 0 {
+        }
+        status == 0
+        }
+    }
+    SafeCommand::Set {
+        subject,
+        property,
+        value,
+    } => {
+        if pending_delete_entity(sim, subject) {
+            log::warn!(
+                target: "oreo_ext",
+                "safe-dispatch queued set {property} subject={subject} skipped at drain: subject is pending deletion"
+            );
+            false
+        } else {
+        let status = apply_host_set(sim, rules, subject, property, value);
+        if status != 0 {
                     log::error!(
                         target: "oreo_ext",
                         "safe-dispatch queued set {property} failed at drain: {status}"
                     );
-                }
-                status == 0
-            }
+        }
+        status == 0
+        }
+    }
             SafeCommand::Modify {
                 subject,
                 property,
@@ -1106,9 +1132,16 @@ fn drain_safe_commands(sim: &mut Simulation, rules: &RuleSet, frame: SafeFrame) 
                 frames,
                 source,
                 group,
-            } => {
-                let mut result = 0i64;
-                let status = apply_host_modify(
+    } => {
+        if pending_delete_entity(sim, subject) {
+            log::warn!(
+                target: "oreo_ext",
+                "safe-dispatch queued modify property={property} subject={subject} skipped at drain: subject is pending deletion"
+            );
+            false
+        } else {
+        let mut result = 0i64;
+        let status = apply_host_modify(
                     sim,
                     rules,
                     subject,
@@ -1125,12 +1158,20 @@ fn drain_safe_commands(sim: &mut Simulation, rules: &RuleSet, frame: SafeFrame) 
                         target: "oreo_ext",
                         "safe-dispatch queued modify failed at drain: {status}"
                     );
-                }
-                status == 0
-            }
-        };
-        let _ = applied;
+        }
+        status == 0
+        }
     }
+        };
+    let _ = applied;
+    }
+}
+
+/// True when `target` is a live entity-store slot already queued for deletion
+/// by an earlier command in this or an outer safe frame. House/cell/var
+/// reference encodings are not entity slots and are never gated here.
+fn pending_delete_entity(sim: &Simulation, target: u64) -> bool {
+    sim.substrate.entities.get(target).is_some() && sim.object_is_pending_delete(target)
 }
 
 /// Runs one Hook dispatch. The callback only reads the world through `&*`
@@ -3321,13 +3362,16 @@ fn dispatch_logic_frame_hook(
     });
 }
 
-/// Global LogicClass update notification (Hook 20), at the frame's Triggers
-/// start.
+/// Global LogicClass update notification (Hook 20), at `run_logic_suffix`
+/// entry when `first_step == 0` (prototype timing: before SessionCommands, not
+/// DP Triggers head). `frame` is the 1-based committed tick number shared
+/// with FrameEnd (Hooks 20/21 use the same convention).
 pub fn logic_update(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
     dispatch_logic_frame_hook(sim, rules, 20, frame, "LogicUpdate");
 }
 
-/// Global LogicClass late update notification (Hook 21), after Factories.
+/// Global LogicClass late update notification (Hook 21), after Factories;
+/// `frame` is the same 1-based committed tick number as Hook 20 and FrameEnd.
 pub fn logic_late_update(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
     dispatch_logic_frame_hook(sim, rules, 21, frame, "LogicLateUpdate");
 }
@@ -3537,8 +3581,36 @@ pub(crate) fn projectile_frame(
     .flatten()
 }
 
+/// wasm `ProjectileSpec` flag bit 0: `origin` (and `LaunchPayload.origin_*`)
+/// is an absolute position in leptons, not an offset from the native launch
+/// position.
+pub(crate) const LAUNCH_FLAG_ABSOLUTE_ORIGIN: i32 = 1;
+
+/// Hook 23 `Launch` input payload.
+///
+/// Bytes 0..48 are the original v0 prefix, unchanged in order and meaning.
+/// D8 appends the wasm `ProjectileSpec` fields at bytes 48..80 (append-only;
+/// prebuilt packs generated against the 48-byte prefix still read it):
+///
+/// | offset | field | wasm `ProjectileSpec` | meaning |
+/// |--------|-------|-----------------------|---------|
+/// | 0  | `subject` | – | bullet handle |
+/// | 8  | `source` | – | `Projectile::source_id()` (firers id, or 0/absent) |
+/// | 16 | `target` | `target` (object ref) | target entity id, or 0 |
+/// | 24 | `cell` | `target` (cell ref) | packed target cell `(x << 32) | y` |
+/// | 32 | `weapon_index` | `weapon` | rules index, −1 absent |
+/// | 36 | `warhead_index` | – | rules index, −1 absent |
+/// | 40 | `projectile_type_index` | `projectile_type` | rules index, −1 absent |
+/// | 44 | `padding` | – | reserved, 0 |
+/// | 48 | `data0` | `data[0..8]` | module data bytes 0..7, little-endian |
+/// | 56 | `data1` | `data[8..16]` | module data bytes 8..15, little-endian |
+/// | 64 | `flags` | `flags` | bit 0 = `origin` absolute (`LAUNCH_FLAG_ABSOLUTE_ORIGIN`) |
+/// | 68 | `origin_x` | `origin[0]` | launch position X, leptons |
+/// | 72 | `origin_y` | `origin[1]` | launch position Y, leptons |
+/// | 76 | `origin_z` | `origin[2]` | launch position Z, leptons |
 #[repr(C)]
 struct LaunchPayload {
+    // v0 prefix (bytes 0..48).
     subject: u64,
     source: u64,
     target: u64,
@@ -3547,7 +3619,19 @@ struct LaunchPayload {
     warhead_index: i32,
     projectile_type_index: i32,
     padding: i32,
+    // D8 append-only ProjectileSpec-aligned extension (bytes 48..80).
+    data0: u64,
+    data1: u64,
+    flags: i32,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
 }
+
+const _: () = assert!(
+    std::mem::size_of::<LaunchPayload>() == 80,
+    "LaunchPayload is the 48-byte v0 prefix plus the 32-byte D8 ProjectileSpec tail"
+);
 
 #[repr(C)]
 struct LaunchResult {
@@ -3561,6 +3645,73 @@ struct LaunchResult {
     padding: u32,
 }
 
+/// Validates a handled `LaunchResult` and serialises it into the canonical
+/// wasm `PathSpec` result area (32-byte header + 24 bytes per point).
+///
+/// D8 hardening: the header always carries the clamped point count, and a
+/// proposal the engine's `Path::new` would silently drop (unknown `PathKind`,
+/// a Parabola/Spiral without exactly one point, or a Spiral without a
+/// positive rotation period `param1`) is rejected with an `oreo_ext` warning
+/// instead of being handed to the path parser. A `speed` of 0 or less is a
+/// valid wasm request for the bullet's own current speed and is kept as is in
+/// the header. Returns `None` for every rejected proposal.
+fn encode_launch_result(result: &LaunchResult) -> Option<Vec<u8>> {
+    let raw_count = result.point_count;
+    let count = raw_count.clamp(0, 16) as usize;
+    if count == 0 {
+        log::warn!(
+            target: "oreo_ext",
+            "Launch proposal rejected: point_count {raw_count} leaves no points to fly (handled=1)"
+        );
+        return None;
+    }
+    if i32::try_from(count).ok() != Some(raw_count) {
+        log::warn!(
+            target: "oreo_ext",
+            "Launch proposal point_count {raw_count} clamped to {count}; the PathSpec header uses the clamped count"
+        );
+    }
+    let kind = result.kind;
+    let rejection = match kind {
+        0 | 3 => None, // Bezier and Waypoints take 1..=16 points.
+        1 if count != 1 => Some("Parabola requires exactly one point"),
+        1 => None,
+        2 if count != 1 => Some("Spiral requires exactly one point"),
+        2 if result.param1 <= 0 => Some("Spiral requires param1 > 0 (rotation period)"),
+        2 => None,
+        _ => Some("unknown PathKind (expected 0 Bezier, 1 Parabola, 2 Spiral, 3 Waypoints)"),
+    };
+    if let Some(reason) = rejection {
+        log::warn!(
+            target: "oreo_ext",
+            "Launch proposal rejected: kind {kind} point_count {count} param0 {} param1 {}: {reason}",
+            result.param0,
+            result.param1
+        );
+        return None;
+    }
+    if result.speed <= 0 {
+        // Not a rejection: wasm Path semantics use the bullet's current speed.
+        log::debug!(
+            target: "oreo_ext",
+            "Launch proposal speed {} <= 0: the bullet's current native speed is used",
+            result.speed
+        );
+    }
+    let mut out = Vec::with_capacity(32 + count * 24);
+    out.extend_from_slice(&kind.to_le_bytes());
+    // D8 fix: the header count is the clamped count that matches the points
+    // copied below, never the raw i32 from the result buffer.
+    out.extend_from_slice(&(count as i32).to_le_bytes());
+    out.extend_from_slice(&result.speed.to_le_bytes());
+    out.extend_from_slice(&result.param0.to_le_bytes());
+    out.extend_from_slice(&result.param1.to_le_bytes());
+    for value in result.points.iter().take(count * 3) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    Some(out)
+}
+
 /// M0/M1 seed for the `Launch` path decision (Hook 23). Returns a canonical
 /// wasm `PathSpec` result area (32-byte header + 24 bytes per point) when a
 /// component handles the launch, so the existing projectile path parser owns
@@ -3569,6 +3720,13 @@ struct LaunchResult {
 /// D11 chain: runtimes run once each in load order against the shared
 /// `LaunchResult`, which starts zeroed (`handled = 0`). A handled proposal is
 /// the next pack's baseline; a non-handling pack preserves it.
+///
+/// D8 payload: `data0`/`data1` are the bullet's module data bytes 0..8 and
+/// 8..16 (little-endian); `flags` is the wasm `ProjectileSpec` flag word and
+/// `origin` the launch position in leptons (the engine sets
+/// [`LAUNCH_FLAG_ABSOLUTE_ORIGIN`] because it reports absolute coordinates).
+/// The new fields are appended to the v0 argument list; the existing
+/// arguments keep their order and meaning.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn projectile_launch(
     sim: &mut Simulation,
@@ -3580,6 +3738,10 @@ pub(crate) fn projectile_launch(
     weapon_index: i32,
     warhead_index: i32,
     projectile_type_index: i32,
+    data0: u64,
+    data1: u64,
+    flags: i32,
+    origin: [i32; 3],
 ) -> Option<Vec<u8>> {
     dispatch_with_world_value(sim, rules, |state| {
         let mut payload = LaunchPayload {
@@ -3591,6 +3753,12 @@ pub(crate) fn projectile_launch(
             warhead_index,
             projectile_type_index,
             padding: 0,
+            data0,
+            data1,
+            flags,
+            origin_x: origin[0],
+            origin_y: origin[1],
+            origin_z: origin[2],
         };
         let mut result = LaunchResult {
             kind: 0,
@@ -3619,20 +3787,7 @@ pub(crate) fn projectile_launch(
         if result.handled == 0 {
             return None;
         }
-        let count = result.point_count.clamp(0, 16) as usize;
-        if count == 0 {
-            return None;
-        }
-        let mut out = Vec::with_capacity(32 + count * 24);
-        out.extend_from_slice(&result.kind.to_le_bytes());
-        out.extend_from_slice(&result.point_count.to_le_bytes());
-        out.extend_from_slice(&result.speed.to_le_bytes());
-        out.extend_from_slice(&result.param0.to_le_bytes());
-        out.extend_from_slice(&result.param1.to_le_bytes());
-        for value in result.points.iter().take(count * 3) {
-            out.extend_from_slice(&value.to_le_bytes());
-        }
-        Some(out)
+        encode_launch_result(&result)
     })
     .flatten()
 }
@@ -5466,6 +5621,100 @@ mod tests {
         let _ = sim.state_hash();
     }
 
+    /// D20 1C follow-up (QA M3): once an earlier command in the same FIFO frame
+    /// has queued an entity for deletion, later Set / entity-target Action /
+    /// Modify commands for that doomed entity are skipped at drain (with a
+    /// warning), while house-target commands such as AddMoney still apply.
+    #[test]
+    fn pending_delete_queue_gate_skips_entity_writes_but_not_house_writes() {
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("pending-delete gate rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0022);
+        let id = sim
+            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+            .expect("gate tank spawns");
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .expect("gate tank")
+            .health
+            .set(250);
+        let american = sim.houses.order().get(1).copied().expect("Americans house");
+        let credits_before = sim
+            .houses
+            .get(&american)
+            .expect("Americans state")
+            .economy()
+            .credits();
+        let house_ref = 0x0000_8000_0000_0001u64;
+        super::SAFE_FRAMES.with(|frames| {
+            frames.borrow_mut().push(super::SafeFrame {
+                queue: vec![
+                    super::SafeCommand::Remove { target: id },
+                    super::SafeCommand::Set {
+                        subject: id,
+                        property: 3,
+                        value: 500,
+                    },
+                    super::SafeCommand::Action {
+                        action: 1006,
+                        target: id,
+                        value: 10,
+                    },
+                    super::SafeCommand::Action {
+                        action: 1017,
+                        target: id,
+                        value: house_ref as i64,
+                    },
+                    super::SafeCommand::Modify {
+                        subject: id,
+                        property: 39,
+                        op: 0,
+                        value: 0x10000,
+                        frames: -1,
+                        source: id,
+                        group: 0,
+                    },
+                    super::SafeCommand::Action {
+                        action: 1015,
+                        target: house_ref,
+                        value: 25,
+                    },
+                ],
+            });
+        });
+        let frame = super::SAFE_FRAMES
+            .with(|frames| frames.borrow_mut().pop())
+            .expect("pending-delete gate frame");
+        super::drain_safe_commands(&mut sim, &rules, frame);
+        assert!(sim.object_is_pending_delete(id), "Remove marks the tank pending deletion");
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(id)
+                .expect("pending-delete tank still in store until frame end")
+                .health
+                .current(),
+            250,
+            "Set(Health,500) and Damage(10) after Remove are skipped, not applied to the doomed tank"
+        );
+        assert_eq!(
+            sim.houses
+                .get(&american)
+                .expect("Americans state")
+                .economy()
+                .credits(),
+            credits_before + 25,
+            "house-target AddMoney after Remove is not blocked by the entity pending-delete gate"
+        );
+        let _ = sim.state_hash();
+    }
+
     /// D19: Hooks 16/17 now carry a world context, so a decision component can
     /// Host Get Health and decide synchronously. The probe turns damage 40
     /// into 33 (ReceiveDamage) / 31 (TakeDamage) only when Health reads 250.
@@ -5652,7 +5901,9 @@ mod tests {
         let read_i64 = |bytes: &[u8], offset: usize| -> i64 {
             i64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("i64 slice"))
         };
-        let path = super::projectile_launch(&mut sim, &rules, 7, 101, 9, 0, -1, -1, -1)
+        let path = super::projectile_launch(
+            &mut sim, &rules, 7, 101, 9, 0, -1, -1, -1, 0, 0, 0, [0; 3],
+        )
             .expect("Launch chain path");
         assert_eq!(path.len(), 32 + 2 * 24, "two-point PathSpec result bytes");
         assert_eq!(read_i32(&path, 0), 3, "Kind stays waypoints");
@@ -5666,7 +5917,9 @@ mod tests {
         assert_eq!(points, vec![100, 200, 300, 450, 525, 600]);
         // Source 102: Alpha's alternate Kind=1, one-waypoint proposal. Beta
         // and Gamma decline and must preserve it untouched.
-        let alternate = super::projectile_launch(&mut sim, &rules, 7, 102, 9, 0, -1, -1, -1)
+        let alternate = super::projectile_launch(
+            &mut sim, &rules, 7, 102, 9, 0, -1, -1, -1, 0, 0, 0, [0; 3],
+        )
             .expect("Launch preserved proposal");
         assert_eq!(alternate.len(), 32 + 24, "one-point PathSpec result bytes");
         assert_eq!(read_i32(&alternate, 0), 1);
@@ -5680,9 +5933,190 @@ mod tests {
         assert_eq!(alt_points, vec![9, 10, 11]);
         // Source 103: no pack handles it, so no path bytes are produced.
         assert_eq!(
-            super::projectile_launch(&mut sim, &rules, 7, 103, 9, 0, -1, -1, -1),
+            super::projectile_launch(
+                &mut sim, &rules, 7, 103, 9, 0, -1, -1, -1, 0, 0, 0, [0; 3]
+            ),
             None,
             "unhandled Launch yields no path"
+        );
+        // M1 same-pack handled latch (generated dispatch `handledEver`):
+        // inside Pack.ChainB, Beta (C1) handles and Gamma (C2) clears its own
+        // copy of Handled. The pack must still write Beta's decision/proposal
+        // back. Raw cases (no prior handled pack) and prior-handled cases
+        // (Alpha first) are both covered.
+        const M1_SUBJECT: u64 = 0xBAD0_0000_0000_0001;
+        // Hooks 16/17 raw 50: Alpha declines, Beta maps 50 -> 41 and handles,
+        // Gamma clears -> 41 with Handled survives.
+        assert_eq!(
+            super::techno_receive_damage(
+                &mut sim, &rules, M1_SUBJECT, 7, 0, 50, 0, false, false, 0
+            ),
+            Some(41),
+            "M1 same-pack Hook16 raw 50 -> Beta 41 kept after Gamma clears Handled"
+        );
+        assert_eq!(
+            super::take_damage(&mut sim, &rules, M1_SUBJECT, 7, 0, 50),
+            Some(41),
+            "M1 same-pack Hook17 raw 50 -> Beta 41 kept after Gamma clears Handled"
+        );
+        // Prior-handled 100: Alpha -> 90/80, Beta -> 85/75, Gamma clears.
+        assert_eq!(
+            super::techno_receive_damage(
+                &mut sim, &rules, M1_SUBJECT, 7, 0, 100, 0, false, false, 0
+            ),
+            Some(85),
+            "M1 prior-handled Hook16: 100 -> Alpha 90 -> Beta 85 kept after Gamma clears Handled"
+        );
+        assert_eq!(
+            super::take_damage(&mut sim, &rules, M1_SUBJECT, 7, 0, 100),
+            Some(75),
+            "M1 prior-handled Hook17: 100 -> Alpha 80 -> Beta 75 kept after Gamma clears Handled"
+        );
+        // Hook 22 raw Elapsed 50: Alpha declines, Beta proposes flags 2,
+        // velocity (10,11,12), position (7,8,9), data (0xD22,0xD23); Gamma clears.
+        let m1_step = super::projectile_frame(&mut sim, &rules, M1_SUBJECT, 50, 100, 200, 300)
+            .expect("M1 ProjectileFrame raw decision");
+        assert!(
+            m1_step.handled,
+            "M1 Hook22 raw proposal survives Gamma's clear"
+        );
+        assert_eq!(m1_step.flags, 2);
+        assert_eq!(m1_step.velocity, [10 << 16, 11 << 16, 12 << 16]);
+        assert_eq!(m1_step.position, [7, 8, 9]);
+        assert_eq!((m1_step.data0, m1_step.data1), (0xD22, 0xD23));
+        // Hook 22 prior-handled Elapsed 11 with the probe subject: Alpha
+        // proposes, Beta chains (flags 6, vy 5, px 444, data1 0xBEEF), Gamma
+        // clears instead of bumping vz/pz/data0.
+        let m1_chain = super::projectile_frame(&mut sim, &rules, M1_SUBJECT, 11, 100, 200, 300)
+            .expect("M1 ProjectileFrame chained decision");
+        assert!(
+            m1_chain.handled,
+            "M1 Hook22 prior-handled proposal survives Gamma's clear"
+        );
+        assert_eq!(m1_chain.flags, 6, "Alpha 2 | Beta 4; Gamma did not chain");
+        assert_eq!(
+            m1_chain.velocity,
+            [3 << 16, 5 << 16, 5 << 16],
+            "Beta bumped Y to 5; Gamma did not bump Z to 6"
+        );
+        assert_eq!(
+            m1_chain.position,
+            [444, 222, 333],
+            "Beta replaced X; Gamma did not replace Z with 555"
+        );
+        assert_eq!(
+            (m1_chain.data0, m1_chain.data1),
+            (0x1234, 0xBEEF),
+            "Gamma did not replace Data0 with 0x5678"
+        );
+        // Hook 23 raw Source 150: Alpha declines, Beta proposes one waypoint
+        // (11,22,33) at speed 65536, Gamma clears.
+        let m1_path = super::projectile_launch(
+            &mut sim, &rules, M1_SUBJECT, 150, 0, 0, -1, -1, -1, 0, 0, 0, [0; 3],
+        )
+        .expect("M1 Launch raw path");
+        assert_eq!(m1_path.len(), 32 + 24, "one-point PathSpec");
+        assert_eq!(read_i32(&m1_path, 0), 3);
+        assert_eq!(read_i32(&m1_path, 4), 1);
+        assert_eq!(read_i64(&m1_path, 8), 65536);
+        assert_eq!(read_i64(&m1_path, 16), 0);
+        assert_eq!(read_i64(&m1_path, 24), 0);
+        let m1_points: Vec<i64> = (0..3)
+            .map(|index| read_i64(&m1_path, 32 + index * 8))
+            .collect();
+        assert_eq!(
+            m1_points,
+            vec![11, 22, 33],
+            "Beta's raw waypoint survives Gamma's clear"
+        );
+        // Hook 23 prior-handled Source 101 with the probe subject: Alpha
+        // proposes two waypoints, Beta chains (speed 98304, Param1 33,
+        // second waypoint X 450), Gamma clears instead of its normal
+        // points[4] += 25 / Param0 = 12.
+        let m1_chain_path = super::projectile_launch(
+            &mut sim, &rules, M1_SUBJECT, 101, 9, 0, -1, -1, -1, 0, 0, 0, [0; 3],
+        )
+        .expect("M1 Launch chained path");
+        assert_eq!(m1_chain_path.len(), 32 + 2 * 24);
+        assert_eq!(read_i32(&m1_chain_path, 0), 3);
+        assert_eq!(read_i32(&m1_chain_path, 4), 2);
+        assert_eq!(
+            read_i64(&m1_chain_path, 8),
+            98304,
+            "Beta raised Speed; Gamma's clear did not discard it"
+        );
+        assert_eq!(
+            read_i64(&m1_chain_path, 16),
+            11,
+            "Gamma did not replace Param0 with 12"
+        );
+        assert_eq!(read_i64(&m1_chain_path, 24), 33, "Beta set Param1");
+        let m1_chain_points: Vec<i64> = (0..6)
+            .map(|index| read_i64(&m1_chain_path, 32 + index * 8))
+            .collect();
+        assert_eq!(
+            m1_chain_points,
+            vec![100, 200, 300, 450, 500, 600],
+            "Beta moved the second waypoint X; Gamma did not move the third"
+        );
+        // D8 Launch payload: the appended ProjectileSpec-aligned tail crosses
+        // the native -> managed -> native boundary in the engine as well. The
+        // Alpha probe component (Source 104) echoes every payload field back
+        // as a four-point Bezier proposal; Beta/Gamma decline Kind != 3.
+        let echo = super::projectile_launch(
+            &mut sim,
+            &rules,
+            7,
+            104,
+            9,
+            0x0002_0003_0004,
+            2,
+            3,
+            4,
+            0x1122_3344_5566_7788,
+            0x99AA_BBCC_DDEE_FF00,
+            1,
+            [0x0102_0304, 0x0506_0708, 0x0A0B_0C0D],
+        )
+        .expect("D8 Launch payload echo");
+        assert_eq!(echo.len(), 32 + 4 * 24, "four-point Bezier PathSpec");
+        assert_eq!(read_i32(&echo, 0), 0, "echo uses Kind 0 (Bezier)");
+        assert_eq!(read_i32(&echo, 4), 4, "echo PointCount 4");
+        assert_eq!(
+            read_i64(&echo, 8),
+            0x1122_3344_5566_7788,
+            "Speed carries the Data0 bits"
+        );
+        assert_eq!(
+            read_i64(&echo, 16),
+            0x99AA_BBCC_DDEE_FF00u64 as i64,
+            "Param0 carries the Data1 bits"
+        );
+        assert_eq!(
+            read_i64(&echo, 24),
+            1,
+            "Param1 carries Flags (ABSOLUTE_ORIGIN)"
+        );
+        let echo_points: Vec<i64> = (0..12)
+            .map(|index| read_i64(&echo, 32 + index * 8))
+            .collect();
+        assert_eq!(
+            echo_points,
+            vec![
+                0x0102_0304,
+                0x0506_0708,
+                0x0A0B_0C0D,
+                9,
+                0x0002_0003_0004,
+                104,
+                2,
+                3,
+                4,
+                7,
+                0x1122_3344,
+                0x99AA_BBCC,
+            ],
+            "OriginX/Y/Z, target/cell/source, rules indexes, subject and data high halves reach managed C#"
         );
 
         // Notification/write ordering under D20 1C. Alpha, Beta and Gamma all
@@ -5733,6 +6167,161 @@ mod tests {
             credits_after - credits_before,
             11,
             "Alpha's AddMoney, queued before Beta/Gamma, still applied even though its Health write was overridden"
+        );
+        // D8: a real flying bullet through `admit_bullet`, the real flight
+        // loop and the chained managed Launch result.
+        run_d8_launch_payload_real_bullet_assertions();
+    }
+
+    /// D8: a real flying bullet's Launch goes through the engine's
+    /// `admit_bullet` callsite with the appended payload tail filled from the
+    /// bullet's own state, and the chained C# proposal is consumed by the real
+    /// flight.
+    ///
+    /// The chain packs' Alpha component treats `Flags == 1` (ABSOLUTE_ORIGIN)
+    /// with zero module data as a real bullet: it proposes a two-point
+    /// Waypoints path from the reported launch position to launch +
+    /// (-512, 0, 256) leptons (west and up, away from the eastern target) at
+    /// 200 leptons/frame. Beta adds 0.5 leptons/frame (16.16 32768), sets
+    /// Param1 = 33 and moves the destination X by +50; Gamma moves the
+    /// destination Y by +25 and sets Param0 = 12. The final PathSpec is
+    /// therefore Kind 3, two points (origin, origin + (-462, 25, 256)) and
+    /// speed 13_139_968 (200.5 leptons/frame). If any payload field were wrong
+    /// (Flags not 1, non-zero data, or an origin that is not the launch
+    /// position) Alpha would either not handle or propose a different path,
+    /// and the flight assertions fail.
+    fn run_d8_launch_payload_real_bullet_assertions() {
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[Warheads]\n0=AP\n\
+             [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [Weapons]\n0=Gun\n\
+             [Gun]\nDamage=25\nROF=30\nRange=4\nProjectile=Shell\nSpeed=10\nWarhead=AP\n\
+             [Shell]\nInviso=no\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Armor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Gun\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        ))
+        .expect("D8 real-bullet rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0032);
+        let shooter = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("D8 shooter spawns");
+        let target = sim
+            .spawn_object("MTNK", "Russians", 9, 16, 0, &rules)
+            .expect("D8 target spawns");
+        assert!(
+            crate::sim::combat::install_entity_attack_target_for_test(
+                &mut sim.substrate.entities,
+                shooter,
+                target,
+            ),
+            "D8 shooter targets the enemy tank"
+        );
+        let projectiles_before: Vec<u64> = sim.projectiles.iter().map(|(id, _)| *id).collect();
+        let mut result = 0i64;
+        assert_eq!(
+            super::apply_host_action(&mut sim, &rules, 1000, shooter, 0, &mut result),
+            0,
+            "FireWeapon(1000) admitted for the real-bullet Launch probe"
+        );
+        // The direct fire visit admits the bullet synchronously, so this is
+        // its launch position before any flight tick.
+        let (bullet, origin) = sim
+            .projectiles
+            .iter()
+            .map(|(id, projectile)| (*id, projectile.position()))
+            .find(|(id, _)| !projectiles_before.contains(id))
+            .expect("FireWeapon launched a real non-Inviso bullet");
+        assert!(
+            origin.x != 0 || origin.y != 0 || origin.z != 0,
+            "the real launch position {origin:?} is non-zero, so a zeroed origin field cannot pass"
+        );
+        assert_eq!(
+            (
+                sim.ext_modules.projectile_module_data(bullet, 0),
+                sim.ext_modules.projectile_module_data(bullet, 1)
+            ),
+            (0, 0),
+            "a plain native bullet without wasm Fire-plan data reports module data zero"
+        );
+        // Chained final proposal: p0 = origin, p1 = origin + (-462, 25, 256):
+        // Alpha's (-512, 0, 256), Beta's destination X +50, Gamma's Y +25.
+        let (dx, dy, dz) = (-462i64, 25i64, 256i64);
+        // floor(sqrt(462^2 + 25^2 + 256^2)) = floor(sqrt(279605)) = 528.
+        let length = 528i64;
+        assert!(length * length <= dx * dx + dy * dy + dz * dz);
+        assert!((length + 1) * (length + 1) > dx * dx + dy * dy + dz * dz);
+        let speed: i64 = 200 * 65_536 + 32_768; // 200.5 leptons/frame in 16.16
+        let position = |sim: &crate::sim::world::Simulation| {
+            sim.projectiles.get(bullet).map(|projectile| {
+                let at = projectile.position();
+                (i64::from(at.x), i64::from(at.y), i64::from(at.z))
+            })
+        };
+        let origin = (i64::from(origin.x), i64::from(origin.y), i64::from(origin.z));
+        // The waypoint polyline position after `frames` frames, mirroring
+        // `Path::advance`/`along_polyline`: progress is `frames * speed` in
+        // 16.16 leptons; `left = progress >> 16` is the whole leptons
+        // travelled; the first segment start -> p0 has length 0, so the
+        // bullet is on the p0 -> p1 segment at `u = left * 65536 / length`.
+        let expected_after = |frames: i64| {
+            let progress = frames * speed;
+            if progress >= length * 65_536 {
+                return (origin.0 + dx, origin.1 + dy, origin.2 + dz);
+            }
+            let left = progress / 65_536;
+            let u = left * 65_536 / length;
+            (
+                origin.0 + ((dx * u) >> 16),
+                origin.1 + ((dy * u) >> 16),
+                origin.2 + ((dz * u) >> 16),
+            )
+        };
+        // The chained path is 528 leptons long at 200.5 leptons/frame: frames
+        // 1 and 2 are on the segment (origin + (-175, 9, 96) and origin +
+        // (-351, 18, 194)); on frame 3 progress (39_419_904) passes
+        // length * 65536 (34_603_008), so the bullet reaches the end and
+        // detonates. The native straight flight east to the adjacent target
+        // would instead hit the target on frame 1 (the pre-D8 behaviour).
+        let mut frames = 0i64;
+        let mut saw_flight = false;
+        let mut trace: Vec<String> = Vec::new();
+        while frames < 12 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+            frames += 1;
+            match position(&sim) {
+                Some(at) => {
+                    saw_flight = true;
+                    trace.push(format!(
+                        "frame {frames}: at {at:?}, expected {:?}",
+                        expected_after(frames)
+                    ));
+                    assert_eq!(
+                        at,
+                        expected_after(frames),
+                        "flight frame {frames} follows the chained Launch PathSpec from the real launch origin {origin:?}; trace {trace:?}"
+                    );
+                }
+                None => {
+                    trace.push(format!(
+                        "frame {frames}: bullet gone, target health {:?}",
+                        sim.substrate.entities.get(target).map(|e| e.health.current())
+                    ));
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_flight,
+            "the real bullet flew at least one frame on the Launch path from origin {origin:?}; trace {trace:?}"
+        );
+        assert_eq!(frames, 3, "the chained path end is reached on the third flight frame");
+        assert!(
+            position(&sim).is_none(),
+            "the real bullet detonated at the chained path's end (not left flying or steered by native flight)"
         );
     }
 
@@ -6205,5 +6794,209 @@ mod tests {
             best_ms,
             best_ms * 1000.0 / ticks as f64
         );
+    }
+
+    fn launch_result_for_test(
+        kind: i32,
+        point_count: i32,
+        speed: i64,
+        param0: i64,
+        param1: i64,
+    ) -> super::LaunchResult {
+        let mut result = super::LaunchResult {
+            kind,
+            point_count,
+            speed,
+            param0,
+            param1,
+            points: [0; 48],
+            handled: 1,
+            padding: 0,
+        };
+        for (index, value) in result.points.iter_mut().enumerate() {
+            *value = 0x1000_0000_i64 + index as i64;
+        }
+        result
+    }
+
+    /// D8 ABI: the Hook 23 Launch input payload is the original 48-byte v0
+    /// prefix followed by the 32-byte wasm `ProjectileSpec`-aligned tail.
+    /// Every field keeps its exact offset; the tail is append-only.
+    #[test]
+    fn launch_payload_layout_is_append_only_projectile_spec_tail() {
+        use std::mem::{offset_of, size_of};
+        use super::LaunchPayload as P;
+        assert_eq!(size_of::<P>(), 80, "48-byte v0 prefix + 32-byte tail");
+        // v0 prefix: unchanged order and offsets.
+        assert_eq!(offset_of!(P, subject), 0);
+        assert_eq!(offset_of!(P, source), 8);
+        assert_eq!(offset_of!(P, target), 16);
+        assert_eq!(offset_of!(P, cell), 24);
+        assert_eq!(offset_of!(P, weapon_index), 32);
+        assert_eq!(offset_of!(P, warhead_index), 36);
+        assert_eq!(offset_of!(P, projectile_type_index), 40);
+        assert_eq!(offset_of!(P, padding), 44);
+        // D8 tail: data[16] as two little-endian u64 halves, flags, origin[3].
+        assert_eq!(offset_of!(P, data0), 48);
+        assert_eq!(offset_of!(P, data1), 56);
+        assert_eq!(offset_of!(P, flags), 64);
+        assert_eq!(offset_of!(P, origin_x), 68);
+        assert_eq!(offset_of!(P, origin_y), 72);
+        assert_eq!(offset_of!(P, origin_z), 76);
+        assert_eq!(super::LAUNCH_FLAG_ABSOLUTE_ORIGIN, 1);
+
+        // Byte view: little-endian halves reconstruct the wasm data[16] bytes.
+        let payload = P {
+            subject: 0x0102_0304_0506_0708,
+            source: 0x1112_1314_1516_1718,
+            target: 0x2122_2324_2526_2728,
+            cell: 0x3132_3334_3536_3738,
+            weapon_index: 0x4142_4344,
+            warhead_index: 0x5152_5354,
+            projectile_type_index: 0x6162_6364,
+            padding: 0,
+            data0: 0x1122_3344_5566_7788,
+            data1: 0x99AA_BBCC_DDEE_FF00,
+            flags: super::LAUNCH_FLAG_ABSOLUTE_ORIGIN,
+            origin_x: 0x0102_0304,
+            origin_y: 0x0506_0708,
+            origin_z: 0x0A0B_0C0D,
+        };
+        let bytes: [u8; 80] = unsafe { std::mem::transmute(payload) };
+        assert_eq!(&bytes[0..8], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&bytes[8..16], &0x1112_1314_1516_1718u64.to_le_bytes());
+        assert_eq!(&bytes[16..24], &0x2122_2324_2526_2728u64.to_le_bytes());
+        assert_eq!(&bytes[24..32], &0x3132_3334_3536_3738u64.to_le_bytes());
+        assert_eq!(&bytes[32..36], &0x4142_4344i32.to_le_bytes());
+        assert_eq!(&bytes[36..40], &0x5152_5354i32.to_le_bytes());
+        assert_eq!(&bytes[40..44], &0x6162_6364i32.to_le_bytes());
+        assert_eq!(&bytes[44..48], &[0; 4]);
+        assert_eq!(&bytes[48..56], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&bytes[56..64], &0x99AA_BBCC_DDEE_FF00u64.to_le_bytes());
+        assert_eq!(&bytes[64..68], &1i32.to_le_bytes());
+        assert_eq!(&bytes[68..72], &0x0102_0304i32.to_le_bytes());
+        assert_eq!(&bytes[72..76], &0x0506_0708i32.to_le_bytes());
+        assert_eq!(&bytes[76..80], &0x0A0B_0C0Di32.to_le_bytes());
+    }
+
+    /// D8: a handled Launch result whose raw point_count was clamped must put
+    /// the clamped count in the PathSpec header and copy exactly that many
+    /// points, so the result area is always a canonical PathSpec.
+    #[test]
+    fn d8_launch_result_header_uses_clamped_point_count() {
+        use vera20k_wasm_ext::decide::PathSpec;
+        // Raw 17 clamps to 16: header 16, 16 points, 32 + 16*24 bytes.
+        let area = super::encode_launch_result(&launch_result_for_test(3, 17, 65536, 1, 2))
+            .expect("17 raw points clamp to a 16-point path");
+        assert_eq!(area.len(), 32 + 16 * 24);
+        assert_eq!(i32::from_le_bytes(area[0..4].try_into().unwrap()), 3);
+        assert_eq!(
+            i32::from_le_bytes(area[4..8].try_into().unwrap()),
+            16,
+            "the header carries the clamped count, never raw 17"
+        );
+        assert_eq!(i64::from_le_bytes(area[8..16].try_into().unwrap()), 65536);
+        assert_eq!(i64::from_le_bytes(area[16..24].try_into().unwrap()), 1);
+        assert_eq!(i64::from_le_bytes(area[24..32].try_into().unwrap()), 2);
+        let spec = PathSpec::from_bytes(&area, area.len()).expect("canonical wasm PathSpec");
+        assert_eq!(spec.kind, 3);
+        assert_eq!(spec.points.len(), 16);
+        assert_eq!(spec.points[0], [0x1000_0000, 0x1000_0001, 0x1000_0002]);
+        assert_eq!(spec.points[15], [0x1000_002D, 0x1000_002E, 0x1000_002F]);
+        // 0 and every negative raw count yield no path at all.
+        for raw in [0, -1, -16, i32::MIN] {
+            assert!(
+                super::encode_launch_result(&launch_result_for_test(3, raw, 65536, 0, 0))
+                    .is_none(),
+                "raw point_count {raw} must be rejected"
+            );
+        }
+    }
+
+    /// D8: invalid PathKind / point-count shapes are rejected with an
+    /// oreo_ext warning instead of producing a PathSpec the engine's
+    /// `Path::new` would silently drop.
+    #[test]
+    fn d8_launch_result_rejects_invalid_kind_and_point_shapes() {
+        // Unknown kinds, including negative values (u8::try_from fails).
+        for kind in [4, 9, 22, -1, i32::MAX, i32::MIN] {
+            assert!(
+                super::encode_launch_result(&launch_result_for_test(kind, 1, 65536, 0, 0))
+                    .is_none(),
+                "kind {kind} must be rejected"
+            );
+        }
+        // Parabola: exactly one point (2 or 16 points are rejected).
+        for count in [2, 16] {
+            assert!(
+                super::encode_launch_result(&launch_result_for_test(1, count, 65536, 100, 0))
+                    .is_none(),
+                "Parabola with {count} points must be rejected"
+            );
+        }
+        let parabola =
+            super::encode_launch_result(&launch_result_for_test(1, 1, 65536, 100, 0))
+                .expect("one-point Parabola");
+        assert_eq!(parabola.len(), 56);
+        assert_eq!(i32::from_le_bytes(parabola[0..4].try_into().unwrap()), 1);
+        // Spiral: exactly one point and a positive rotation period param1.
+        assert!(
+            super::encode_launch_result(&launch_result_for_test(2, 2, 65536, 64, 8)).is_none(),
+            "Spiral with two points must be rejected"
+        );
+        for period in [0, -1, i64::MIN] {
+            assert!(
+                super::encode_launch_result(&launch_result_for_test(2, 1, 65536, 64, period))
+                    .is_none(),
+                "Spiral with param1 {period} must be rejected"
+            );
+        }
+        let spiral =
+            super::encode_launch_result(&launch_result_for_test(2, 1, 65536, 64, 8))
+                .expect("Spiral with a positive period");
+        assert_eq!(spiral.len(), 56);
+        assert_eq!(i32::from_le_bytes(spiral[0..4].try_into().unwrap()), 2);
+        assert_eq!(i64::from_le_bytes(spiral[16..24].try_into().unwrap()), 64);
+        assert_eq!(i64::from_le_bytes(spiral[24..32].try_into().unwrap()), 8);
+        // Bezier (0) and Waypoints (3) accept 1..=16 points.
+        for kind in [0, 3] {
+            for count in [1, 2, 16] {
+                let area =
+                    super::encode_launch_result(&launch_result_for_test(kind, count, 65536, 0, 0))
+                        .unwrap_or_else(|| panic!("kind {kind} with {count} points is valid"));
+                assert_eq!(area.len(), 32 + count as usize * 24);
+                assert_eq!(
+                    i32::from_le_bytes(area[4..8].try_into().unwrap()),
+                    count
+                );
+                assert!(
+                    vera20k_wasm_ext::decide::PathSpec::from_bytes(&area, area.len()).is_some(),
+                    "canonical PathSpec for kind {kind} count {count}"
+                );
+            }
+        }
+    }
+
+    /// D8: speed <= 0 is not an invalid path; the wasm `Path` semantics use
+    /// the bullet's own current speed. The header keeps the requested value
+    /// so the engine's `Path::new` applies that fallback.
+    #[test]
+    fn d8_launch_result_zero_or_negative_speed_is_native_speed_fallback() {
+        use vera20k_wasm_ext::decide::PathSpec;
+        for speed in [0i64, -1, -65536, i64::MIN] {
+            let area = super::encode_launch_result(&launch_result_for_test(3, 1, speed, 0, 0))
+                .unwrap_or_else(|| panic!("speed {speed} selects the native speed fallback"));
+            assert_eq!(area.len(), 56);
+            assert_eq!(
+                i64::from_le_bytes(area[8..16].try_into().unwrap()),
+                speed,
+                "requested speed is kept for Path::new"
+            );
+            let spec = PathSpec::from_bytes(&area, area.len()).expect("canonical PathSpec");
+            assert_eq!(spec.speed, speed);
+        }
+        let fast = super::encode_launch_result(&launch_result_for_test(3, 1, 98304, 0, 0))
+            .expect("positive speed");
+        assert_eq!(i64::from_le_bytes(fast[8..16].try_into().unwrap()), 98304);
     }
 }

@@ -506,6 +506,19 @@ fn admit_bullet(
             );
         }
         // M0/M1 seed: C# `Launch` path decision.
+        // D8: the payload's ProjectileSpec-aligned tail comes from the
+        // bullet's own state at this call:
+        // - data[16]: the module-projectile data table entry (`Data0` bytes
+        //   0..8, `Data1` bytes 8..16, little-endian). It holds the wasm `Fire`
+        //   plan's `spec.data` seeded before admission (or a `SET_DATA` step);
+        //   a bullet without an entry reports zeros.
+        // - flags: bit 0 ABSOLUTE_ORIGIN, because `origin` below is absolute.
+        // - origin[3]: the bullet's launch position in leptons (the same
+        //   position the path starts from).
+        let (module_data0, module_data1) = (
+            world.ext_modules.projectile_module_data(bullet_id, 0) as u64,
+            world.ext_modules.projectile_module_data(bullet_id, 1) as u64,
+        );
         let native_launch = world.projectiles.get(bullet_id).map(|projectile| {
             let target = match projectile.target() {
                 crate::sim::projectile::ProjectileTarget::Entity(target) => target,
@@ -526,6 +539,7 @@ fn admit_bullet(
                 .projectile_type()
                 .and_then(|id| rules.projectile_index(world.interner.resolve(id)))
                 .map_or(-1, |index| index as i32);
+            let position = projectile.position();
             (
                 projectile.source_id(),
                 target,
@@ -533,9 +547,10 @@ fn admit_bullet(
                 weapon,
                 warhead,
                 projectile_type,
+                [position.x, position.y, position.z],
             )
         });
-        if let Some((source, target, cell, weapon, warhead, projectile_type)) = native_launch
+        if let Some((source, target, cell, weapon, warhead, projectile_type, origin)) = native_launch
             && let Some(area) = crate::sim::ext_native::projectile_launch(
                 world,
                 rules,
@@ -546,6 +561,10 @@ fn admit_bullet(
                 weapon,
                 warhead,
                 projectile_type,
+                module_data0,
+                module_data1,
+                crate::sim::ext_native::LAUNCH_FLAG_ABSOLUTE_ORIGIN,
+                origin,
             )
         {
             crate::sim::ext_modules::projectiles::projectile_launched_from_path(

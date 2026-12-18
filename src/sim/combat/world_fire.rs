@@ -2154,6 +2154,70 @@ fn fireat_attached_system(
     )
 }
 
+/// Hook 18 `TechnoFireAt` payload as the engine actually fills it at
+/// [`emit_admitted_fire`]'s entry.
+///
+/// - `subject` is the firing object's stable ID.
+/// - `target` is the target object's ID for [`TargetKind::Entity`]. Cell
+///   targets (force-fire on the ground) carry no object reference and are
+///   reported as `0`, the same sentinel as "no target"; the `u64` has no tag
+///   or kind field in this ABI, so a cell coordinate is not encoded here.
+/// - `weapon_index` is [`combat_weapon::SelectedWeapon::module_slot`]: the
+///   native weapon-array index the shot selected (not restricted to 0/1;
+///   garrison/occupant and multi-slot selections keep their own index), with
+///   a Battle Bunker air-target shot normalized to `1` even though its native
+///   selection index is `BUNKER_AIR_WEAPON`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TechnoFireAtNotice {
+    pub(super) subject: u64,
+    pub(super) target: u64,
+    pub(super) weapon_index: i32,
+}
+
+impl TechnoFireAtNotice {
+    fn new(subject: u64, target: TargetKind, module_slot: i64) -> Self {
+        Self {
+            subject,
+            // `TargetKind::object_id` is `Some` only for an object target; a
+            // cell target intentionally maps to the `0` sentinel.
+            target: target.object_id().unwrap_or(0),
+            // `module_slot` is already an `i32` native index or the forced
+            // regular-secondary slot `1`; the narrowing matches the old
+            // callsite.
+            weapon_index: module_slot as i32,
+        }
+    }
+
+    /// Read the notification fields from the admitted shot before launch math.
+    fn for_shot(shot: &AdmittedFire<'_>) -> Self {
+        Self::new(
+            shot.snap.stable_id,
+            shot.snap.target,
+            shot.selected.module_slot(),
+        )
+    }
+}
+
+/// Test-only observation at the Hook 18 callsite. Compiled only under
+/// `cfg(test)`; it never changes dispatch or state.
+#[cfg(test)]
+mod fire_at_hook_trace {
+    use super::TechnoFireAtNotice;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static NOTICES: RefCell<Vec<TechnoFireAtNotice>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(notice: TechnoFireAtNotice) {
+        NOTICES.with(|notices| notices.borrow_mut().push(notice));
+    }
+
+    pub(super) fn take() -> Vec<TechnoFireAtNotice> {
+        NOTICES.with(|notices| std::mem::take(&mut *notices.borrow_mut()))
+    }
+}
+
 pub(super) fn emit_admitted_fire(
     world: &mut Simulation,
     rules: &RuleSet,
@@ -2166,15 +2230,21 @@ pub(super) fn emit_admitted_fire(
     // M0/M1 seed: DP `OnFire`-style pre-fire notification at the FireAt
     // emission entry. This is deliberately before the shot's launch math and
     // before the wasm `Fire` delivered event; it has no decision result.
+    //
+    // The notification is emitted for every shot handed to this function by
+    // an admitting caller, including a shot one of the post-entry gates below
+    // refuses before launch (for example a target that went into limbo).
+    // Shots refused during admission/fire-plan/range never reach this entry
+    // and therefore do not notify.
+    let notice = TechnoFireAtNotice::for_shot(&shot);
+    #[cfg(test)]
+    fire_at_hook_trace::record(notice);
     crate::sim::ext_native::techno_fire_at(
         world,
         rules,
-        shot.snap.stable_id,
-        match shot.snap.target {
-            TargetKind::Entity(id) => id,
-            _ => 0,
-        },
-        shot.selected.module_slot() as i32,
+        notice.subject,
+        notice.target,
+        notice.weapon_index,
     );
     // Infantry51DF70 clears68D for every direct FireAt caller, including
     // Guard521432 and a launch subsequently refused by Techno6FDD50.
@@ -4811,5 +4881,268 @@ mod ares_heal_drop_tests {
         assert!(!drops(&world), "a damaged vehicle stays the target");
         health(&mut world, 300);
         assert!(drops(&world), "a healthy one goes");
+    }
+}
+
+#[cfg(test)]
+mod techno_fire_at_hook_tests {
+    use super::*;
+    use crate::sim::arena_fixture::{clear_ground_ini, rival_arena};
+    use crate::sim::world::intern_rule_type_ids;
+
+    fn fire_hook_rules() -> RuleSet {
+        RuleSet::from_ini(&clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\nPrimary=Gun\n\
+             [Gun]\nDamage=5\nROF=20\nRange=6\nProjectile=InvisibleLow\nWarhead=SA\nSpeed=100\n\
+             [SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+        ))
+        .expect("fire-at hook rules")
+    }
+
+    fn selected_weapon<'a>(
+        rules: &'a RuleSet,
+        slot: combat_weapon::WeaponSlot,
+        index: i32,
+    ) -> combat_weapon::SelectedWeapon<'a> {
+        let weapon = rules.weapon("Gun").expect("Gun weapon");
+        let warhead = rules.weapon_warhead(weapon).expect("Gun warhead");
+        combat_weapon::SelectedWeapon {
+            weapon_id: "Gun",
+            weapon,
+            warhead,
+            slot,
+            index,
+            air_garrison: None,
+        }
+    }
+
+    fn shot_with<'a>(
+        world: &Simulation,
+        rules: &'a RuleSet,
+        firer: u64,
+        target: TargetKind,
+        selected: combat_weapon::SelectedWeapon<'a>,
+    ) -> AdmittedFire<'a> {
+        let actor = world.substrate.entities.get(firer).expect("firing actor");
+        AdmittedFire {
+            snap: build_attacker_snapshot(actor, target, None),
+            obj: rules.object("MTNK").expect("MTNK object type"),
+            selected,
+            target_coords: (0, 0, SimFixed::from_num(128), SimFixed::from_num(128)),
+            target_type_ref: actor.type_ref(),
+            is_garrison: false,
+        }
+    }
+
+    /// Hook 18 payload mapping: an object target carries its stable ID, a
+    /// cell target maps to the `0` sentinel, and `weapon_index` is the
+    /// selected weapon's `module_slot` -- including native indices beyond
+    /// 0/1 and the Battle Bunker air shot's normalization to `1`.
+    #[test]
+    fn notice_maps_target_kind_and_selected_weapons_module_slot() {
+        let rules = fire_hook_rules();
+        let mut world = rival_arena(&rules, 0x7055_0000_0D76);
+        intern_rule_type_ids(&mut world.interner, &rules);
+        world.resolve_type_handles(&rules);
+        let firer = world
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("firer spawns");
+        let target = world
+            .spawn_object("MTNK", "Russians", 10, 16, 0, &rules)
+            .expect("target spawns");
+        let primary = combat_weapon::WeaponSlot::Primary;
+        let secondary = combat_weapon::WeaponSlot::Secondary;
+
+        let object_target = shot_with(
+            &world,
+            &rules,
+            firer,
+            TargetKind::Entity(target),
+            selected_weapon(&rules, primary, 0),
+        );
+        assert_eq!(
+            TechnoFireAtNotice::for_shot(&object_target),
+            TechnoFireAtNotice {
+                subject: firer,
+                target,
+                weapon_index: 0,
+            }
+        );
+
+        let secondary_slot = shot_with(
+            &world,
+            &rules,
+            firer,
+            TargetKind::Entity(target),
+            selected_weapon(&rules, secondary, 1),
+        );
+        assert_eq!(
+            TechnoFireAtNotice::for_shot(&secondary_slot).weapon_index,
+            1
+        );
+
+        // The native weapon-array index is not restricted to 0/1.
+        let multi_slot = shot_with(
+            &world,
+            &rules,
+            firer,
+            TargetKind::Entity(target),
+            selected_weapon(&rules, primary, 5),
+        );
+        assert_eq!(
+            TechnoFireAtNotice::for_shot(&multi_slot),
+            TechnoFireAtNotice {
+                subject: firer,
+                target,
+                weapon_index: 5,
+            },
+            "module_slot keeps the native selected index"
+        );
+
+        // Battle Bunker air shots normalize to the regular secondary slot 1.
+        let bunker_air = shot_with(
+            &world,
+            &rules,
+            firer,
+            TargetKind::Entity(target),
+            selected_weapon(
+                &rules,
+                combat_weapon::WeaponSlot::BunkerAir,
+                combat_weapon::BUNKER_AIR_WEAPON,
+            ),
+        );
+        assert_eq!(
+            TechnoFireAtNotice::for_shot(&bunker_air),
+            TechnoFireAtNotice {
+                subject: firer,
+                target,
+                weapon_index: 1,
+            },
+            "BunkerAir module_slot is 1, not the native BUNKER_AIR_WEAPON index"
+        );
+
+        // A ground-cell target has no object ID and is reported as 0.
+        let cell_target = shot_with(
+            &world,
+            &rules,
+            firer,
+            TargetKind::Cell(13, 9),
+            selected_weapon(&rules, primary, 2),
+        );
+        assert_eq!(
+            TechnoFireAtNotice::for_shot(&cell_target),
+            TechnoFireAtNotice {
+                subject: firer,
+                target: 0,
+                weapon_index: 2,
+            },
+            "cell targets and no target both use target sentinel 0"
+        );
+    }
+
+    /// The notification sits at `emit_admitted_fire` entry: a shot handed to
+    /// emission notifies once with the real mapped payload, even when a
+    /// post-entry gate (here an entity target that went into limbo) refuses
+    /// it before any bullet is created.
+    #[test]
+    fn emit_entry_notifies_once_with_entity_target_and_actual_weapon_slot() {
+        let rules = fire_hook_rules();
+        let mut world = rival_arena(&rules, 0x7055_0000_0D77);
+        intern_rule_type_ids(&mut world.interner, &rules);
+        world.resolve_type_handles(&rules);
+        let firer = world
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("firer spawns");
+        let target = world
+            .spawn_object("MTNK", "Russians", 10, 16, 0, &rules)
+            .expect("target spawns");
+        world
+            .substrate
+            .entities
+            .get_mut(target)
+            .expect("target entity")
+            .lifecycle
+            .set_in_limbo_for_test(true);
+        let shot = shot_with(
+            &world,
+            &rules,
+            firer,
+            TargetKind::Entity(target),
+            selected_weapon(&rules, combat_weapon::WeaponSlot::Primary, 5),
+        );
+        let _ = fire_at_hook_trace::take();
+        let mut out = CombatEmit::default();
+        let launched = emit_admitted_fire(
+            &mut world,
+            &rules,
+            shot,
+            17,
+            &mut out,
+            None,
+            &mut FrameEffects::default(),
+        );
+        assert_eq!(
+            launched, None,
+            "the in-limbo entity target is refused after the entry notification"
+        );
+        assert!(
+            out.fire_events.is_empty(),
+            "no bullet or fire event was created for the refused shot"
+        );
+        assert_eq!(
+            fire_at_hook_trace::take(),
+            vec![TechnoFireAtNotice {
+                subject: firer,
+                target,
+                weapon_index: 5,
+            }],
+            "exactly one Hook 18 notice, carrying the mapped payload at entry"
+        );
+    }
+
+    /// A shot refused before emission (here an entity target that is neither
+    /// a live entity nor a terrain object) never reaches `emit_admitted_fire`
+    /// and therefore raises no Hook 18 notification at all.
+    #[test]
+    fn shot_refused_before_emission_never_notifies_techno_fire_at() {
+        let rules = fire_hook_rules();
+        let mut world = rival_arena(&rules, 0x7055_0000_0D78);
+        intern_rule_type_ids(&mut world.interner, &rules);
+        world.resolve_type_handles(&rules);
+        let firer = world
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("firer spawns");
+        let actor = world.substrate.entities.get(firer).expect("firing actor");
+        let snapshot = build_attacker_snapshot(actor, TargetKind::Entity(9_999), None);
+        let _ = fire_at_hook_trace::take();
+        let mut out = CombatEmit::default();
+        let mut effects = FrameEffects::default();
+        let reach = resolve_attacker_fire(
+            &mut world,
+            &rules,
+            None,
+            &snapshot,
+            false,
+            17,
+            false,
+            &mut out,
+            &mut effects,
+        );
+        assert!(
+            reach.code.is_none(),
+            "the missing target ends the shot before FireAt's own error query"
+        );
+        assert_eq!(
+            out.remove_attack,
+            vec![firer],
+            "the caller clears the stale attack order instead of emitting"
+        );
+        assert!(out.fire_events.is_empty(), "no shot was emitted");
+        assert!(
+            fire_at_hook_trace::take().is_empty(),
+            "a pre-emission refusal raises no TechnoFireAt notification"
+        );
     }
 }

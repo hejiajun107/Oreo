@@ -365,11 +365,10 @@ impl Simulation {
             poll_triggers,
         };
         let result = self.run_logic_suffix(&mut inputs, request, frame, 0, None, frame_clock);
-        if let Ok(output) = &result
-            && output.tick.frame_committed
-        {
-            crate::sim::ext_native::frame_end(self, rules, output.tick.tick as i64);
-        }
+        // Hook 1 `FrameEnd` is dispatched by `finish_master_frame` for every
+        // committed frame, including frames completed through a resume path
+        // (`resume_after_trigger_movie`, outcome/network waits and failure
+        // tail) that does not return through this function.
         result
     }
 
@@ -383,7 +382,15 @@ impl Simulation {
         mut frame_clock: Option<crate::sim::frame_profile::FrameClock>,
     ) -> Result<MasterFrameOutput, FrameAdvanceError> {
         if first_step == 0 {
-            crate::sim::ext_native::logic_update(self, inputs.rules, self.session.tick() as i64);
+            // Hook frame convention: Hooks 1, 20 and 21 all carry the
+            // 1-based ordinal of the tick being executed, i.e. the value
+            // `session.tick()` reaches at `complete_tick(execute_tick)`
+            // (FrameCommit). The commit itself happens late, so at this
+            // pre-commit point that ordinal is `session.tick() + 1`.
+            let hook_frame = self.session.tick().saturating_add(1) as i64;
+            #[cfg(test)]
+            hook_frame_trace::record("LogicUpdate", hook_frame);
+            crate::sim::ext_native::logic_update(self, inputs.rules, hook_frame);
         }
         for (logic_step, &step) in LOGIC_STEPS.iter().enumerate().skip(first_step) {
             let mut finish_trigger_modules = step == FrameStep::Triggers;
@@ -435,10 +442,15 @@ impl Simulation {
                 ));
             }
             if step == FrameStep::Factories {
+                // Same committed-tick ordinal as LogicUpdate and FrameEnd:
+                // `session.tick()` is still the pre-commit N here.
+                let hook_frame = self.session.tick().saturating_add(1) as i64;
+                #[cfg(test)]
+                hook_frame_trace::record("LogicLateUpdate", hook_frame);
                 crate::sim::ext_native::logic_late_update(
                     self,
                     inputs.rules,
-                    self.session.tick() as i64,
+                    hook_frame,
                 );
             }
             if let (Some(clock), Some(slot)) = (frame_clock.as_mut(), step.profile_slot()) {
@@ -2259,7 +2271,7 @@ impl Simulation {
         }
         // Resuming a suspended frame can transfer ownership in its remaining tail.
         ownership_changed |= std::mem::take(&mut self.ownership_changed_since_output);
-        MasterFrameOutput {
+        let output = MasterFrameOutput {
             network_failure: None,
             network_waiting: false,
             outcome_waiting: false,
@@ -2276,7 +2288,19 @@ impl Simulation {
                 ownership_changed,
                 bridge_state_changed,
             },
+        };
+        // Hook 1 `FrameEnd`: one dispatch per committed frame, after the tick
+        // commit/pending-delete drain and the frame's hashing/animation
+        // tail. This is the single dispatch point so a frame committed by a
+        // trigger-movie, outcome-wait or network resume also notifies, with
+        // the same committed-tick ordinal as Hooks 20/21 and no duplicate on
+        // the initial attempt. Non-committed frames never reach here.
+        if frame_committed {
+            #[cfg(test)]
+            hook_frame_trace::record("FrameEnd", output.tick.tick as i64);
+            crate::sim::ext_native::frame_end(self, rules, output.tick.tick as i64);
         }
+        output
     }
 }
 
@@ -2309,5 +2333,176 @@ impl Simulation {
             &self.ext_modules,
             self.session.binary_frame(),
         )
+    }
+}
+
+/// Test-only observation of the frame numbers passed to the global lifecycle
+/// Hooks 1 (`FrameEnd`), 20 (`LogicUpdate`) and 21 (`LogicLateUpdate`) at
+/// their master-frame callsites. Compiled only under `cfg(test)`; it never
+/// changes dispatch or state.
+#[cfg(test)]
+pub(crate) mod hook_frame_trace {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<(&'static str, i64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(hook: &'static str, frame: i64) {
+        EVENTS.with(|events| events.borrow_mut().push((hook, frame)));
+    }
+
+    pub(crate) fn take() -> Vec<(&'static str, i64)> {
+        EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()))
+    }
+
+    pub(crate) fn clear() {
+        EVENTS.with(|events| events.borrow_mut().clear());
+    }
+}
+
+#[cfg(test)]
+mod hook_frame_tests {
+    use super::*;
+    use crate::map::map_file::MapFile;
+    use crate::rules::ini_parser::IniFile;
+    use crate::rules::rule_policy::RulePolicy;
+    use crate::rules::ruleset::RuleSet;
+    use crate::rules::team_ai_ini::TeamAiIniRegistry;
+    use crate::sim::arena_fixture::{clear_ground_ini, rival_arena};
+    use crate::sim::runtime::SimRuntime;
+    use crate::sim::trigger_runtime::initialize_trigger_definitions;
+
+    fn hook_frame_rules() -> RuleSet {
+        RuleSet::from_ini(&clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("hook frame rules")
+    }
+
+    /// Hooks 20/21 and 1 carry the same 1-based tick ordinal in one committed
+    /// frame. Before the fix LogicUpdate/LogicLateUpdate carried the stale
+    /// pre-commit `session.tick()` (0 on the first frame) while FrameEnd
+    /// carried 1.
+    #[test]
+    fn logic_update_late_update_and_frame_end_share_the_committed_tick_number() {
+        let rules = hook_frame_rules();
+        let mut sim = rival_arena(&rules, 0x7055_0000_0D74);
+        hook_frame_trace::clear();
+        for expected_tick in 1..=3i64 {
+            let tick = sim.advance_tick(&[], Some(&rules), None, None, 33);
+            assert!(tick.frame_committed, "tick {expected_tick} commits");
+            assert_eq!(tick.tick as i64, expected_tick);
+            assert_eq!(
+                hook_frame_trace::take(),
+                vec![
+                    ("LogicUpdate", expected_tick),
+                    ("LogicLateUpdate", expected_tick),
+                    ("FrameEnd", expected_tick),
+                ],
+                "Hooks 20/21 and 1 agree on the committed tick ordinal"
+            );
+        }
+    }
+
+    /// A terminal frame skips FrameCommit, so FrameEnd does not run. Hooks
+    /// 20/21 still fire for the attempted tick and carry its pending ordinal
+    /// (`session.tick() + 1`); the session tick stays uncommitted.
+    #[test]
+    fn non_committed_terminal_frame_runs_logic_hooks_but_no_frame_end() {
+        let rules = hook_frame_rules();
+        let mut sim = rival_arena(&rules, 0x7055_0000_0D75);
+        sim.set_quit_requested_for_test(true);
+        hook_frame_trace::clear();
+        let tick = sim.advance_tick(&[], Some(&rules), None, None, 33);
+        assert!(!tick.frame_committed, "terminal frame is not committed");
+        assert_eq!(tick.tick, 0, "session tick stays at its pre-frame value");
+        assert_eq!(sim.session().tick(), 0);
+        assert_eq!(
+            hook_frame_trace::take(),
+            vec![("LogicUpdate", 1), ("LogicLateUpdate", 1)],
+            "logic hooks observe pending tick 1; FrameEnd is suppressed"
+        );
+    }
+
+    fn trigger_movie_fixture() -> Simulation {
+        let body = "[VariableNames]\n9=Ready,1\n\
+             [Triggers]\nOUTER=Neutral,<none>,Outer,0,1,1,1,0\n\
+             MOVIES=Neutral,<none>,Movies,0,1,1,1,0\n\
+             FOLLOW=Neutral,<none>,Follow,1,1,1,1,0\n\
+             BLOCK=Neutral,<none>,Block,0,1,1,1,0\n\
+             [Tags]\nTOP=0,Outer,OUTER\nCLIPS=0,Movies,MOVIES\n\
+             AFTER=0,Follow,FOLLOW\nSTOP=0,Block,BLOCK\n\
+             [Events]\nOUTER=1,36,0,9\nMOVIES=1,47,0,9999\nFOLLOW=1,36,0,9\nBLOCK=1,36,0,9\n\
+             [Actions]\nOUTER=3,28,0,1,0,0,0,0,A,22,2,MOVIES,0,0,0,0,A,28,0,4,0,0,0,0,A\n\
+             MOVIES=6,10,0,5,0,0,0,0,A,53,2,FOLLOW,0,0,0,0,A,54,2,BLOCK,0,0,0,0,A,\
+             28,0,2,0,0,0,0,A,10,0,9,0,0,0,0,A,28,0,3,0,0,0,0,A\n\
+             FOLLOW=1,28,0,5,0,0,0,0,A\nBLOCK=1,28,0,6,0,0,0,0,A\n";
+        let text = format!(
+            "[Map]\nTheater=TEMPERATE\nSize=0,0,2,1\nLocalSize=0,0,2,1\n\
+             [IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n\
+             [Basic]\nNewINIFormat=4\n{body}"
+        );
+        let map = MapFile::from_bytes(text.as_bytes()).expect("trigger fixture map");
+        let mut sim = Simulation::new();
+        initialize_trigger_definitions(
+            &sim.session,
+            &mut sim.trigger_runtime,
+            &map,
+            &TeamAiIniRegistry::from_sources(
+                &IniFile::empty(),
+                &map.ini,
+                RulePolicy::stock_multiplayer(),
+            ),
+            None,
+            None,
+            None,
+        );
+        sim.classify_map_triggers(RuleSet::empty_for_test());
+        sim
+    }
+
+    /// A trigger-movie resume re-enters `run_logic_suffix` with
+    /// `first_step > 0`: LogicUpdate is skipped on every resume, LogicLate
+    /// fires once when Factories is reached, and FrameEnd fires once at the
+    /// commit with the same tick ordinal (1) the first attempt used.
+    #[test]
+    fn trigger_movie_resume_skips_repeated_logic_update_and_keeps_tick_number() {
+        let mut runtime = SimRuntime::from_simulation(trigger_movie_fixture());
+        let mut effects = FrameEffects::default().with_trigger_movie_hold(true);
+        hook_frame_trace::clear();
+        let prefix = runtime
+            .advance_frame(&[], 67, TickLane::Ordinary, &mut effects)
+            .expect("first clip suspends the frame");
+        assert!(prefix.trigger_movie_waiting);
+        assert!(!prefix.tick.frame_committed);
+        assert_eq!(
+            hook_frame_trace::take(),
+            vec![("LogicUpdate", 1)],
+            "LogicUpdate fires once at the start of the first attempt"
+        );
+        let second = runtime
+            .resume_after_trigger_movie(&mut effects)
+            .expect("second clip resumes and suspends again");
+        assert!(second.trigger_movie_waiting);
+        assert!(!second.tick.frame_committed);
+        assert_eq!(
+            hook_frame_trace::take(),
+            Vec::new(),
+            "resuming at the Triggers step does not repeat LogicUpdate"
+        );
+        let suffix = runtime
+            .resume_after_trigger_movie(&mut effects)
+            .expect("suffix completes the frame");
+        assert!(!suffix.trigger_movie_waiting);
+        assert!(suffix.tick.frame_committed);
+        assert_eq!(
+            hook_frame_trace::take(),
+            vec![("LogicLateUpdate", 1), ("FrameEnd", 1)],
+            "LogicLateUpdate runs once at Factories and FrameEnd matches tick 1"
+        );
+        assert_eq!(runtime.simulation.session().tick(), 1);
     }
 }

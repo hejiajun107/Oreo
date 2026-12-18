@@ -800,6 +800,15 @@ impl ExtModules {
         self.slots.is_empty()
     }
 
+    /// D8: read-only view of one projectile's module data half (`Data0` for
+    /// `half == 0`, `Data1` for `half == 1`) for the native `Launch` payload
+    /// tail; 0 when the bullet has no module-projectile entry. The native
+    /// extension face has no Get for projectile data, so this exposes only
+    /// the read.
+    pub(crate) fn projectile_module_data(&self, id: u64, half: usize) -> i64 {
+        self.projectiles.data(id, half)
+    }
+
     /// The next command starts a new `Commanded` serial: one module order's
     /// commands share one ([`orders`]).
     pub(crate) fn begin_command_group(&mut self) {

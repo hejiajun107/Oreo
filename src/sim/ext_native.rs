@@ -368,88 +368,6 @@ enum SafeCommand {
 #[derive(Default)]
 struct SafeFrame {
     queue: Vec<SafeCommand>,
-    /// Read-your-writes overlay for Host Get during this dispatch frame.
-    staged_props: Vec<(u64, i32, i64)>,
-    /// Staged house credits keyed by house reference (`AddMoney`).
-    staged_credits: Vec<(u64, i64)>,
-}
-
-thread_local! {
-    /// Provisional positive tokens returned by queued Modify/CreateObject in
-    /// safe mode (not stable engine ids; the real id is bound at drain).
-    static SAFE_PROTO_TOKEN: Cell<u64> = const { Cell::new(0x4000_0000_0000_0001) };
-}
-
-fn safe_next_token() -> i64 {
-    SAFE_PROTO_TOKEN.with(|token| {
-        let value = token.get();
-        token.set(value.wrapping_add(1));
-        value as i64
-    })
-}
-
-fn safe_staged_prop(subject: u64, property: i32) -> Option<i64> {
-    SAFE_FRAMES.with(|frames| {
-        let frames = frames.borrow();
-        let frame = frames.last()?;
-        frame
-            .staged_props
-            .iter()
-            .rev()
-            .find(|(handle, prop, _)| *handle == subject && *prop == property)
-            .map(|(_, _, value)| *value)
-    })
-}
-
-fn safe_stage_prop(subject: u64, property: i32, value: i64) {
-    SAFE_FRAMES.with(|frames| {
-        let mut frames = frames.borrow_mut();
-        let Some(frame) = frames.last_mut() else {
-            return;
-        };
-        if let Some(entry) = frame
-            .staged_props
-            .iter_mut()
-            .rev()
-            .find(|(handle, prop, _)| *handle == subject && *prop == property)
-        {
-            entry.2 = value;
-        } else {
-            frame.staged_props.push((subject, property, value));
-        }
-    });
-}
-
-fn safe_staged_credits(house_ref: u64) -> Option<i64> {
-    SAFE_FRAMES.with(|frames| {
-        let frames = frames.borrow();
-        let frame = frames.last()?;
-        frame
-            .staged_credits
-            .iter()
-            .rev()
-            .find(|(handle, _)| *handle == house_ref)
-            .map(|(_, value)| *value)
-    })
-}
-
-fn safe_stage_credits(house_ref: u64, value: i64) {
-    SAFE_FRAMES.with(|frames| {
-        let mut frames = frames.borrow_mut();
-        let Some(frame) = frames.last_mut() else {
-            return;
-        };
-        if let Some(entry) = frame
-            .staged_credits
-            .iter_mut()
-            .rev()
-            .find(|(handle, _)| *handle == house_ref)
-        {
-            entry.1 = value;
-        } else {
-            frame.staged_credits.push((house_ref, value));
-        }
-    });
 }
 
 fn safe_push_command(command: SafeCommand) -> bool {
@@ -466,30 +384,22 @@ fn safe_push_command(command: SafeCommand) -> bool {
 
 fn safe_enqueue_heal(
     world: &Simulation,
-    rules: &RuleSet,
+    _rules: &RuleSet,
     target: u64,
     amount: i64,
     result: *mut i64,
 ) -> i32 {
-    let Some(entity) = world.substrate.entities.get(target) else {
+    if world.substrate.entities.get(target).is_none() {
         return 3;
-    };
+    }
     let Ok(amount) = i32::try_from(amount) else {
         return 5;
     };
-    let _ = rules;
-    let current = safe_staged_prop(target, 3).unwrap_or_else(|| i64::from(entity.health.current()));
-    let current = i32::try_from(current).unwrap_or(i32::MAX);
-    let projected = current.wrapping_add(amount);
-    // Read-only range check kept equivalent to the old Host action: a target
-    // must be a live entity (handled by the App action in the drain below).
-    safe_stage_prop(target, 3, i64::from(projected));
     if !safe_push_command(SafeCommand::Heal { target, amount }) {
         return 4;
     }
-    if let Some(result) = unsafe { result.as_mut() } {
-        *result = i64::from(projected);
-    }
+    // 1C: mutations return an accepted receipt, never a projected readback.
+    safe_write_result(result, 1);
     0
 }
 
@@ -518,11 +428,11 @@ fn safe_write_result(result: *mut i64, value: i64) {
     }
 }
 
-/// P1 Phase 2 prototype: validate/project an Action from the read-only world
-/// and enqueue it for the safe point. Get overlays cover the properties the
-/// probe/script paths read back in the same callback; exact projections are
-/// noted per arm (Damage is a simple subtraction, Convert's staged Type is a
-/// distinct provisional handle, Modify/CreateObject return provisional tokens).
+/// 1C deferred-command contract: validate the Action against the read-only
+/// world and enqueue it for the safe-point drain. The result is only an
+/// accepted receipt (`1`, or the Log value for Log); there is no projected
+/// Health/credits/mission/type, no provisional token and no real handle
+/// returned inside the callback.
 fn safe_handle_action(
     world: &Simulation,
     rules: &RuleSet,
@@ -541,16 +451,12 @@ fn safe_handle_action(
             0
         }
         1006 => {
-            let Some(entity) = world.substrate.entities.get(target) else {
+            if world.substrate.entities.get(target).is_none() {
                 return 3;
-            };
-            let Ok(amount) = i32::try_from(value) else {
+            }
+            if i32::try_from(value).is_err() {
                 return 5;
-            };
-            let current = safe_staged_prop(target, 3)
-                .unwrap_or_else(|| i64::from(entity.health.current()));
-            let projected = current.saturating_sub(i64::from(amount));
-            safe_stage_prop(target, 3, projected);
+            }
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
             }
@@ -564,21 +470,16 @@ fn safe_handle_action(
             let Some(owner) = world.houses.order().get(index).copied() else {
                 return 3;
             };
-            let Ok(amount) = i32::try_from(value) else {
+            if i32::try_from(value).is_err() {
                 return 5;
-            };
-            let current = safe_staged_credits(target).unwrap_or_else(|| {
-                world
-                    .houses
-                    .get(&owner)
-                    .map_or(0, |house| i64::from(house.economy().credits()))
-            });
-            let projected = current.wrapping_add(i64::from(amount));
-            safe_stage_credits(target, projected);
+            }
+            if world.houses.get(&owner).is_none() {
+                return 3;
+            }
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
             }
-            safe_write_result(result, projected);
+            safe_write_result(result, 1);
             0
         }
         1009 => {
@@ -591,13 +492,10 @@ fn safe_handle_action(
             if world.substrate.entities.get(target).is_none() {
                 return 3;
             }
-            safe_stage_prop(target, 12, i64::from(raw));
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
             }
-            // The old action returns the queued mission id (or -1 when the
-            // same mission was already queued); the probe reads it right away.
-            safe_write_result(result, i64::from(raw));
+            safe_write_result(result, 1);
             0
         }
         1017 => {
@@ -610,7 +508,6 @@ fn safe_handle_action(
             if world.substrate.entities.get(target).is_none() {
                 return 3;
             }
-            safe_stage_prop(target, 1, value);
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
             }
@@ -640,7 +537,6 @@ fn safe_handle_action(
             ) {
                 return 3;
             }
-            safe_stage_prop(target, 9, value);
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
             }
@@ -701,7 +597,8 @@ fn safe_handle_action(
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
             }
-            safe_write_result(result, safe_next_token());
+            // Receipt only: the real entity id is bound at the safe-point drain.
+            safe_write_result(result, 1);
             0
         }
         1016 => {
@@ -745,7 +642,7 @@ fn safe_handle_action(
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
             }
-            safe_write_result(result, safe_next_token());
+            safe_write_result(result, 1);
             0
         }
         1024 => {
@@ -762,43 +659,12 @@ fn safe_handle_action(
             let Ok(index) = usize::try_from(value) else {
                 return 5;
             };
-            let Some(object) = rules.all_objects().nth(index) else {
+            if rules.all_objects().nth(index).is_none() {
                 return 5;
-            };
-            let Some(entity) = world.substrate.entities.get(target) else {
+            }
+            if world.substrate.entities.get(target).is_none() {
                 return 3;
-            };
-            let before_handle = world
-                .interner
-                .type_handle(entity.type_ref(), rules);
-            let before = before_handle.map_or(0, |handle| {
-                crate::sim::ext_modules::type_ref(vera20k_wasm_ext::NAME_TECHNO_TYPE, handle.0)
-            });
-            // Exact staged Type when the target type name is already interned
-            // (the normal case after rules load); otherwise a distinct
-            // provisional value. The drain applies the real convert_techno_type
-            // and later frames read the engine's real type.
-            let target_type = world
-                .interner
-                .get(&object.id)
-                .and_then(|type_id| world.interner.type_handle(type_id, rules))
-                .map(|handle| {
-                    crate::sim::ext_modules::type_ref(
-                        vera20k_wasm_ext::NAME_TECHNO_TYPE,
-                        handle.0,
-                    )
-                })
-                .filter(|&staged| Some(staged) != before_handle.map(|h| {
-                    crate::sim::ext_modules::type_ref(
-                        vera20k_wasm_ext::NAME_TECHNO_TYPE,
-                        h.0,
-                    )
-                }));
-            safe_stage_prop(
-                target,
-                0,
-                target_type.unwrap_or_else(|| before.wrapping_add(1)),
-            );
+            }
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
             }
@@ -808,8 +674,9 @@ fn safe_handle_action(
         _ => 4,
     }
 }
-
-/// P1 Phase 2 prototype: queue Host Set with a staged Get overlay.
+/// 1C: validate Host Set against the read-only world and enqueue it for the
+/// safe-point drain. No staged overlay is written; `Get` in the same callback
+/// keeps returning the authoritative pre-commit value.
 fn safe_handle_set(
     world: &Simulation,
     rules: &RuleSet,
@@ -820,12 +687,11 @@ fn safe_handle_set(
     let Some(entity) = world.substrate.entities.get(subject) else {
         return 3;
     };
-    let (staged_property, staged_value) = match property {
+    match property {
         3 => {
-            let Ok(health) = i32::try_from(value) else {
+            if i32::try_from(value).is_err() {
                 return 5;
-            };
-            (3, i64::from(health))
+            }
         }
         1 => {
             let Some(index) = safe_house_index(value as u64) else {
@@ -834,7 +700,6 @@ fn safe_handle_set(
             if world.houses.order().get(index).is_none() {
                 return 3;
             }
-            (1, value)
         }
         12 => {
             let Ok(raw) = u8::try_from(value) else {
@@ -843,47 +708,33 @@ fn safe_handle_set(
             if crate::rules::mission_data::MissionType::from_id(raw).is_none() {
                 return 5;
             }
-            (12, i64::from(raw))
         }
         14 => {
             if !(0..=2).contains(&value) {
                 return 5;
             }
-            (14, value)
         }
         16 => {
-            let Some(ammo) = entity.ammo() else {
+            if entity.ammo().is_none() {
                 return 3;
-            };
-            let maximum = ammo.max();
-            let clamped = if maximum <= 0 {
-                i64::from(ammo.current())
-            } else {
-                value.clamp(0, i64::from(maximum))
-            };
-            (16, clamped)
+            }
         }
         5 => {
             let Some(object) = world.interner.object_type(entity.type_ref(), rules) else {
                 return 3;
             };
-            let strength = i64::from(object.strength);
-            if strength <= 0 {
+            if object.strength <= 0 {
                 return 5;
             }
-            let target = (value.saturating_mul(strength) / 100)
-                .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
-                as i32;
-            (3, i64::from(target))
         }
         _ => return 4,
-    };
-    if !safe_push_command(SafeCommand::Set { subject, property, value }) {
-        return 4;
     }
-    safe_stage_prop(subject, staged_property, staged_value);
-    if property == 5 {
-        safe_stage_prop(subject, 5, value);
+    if !safe_push_command(SafeCommand::Set {
+        subject,
+        property,
+        value,
+    }) {
+        return 4;
     }
     0
 }
@@ -922,10 +773,10 @@ fn safe_enqueue_modify(
     }) {
         return 4;
     }
-    safe_write_result(result, safe_next_token());
+    // Receipt only: the real modifier handle is created at the safe-point drain.
+    safe_write_result(result, 1);
     0
 }
-
 fn drain_safe_commands(sim: &mut Simulation, rules: &RuleSet, frame: SafeFrame) {
     for command in frame.queue {
         let applied = match command {
@@ -1929,12 +1780,8 @@ unsafe extern "C" fn host_get(
     if !host_world_access_permitted() {
         return HOST_WORLD_REFUSED;
     }
-    if SAFE_ACTIVE.with(Cell::get)
-        && let Some(staged) = safe_staged_prop(subject, property)
-    {
-        *out = staged;
-        return 0;
-    }
+    // 1C: reads always return the authoritative read-only world state. Pending
+    // commands in the current SafeFrame are never overlaid on Get.
     // SAFETY: WorldGuard keeps the simulation alive for the synchronous host
     // callback; only the public entity store is read here.
     let world = unsafe { &*world_pointer };
@@ -4541,27 +4388,28 @@ mod tests {
         assert!(!serial, "FrameOnly pack keeps parallel paths");
     }
 
-    /// D20 v0 contract: inside a safe callback writes are only queued, the
-    /// read-only world is unchanged until drain, Get overlays expose staged
-    /// arithmetic projections, and provisional tokens for queued Modify and
-    /// CreateObject are positive but not real handles.
+    /// D20 1C contract: reads inside a safe callback are always authoritative;
+    /// mutations only enqueue commands and return an accepted receipt (`1`),
+    /// never projected values, provisional tokens or real handles. The
+    /// read-only world is unchanged until the safe-point drain, after which
+    /// FIFO commands are settled by the engine's real rules.
     #[test]
-    fn staged_readback_contract_v0() {
+    fn deferred_commit_contract_v0() {
         use crate::rules::ruleset::RuleSet;
         let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
             "[General]\nBaseUnit=AMCV\n\
              [VehicleTypes]\n0=MTNK\n\
              [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
         ))
-        .expect("staged contract rules");
+        .expect("deferred contract rules");
         let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0021);
         let id = sim
             .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
-            .expect("staged tank spawns");
+            .expect("deferred tank spawns");
         sim.substrate
             .entities
             .get_mut(id)
-            .expect("staged tank entity")
+            .expect("deferred tank entity")
             .health
             .set(200);
         let russian = sim.houses.order().get(0).copied().expect("Russians house");
@@ -4577,57 +4425,62 @@ mod tests {
         });
         let mut result = 0i64;
 
-        // Heal(30): staged Health = 200 + 30; entity is still 200 before drain.
+        // Heal(30): accepted receipt 1; Get/world still reports 200, not 230.
         assert_eq!(
             super::safe_handle_action(&sim, &rules, 1007, id, 30, &mut result),
             0
         );
-        assert_eq!(result, 230, "Heal returns the staged health projection");
-        assert_eq!(super::safe_staged_prop(id, 3), Some(230));
+        assert_eq!(result, 1, "Heal returns only an accepted receipt");
         assert_eq!(
             sim.substrate.entities.get(id).expect("tank").health.current(),
             200,
             "read-only world is unchanged inside the callback"
         );
 
-        // Damage(40): arithmetic staged subtraction, not engine damage settlement.
+        // Damage(40): accepted receipt 1; no arithmetic staged Health exists.
         assert_eq!(
             super::safe_handle_action(&sim, &rules, 1006, id, 40, &mut result),
             0
         );
-        assert_eq!(result, 1, "Damage accepts and queues");
-        assert_eq!(
-            super::safe_staged_prop(id, 3),
-            Some(190),
-            "staged Health subtracts the requested value"
-        );
+        assert_eq!(result, 1, "Damage returns only an accepted receipt");
         assert_eq!(
             sim.substrate.entities.get(id).expect("tank").health.current(),
             200,
             "Damage has not touched the world before drain"
         );
 
-        // SetMission(11): returns the requested raw mission id; the queued
-        // same-mission -1 nuance is a documented D20 approximation.
+        // SetMission(11): accepted receipt 1; Mission is not overlaid.
+        let mission_before = sim
+            .substrate
+            .entities
+            .get(id)
+            .expect("tank")
+            .mission
+            .current()
+            .raw();
         assert_eq!(
             super::safe_handle_action(&sim, &rules, 1009, id, 11, &mut result),
             0
         );
-        assert_eq!(result, 11, "SetMission returns the requested raw id");
-        assert_eq!(super::safe_staged_prop(id, 12), Some(11));
+        assert_eq!(result, 1, "SetMission returns only an accepted receipt");
+        assert_eq!(
+            sim.substrate.entities.get(id).expect("tank").mission.current().raw(),
+            mission_before,
+            "Mission is unchanged before drain"
+        );
 
-        // AddMoney(50) then AddMoney(25): staged credits accumulate in the
-        // returned projection while the house economy is untouched.
+        // AddMoney(50) then AddMoney(25): each returns accepted receipt 1;
+        // credits stay untouched until drain, where both apply in FIFO order.
         assert_eq!(
             super::safe_handle_action(&sim, &rules, 1015, house_ref, 50, &mut result),
             0
         );
-        assert_eq!(result, credits_before as i64 + 50);
+        assert_eq!(result, 1, "AddMoney returns only an accepted receipt");
         assert_eq!(
             super::safe_handle_action(&sim, &rules, 1015, house_ref, 25, &mut result),
             0
         );
-        assert_eq!(result, credits_before as i64 + 75);
+        assert_eq!(result, 1, "AddMoney returns only an accepted receipt");
         assert_eq!(
             sim.houses
                 .get(&russian)
@@ -4638,27 +4491,25 @@ mod tests {
             "credits are unchanged before drain"
         );
 
-        // Modify and CreateObject return positive provisional tokens, not
-        // stable handles/ids; the real values are bound only at drain.
+        // CreateObject/Modify return only accepted receipts (1), not object ids
+        // or modifier handles; real ids/handles are bound during drain.
         let cell = crate::sim::ext_modules::cell_ref(5, 5);
         let create_value = (1u64 << 32) | 0; // house 1, object type 0
         assert_eq!(
             super::safe_handle_action(&sim, &rules, 1008, cell as u64, create_value as i64, &mut result),
             0
         );
-        assert!(result > 0, "CreateObject returns a positive provisional token");
-        let create_token = result;
-        let mut modify_token = 0i64;
+        assert_eq!(result, 1, "CreateObject returns an accepted receipt only");
+        let mut modify_receipt = 0i64;
         assert_eq!(
-            super::safe_enqueue_modify(&sim, id, 39, 0, 256, 1, id, 1, &mut modify_token),
+            super::safe_enqueue_modify(&sim, id, 39, 0, 256, 1, id, 1, &mut modify_receipt),
             0
         );
-        assert!(modify_token > 0, "Modify returns a positive provisional token");
-        assert_ne!(modify_token, create_token, "provisional tokens are distinct");
+        assert_eq!(modify_receipt, 1, "Modify returns an accepted receipt only");
 
         let frame = super::SAFE_FRAMES
             .with(|frames| frames.borrow_mut().pop())
-            .expect("staged safe frame");
+            .expect("deferred safe frame");
         super::drain_safe_commands(&mut sim, &rules, frame);
         let health_after = sim
             .substrate
@@ -4678,16 +4529,16 @@ mod tests {
             "drain applied both queued AddMoney commands in order"
         );
     }
-
-    /// P1/D14 Phase 1 prototype: TechnoUpdate + Heal/Remove. The callback
-    /// queues Heal(+7), reads the staged 257, then queues Remove(1004). The
-    /// safe-point drain applies Heal then Remove; UnInit fires ObjectDestroyed,
-    /// whose nested callback reads 257 and queues Heal(+5)/Heal(+1) in its own
-    /// safe frame. The tank is gone at the end, and the nested callback pays
-    /// 7 credits only after its staged 262 read succeeded, proving nested
-    /// queue/drain; safe dispatch is the default path.
+    /// D20 1C nested deferred-commit path: TechnoUpdate reads Health 250,
+    /// queues Heal(+7) and Remove(1004), and keeps reading 250 after Heal
+    /// (authoritative read, no overlay). The safe-point drain applies Heal
+    /// (250 -> 257) then Remove; UnInit fires ObjectDestroyed, whose nested
+    /// callback reads authoritative 257, queues Heal(+5)/Heal(+1), still reads
+    /// 257 in the same callback, and pays 7 credits only when those 1C
+    /// observations and accepted receipts hold. Nested drain applies both
+    /// heals before UnInit completes. Safe dispatch remains the default path.
     #[test]
-    fn safe_dispatch_phase1_heal_and_staged_health() {
+    fn safe_dispatch_nested_deferred_commit() {
         let Ok(pack) = std::env::var("OREO_EXT_TEST_SAFE_DISPATCH") else {
             return;
         };
@@ -4738,7 +4589,7 @@ mod tests {
         assert_eq!(
             credits_after - credits_before,
             7,
-            "nested callback paid 7 only after reading staged 262 at the nested safe point"
+            "nested callback paid 7 only after authoritative 257 read and accepted 1C receipts"
         );
         let state = super::state_bytes().expect("safe-dispatch component state");
         assert!(!state.is_empty(), "safe-dispatch component state is non-empty");
@@ -5112,7 +4963,11 @@ mod tests {
             ),
             "the attacker targets the enemy tank"
         );
-        for _ in 0..2 {
+        // 1C: tick 1 queues the action batch (drain removes the tank and
+        // creates/converts targets); ConvertProbe queues Convert on tick 2 and
+        // verifies the committed Type on tick 3. The original tank is already
+        // gone after tick 1, so later ticks add no extra combat actions.
+        for _ in 0..3 {
             sim.advance_tick(&[], Some(&rules), None, None, 33);
         }
         assert!(super::has_loaded_runtime(), "action probe pack loaded");

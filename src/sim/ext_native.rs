@@ -1,13 +1,44 @@
 //! M0 prototype bridge for C# native extension runtimes (RFC / spec draft).
 //!
-//! This module is intentionally small and opt-in: when the environment
-//! variable `OREO_NATIVE_EXTENSIONS` is unset or empty, every call is a no-op
-//! and no dynamic library is loaded. When set, the paths (separated by `;`)
-//! are loaded on the simulation thread at the first committed frame end,
-//! initialized with a minimal Host API, and notified through the M0
-//! `FrameEnd` smoke hook.
+//! The module is opt-in and lazy: the first hook/API call runs `with_state` ->
+//! `enabled_paths` -> `load_state`, which loads each selected runtime on the
+//! simulation thread and initializes it with the Host API. There is no
+//! startup preflight, no retry after the `OnceLock` plan/state is initialized,
+//! and `shutdown` is left to process teardown (no unload/hot reload).
 //!
-//! The module now owns manifest/mods-dir discovery, ABI/trust/sha256/component
+//! Discovery priority in `enabled_paths()`:
+//!
+//! 1. `OREO_NATIVE_EXTENSIONS_MANIFEST`: explicit manifest path. A read,
+//!    parse or validation error is logged and discovery falls through to 2.
+//! 2. `OREO_NATIVE_EXTENSIONS`: explicit `;`-separated native runtime library
+//!    paths. If this variable is present, its trimmed non-empty entries are
+//!    returned immediately and **suppress** steps 3-4; an explicitly empty or
+//!    whitespace-only value yields an empty plan, which is the documented way
+//!    to force stock/no-extension behavior.
+//! 3. `OREO_NATIVE_EXTENSIONS_MODS_DIR`: scan `<dir>/<Mod>/extensions/
+//!    manifest.json`; a broken manifest is logged and skipped, and if no valid
+//!    manifest remains, discovery falls through to 4.
+//! 4. Default auto-discovery: scan `Mods` then `mods` under the current working
+//!    directory (first layer of subdirectories only, manifests sorted by
+//!    path). A missing directory or one with only broken manifests is a
+//!    no-op. An unset `OREO_NATIVE_EXTENSIONS` therefore does **not** mean
+//!    "no extension": only an explicit empty value disables discovery.
+//!
+//! `OREO_EXT_BACKEND=coreclr` selects the `coreclr` entry from a RID map;
+//! otherwise the current RID, then `nativeaot`, then `coreclr` is selected.
+//! Runtime load failures (hash mismatch, bad manifest/pack/runtimeconfig/
+//! hostfxr, null or invalid descriptor, component mismatch, non-zero
+//! initialize) are logged with `log::error!` and that runtime is skipped; the
+//! engine keeps running fail-open without it.
+//!
+//! Manifest hashes: `sha256` on a nativeaot runtime entry covers its `path`.
+//! CoreCLR entries must not use a single `sha256` (it previously covered only
+//! the first pack); they may declare `hashes`, a map of manifest-relative
+//! bridge/pack path -> 64-hex SHA-256 that must cover the bridge and every
+//! pack. Omitting `hashes` keeps the prototype's unverified behavior for
+//! existing manifests.
+//!
+//! The module owns manifest/mods-dir discovery, ABI/trust/sha256/component
 //! validation, the Host API (get/set/action), all schema hooks 1..23, state
 //! hash mixing and snapshot state save/load. Known limits are tracked in
 //! `NIGHTLY-ACCEPTANCE.md`: real-match regression tests, exact DP timing for
@@ -113,6 +144,9 @@ struct OreoHostApi {
 }
 
 type DescribeFn = unsafe extern "C" fn() -> *const OreoRuntimeDescriptor;
+/// Optional additive export: last fatal runtime/bridge load error as a
+/// NUL-terminated UTF-8 string (NULL or empty means "no error").
+type LastErrorFn = unsafe extern "C" fn() -> *const c_char;
 type InitializeFn = unsafe extern "C" fn(*mut OreoHostApi, *const u8, usize) -> i32;
 type DispatchFn = unsafe extern "C" fn(*mut OreoHookCall) -> i32;
 type SaveStateFn = unsafe extern "C" fn(*mut OreoStateWriter) -> i32;
@@ -212,7 +246,9 @@ const RTLD_LOCAL: i32 = 0;
 
 struct LoadedRuntime {
     _lib: DynamicLibrary,
-    describe: DescribeFn,
+    /// Non-null descriptor validated at load time. It is kept for the lifetime
+    /// of `_lib`; accessors never re-enter `oreo_ext_describe()`.
+    descriptor: *const OreoRuntimeDescriptor,
     initialize: InitializeFn,
     dispatch: DispatchFn,
     save_state: SaveStateFn,
@@ -226,7 +262,95 @@ struct LoadedRuntime {
     capabilities: u64,
 }
 
+/// Largest component table accepted from one runtime descriptor. Real packs
+/// declare a handful of components; this only bounds a corrupt counter.
+const MAX_RUNTIME_COMPONENTS: u32 = 65_536;
+
+/// Read the optional `oreo_ext_last_error()` export. Returns `None` when the
+/// runtime does not export it, returns NULL, or reports an empty message.
+unsafe fn query_last_error(last_error: Option<LastErrorFn>) -> Option<String> {
+    let function = last_error?;
+    let pointer = function();
+    if pointer.is_null() {
+        return None;
+    }
+    let message = CStr::from_ptr(pointer).to_string_lossy();
+    let message = message.trim();
+    if message.is_empty() {
+        None
+    } else {
+        Some(message.to_owned())
+    }
+}
+
 impl LoadedRuntime {
+    /// Validate the raw pointer returned by `oreo_ext_describe()`.
+    ///
+    /// The null check happens before any dereference: a bridge or runtime that
+    /// fails to initialize may return NULL, and that must surface as an `Err`
+    /// that `load_state` logs and skips instead of undefined behavior. Every
+    /// field the loader relies on is checked here as well: ABI version,
+    /// backend kind, runtime id/version string pointers, and the component
+    /// table (`components` plus each component's `id`/`version` pointers).
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be null or point to a readable `OreoRuntimeDescriptor` whose
+    /// `components` pointer is null or points to `component_count` readable
+    /// entries. Memory reachable through non-null pointers cannot be proven
+    /// valid here; this is the same trust boundary as the `oreo_ext_*` ABI.
+    unsafe fn validate_descriptor(
+        raw: *const OreoRuntimeDescriptor,
+    ) -> Result<*const OreoRuntimeDescriptor, String> {
+        if raw.is_null() {
+            return Err(
+                "oreo_ext_describe returned NULL (runtime failed to initialize)".to_string(),
+            );
+        }
+        let d = &*raw;
+        if d.abi_major != 1 {
+            return Err(format!("ABI major mismatch: {}", d.abi_major));
+        }
+        if d.abi_minor > 0 {
+            return Err(format!("ABI minor mismatch: {}", d.abi_minor));
+        }
+        if d.backend_kind > 2 {
+            return Err(format!("unknown backend kind {}", d.backend_kind));
+        }
+        if d.runtime_id.is_null() {
+            return Err("runtime descriptor has a null runtime_id pointer".to_string());
+        }
+        if d.runtime_version.is_null() {
+            return Err("runtime descriptor has a null runtime_version pointer".to_string());
+        }
+        if d.component_count > MAX_RUNTIME_COMPONENTS {
+            return Err(format!(
+                "runtime descriptor component_count {} exceeds supported maximum {}",
+                d.component_count, MAX_RUNTIME_COMPONENTS
+            ));
+        }
+        if d.component_count > 0 && d.components.is_null() {
+            return Err(format!(
+                "runtime descriptor has a null components pointer for {} component(s)",
+                d.component_count
+            ));
+        }
+        for index in 0..d.component_count as usize {
+            let component = &*d.components.add(index);
+            if component.id.is_null() {
+                return Err(format!(
+                    "runtime descriptor component {index} has a null id pointer"
+                ));
+            }
+            if component.version.is_null() {
+                return Err(format!(
+                    "runtime descriptor component {index} has a null version pointer"
+                ));
+            }
+        }
+        Ok(raw)
+    }
+
     unsafe fn load(path: &Path) -> Result<Self, String> {
         let lib = DynamicLibrary::open(path)?;
         let describe = std::mem::transmute::<*mut c_void, DescribeFn>(lib.symbol("oreo_ext_describe")?);
@@ -238,13 +362,20 @@ impl LoadedRuntime {
             .symbol("oreo_ext_accepts_subject")
             .ok()
             .map(|ptr| std::mem::transmute::<*mut c_void, AcceptsSubjectFn>(ptr));
-        let d = &*describe();
-        if d.abi_major != 1 {
-            return Err(format!("ABI major mismatch: {}", d.abi_major));
+        let last_error = lib
+            .symbol("oreo_ext_last_error")
+            .ok()
+            .map(|ptr| std::mem::transmute::<*mut c_void, LastErrorFn>(ptr));
+        let raw_descriptor = (describe)();
+        if let Some(message) = query_last_error(last_error) {
+            return Err(format!(
+                "runtime {} failed to load: {message}",
+                path.display()
+            ));
         }
-        if d.abi_minor > 0 {
-            return Err(format!("ABI minor mismatch: {}", d.abi_minor));
-        }
+        let descriptor = Self::validate_descriptor(raw_descriptor)
+            .map_err(|error| format!("invalid runtime {}: {error}", path.display()))?;
+        let d = &*descriptor;
         let runtime_id = CStr::from_ptr(d.runtime_id).to_string_lossy().into_owned();
         let mut components = Vec::new();
         for i in 0..d.component_count as usize {
@@ -257,7 +388,7 @@ impl LoadedRuntime {
         }
         Ok(Self {
             _lib: lib,
-            describe,
+            descriptor,
             initialize,
             dispatch,
             save_state,
@@ -270,7 +401,8 @@ impl LoadedRuntime {
     }
 
     fn descriptor(&self) -> &OreoRuntimeDescriptor {
-        unsafe { &*((self.describe)()) }
+        // Validated non-null in `load`; stable for the lifetime of `_lib`.
+        unsafe { &*self.descriptor }
     }
 
     fn initialize(&self, host: *mut OreoHostApi) -> i32 {
@@ -310,6 +442,11 @@ impl LoadedRuntime {
     }
 }
 
+/// Loaded runtimes in load order. D11: every hook dispatch iterates this list
+/// in order against the same payload/result buffer. For 1C notification hooks
+/// all runtimes' deferred writes enter this invocation's single safe frame and
+/// drain FIFO after the last runtime returns; decision hooks chain the shared
+/// accumulated result through the generated per-pack dispatch.
 struct NativeState {
     _host: Box<OreoHostApi>,
     runtimes: Vec<LoadedRuntime>,
@@ -331,6 +468,15 @@ const ALL_HOOK_BITS: u64 = 0x00FF_FFFE;
 /// re-entering.
 const MAX_WORLD_REENTRANCY_DEPTH: usize = 32;
 const HOST_WORLD_REFUSED: i32 = 7;
+/// Host Set / non-Log Action / Modify refused because a read-only damage
+/// decision Hook (`16 TechnoReceiveDamage` / `17 TakeDamage`) is dispatching.
+/// `Get`, `Log` and decision-callback changes to `call.Damage`/`Handled`
+/// remain available.
+const HOST_DECISION_READONLY_REFUSED: i32 = 8;
+/// `Remove` refused or skipped because the target is already inside UnInit
+/// (its `OnTechnoRemove`/`OnObjectDestroyed` hooks are running on this
+/// thread) or is already pending deletion.
+const HOST_TARGET_UNINITIALIZING: i32 = 9;
 
 thread_local! {
     static CURRENT_WORLD: Cell<*const Simulation> = const { Cell::new(std::ptr::null()) };
@@ -344,6 +490,18 @@ thread_local! {
     /// One frame per active safe dispatch (nested hooks during a safe-point
     /// drain push their own frame).
     static SAFE_FRAMES: std::cell::RefCell<Vec<SafeFrame>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Non-zero while a read-only decision Hook (16/17) is dispatching its
+    /// runtimes/components on this thread. Host Set / non-Log Action / Modify
+    /// return `HOST_DECISION_READONLY_REFUSED` (8) instead of queueing.
+    static DECISION_READONLY_HOOK: Cell<u32> = const { Cell::new(0) };
+    /// Targets whose `uninit_with_context` is currently running on this
+    /// thread, in nesting order. Held for the whole UnInit, including the
+    /// notification hooks it fires and the nested safe-point drains those
+    /// callbacks trigger, so a `Remove` for the same target is refused/skipped
+    /// instead of re-entering UnInit recursively. A stack because destroying
+    /// one object may remove another; typically empty or one entry.
+    static UNINIT_IN_PROGRESS: std::cell::RefCell<Vec<u64>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -382,6 +540,61 @@ fn safe_push_command(command: SafeCommand) -> bool {
     pushed
 }
 
+/// RAII scope for the read-only decision dispatch of Hook 16/17.
+struct DecisionReadOnlyGuard {
+    previous: u32,
+}
+
+impl DecisionReadOnlyGuard {
+    fn enter(hook_id: u32) -> Self {
+        let previous = DECISION_READONLY_HOOK.with(|cell| cell.replace(hook_id));
+        Self { previous }
+    }
+}
+
+impl Drop for DecisionReadOnlyGuard {
+    fn drop(&mut self) {
+        DECISION_READONLY_HOOK.with(|cell| cell.set(self.previous));
+    }
+}
+
+fn decision_readonly_hook() -> Option<u32> {
+    DECISION_READONLY_HOOK.with(|cell| {
+        let hook = cell.get();
+        (hook != 0).then_some(hook)
+    })
+}
+
+/// RAII marker held by `Simulation::uninit_with_context` for its whole call
+/// (created in `sim::world::lifecycle::uninit`). Nested guards form a stack so
+/// removing a different target from a removal hook works and each guard pops
+/// only its own entry.
+pub(crate) struct UninitInProgressGuard {
+    target: u64,
+}
+
+impl UninitInProgressGuard {
+    pub(crate) fn enter(target: u64) -> Self {
+        UNINIT_IN_PROGRESS.with(|stack| stack.borrow_mut().push(target));
+        Self { target }
+    }
+}
+
+impl Drop for UninitInProgressGuard {
+    fn drop(&mut self) {
+        UNINIT_IN_PROGRESS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(index) = stack.iter().rposition(|&target| target == self.target) {
+                stack.remove(index);
+            }
+        });
+    }
+}
+
+fn uninit_in_progress(target: u64) -> bool {
+    UNINIT_IN_PROGRESS.with(|stack| stack.borrow().contains(&target))
+}
+
 fn safe_enqueue_heal(
     world: &Simulation,
     _rules: &RuleSet,
@@ -406,6 +619,18 @@ fn safe_enqueue_heal(
 fn safe_enqueue_remove(world: &Simulation, target: u64, result: *mut i64) -> i32 {
     if world.substrate.entities.get(target).is_none() {
         return 3;
+    }
+    // Removing an object that is already being uninitialized (e.g. from its
+    // own OnTechnoRemove/OnObjectDestroyed hook) would re-enter UnInit and
+    // fire the removal hooks again without bound. A target already pending
+    // deletion has likewise completed (or started) its removal. Refuse both
+    // here; an already-queued duplicate is skipped at drain as well.
+    if uninit_in_progress(target) || world.object_is_pending_delete(target) {
+        log::debug!(
+            target: "oreo_ext",
+            "Host Remove({target}) refused: target is already being uninitialized or pending deletion"
+        );
+        return HOST_TARGET_UNINITIALIZING;
     }
     if !safe_push_command(SafeCommand::Remove { target }) {
         return 4;
@@ -442,6 +667,17 @@ fn safe_handle_action(
     result: *mut i64,
 ) -> i32 {
     use crate::sim::ext_modules::decode_ref;
+    // D20 1C hardening: damage decision hooks are read-only for the world.
+    // Damage decisions belong in call.Damage/call.Handled; Log stays immediate.
+    if action != 1034
+        && let Some(hook) = decision_readonly_hook()
+    {
+        log::debug!(
+            target: "oreo_ext",
+            "Host action {action} refused during read-only decision hook {hook}; decide through call.Damage/call.Handled"
+        );
+        return HOST_DECISION_READONLY_REFUSED;
+    }
     match action {
         1007 => safe_enqueue_heal(world, rules, target, value, result),
         1004 => safe_enqueue_remove(world, target, result),
@@ -684,6 +920,13 @@ fn safe_handle_set(
     property: i32,
     value: i64,
 ) -> i32 {
+    if let Some(hook) = decision_readonly_hook() {
+        log::debug!(
+            target: "oreo_ext",
+            "Host set property {property} refused during read-only decision hook {hook}"
+        );
+        return HOST_DECISION_READONLY_REFUSED;
+    }
     let Some(entity) = world.substrate.entities.get(subject) else {
         return 3;
     };
@@ -751,6 +994,13 @@ fn safe_enqueue_modify(
     result: *mut i64,
 ) -> i32 {
     use crate::sim::ext_modules::{Ref, decode_ref};
+    if let Some(hook) = decision_readonly_hook() {
+        log::debug!(
+            target: "oreo_ext",
+            "Host modify property {property} refused during read-only decision hook {hook}"
+        );
+        return HOST_DECISION_READONLY_REFUSED;
+    }
     let valid_target = match decode_ref(subject as i64) {
         Ok(Some(Ref::Object(id))) => world.substrate.entities.get(id).is_some(),
         Ok(Some(Ref::House(index))) => world.houses.order().get(index).is_some(),
@@ -777,6 +1027,25 @@ fn safe_enqueue_modify(
     safe_write_result(result, 1);
     0
 }
+/// Applies one queued `Remove` at the safe point. Refuses without calling
+/// UnInit when the target is already inside UnInit on this thread or already
+/// pending deletion, so duplicate/nested Remove cannot fire the removal hooks
+/// twice or recurse. Removing a different live target is unaffected; the
+/// nested UnInit may in turn remove further targets.
+fn remove_target_at_safe_point(sim: &mut Simulation, rules: &RuleSet, target: u64) -> i32 {
+    if sim.substrate.entities.get(target).is_none() {
+        return 3;
+    }
+    if uninit_in_progress(target) || sim.object_is_pending_delete(target) {
+        return HOST_TARGET_UNINITIALIZING;
+    }
+    sim.uninit_with_context(
+        target,
+        crate::sim::world::lifecycle::UninitContext::new(rules),
+    );
+    0
+}
+
 fn drain_safe_commands(sim: &mut Simulation, rules: &RuleSet, frame: SafeFrame) {
     for command in frame.queue {
         let applied = match command {
@@ -791,15 +1060,14 @@ fn drain_safe_commands(sim: &mut Simulation, rules: &RuleSet, frame: SafeFrame) 
                 }
             }
             SafeCommand::Remove { target } => {
-                if sim.substrate.entities.get(target).is_some() {
-                    sim.uninit_with_context(
-                        target,
-                        crate::sim::world::lifecycle::UninitContext::new(rules),
+                let status = remove_target_at_safe_point(sim, rules, target);
+                if status != 0 {
+                    log::warn!(
+                        target: "oreo_ext",
+                        "safe-dispatch queued remove target={target} skipped at drain: {status}"
                     );
-                    true
-                } else {
-                    false
                 }
+                status == 0
             }
             SafeCommand::Action {
                 action,
@@ -1573,17 +1841,13 @@ match action {
             }
         }
         1004 => {
-            if world.substrate.entities.get(target).is_none() {
-                return 3;
+            let status = remove_target_at_safe_point(world, rules, target);
+            if status == 0 {
+                if let Some(result) = unsafe { result.as_mut() } {
+                    *result = 1;
+                }
             }
-            world.uninit_with_context(
-                target,
-                crate::sim::world::lifecycle::UninitContext::new(rules),
-            );
-            if let Some(result) = unsafe { result.as_mut() } {
-                *result = 1;
-            }
-            0
+            status
         }
         1034 => {
             log::info!(target: "oreo_ext", "Host action Log value={value}");
@@ -1921,6 +2185,9 @@ struct CoreClrLaunch {
     /// (self-contained CoreCLR layout). `None` selects the framework-dependent
     /// layout resolved from `DOTNET_ROOT` / Program Files.
     bundled_runtime: Option<(String, String)>,
+    /// Complete per-artifact hash coverage (bridge first, then every pack)
+    /// from the manifest's `hashes` map. Empty means no hashes were declared.
+    hashes: Vec<(PathBuf, String)>,
 }
 
 struct ManifestPlan {
@@ -2080,6 +2347,10 @@ struct NativeExtensionsManifestRuntime {
     components: Vec<NativeExtensionsManifestComponent>,
     #[serde(default)]
     sha256: String,
+    /// D6 hash coverage for coreclr entries: manifest-relative bridge/pack
+    /// path -> 64-hex SHA-256. Must cover the bridge and every pack.
+    #[serde(default)]
+    hashes: BTreeMap<String, String>,
 }
 
 fn resolve_manifest_path(base: &Path, raw: &str) -> Result<PathBuf, String> {
@@ -2106,6 +2377,75 @@ fn current_rid() -> String {
         other => other,
     };
     format!("{}-{}", os, arch)
+}
+
+fn normalize_manifest_hash(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "sha256 must be exactly 64 hexadecimal characters, got {raw:?}"
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Resolve the optional `hashes` map of a CoreCLR runtime entry into complete
+/// per-artifact coverage (bridge first, then every pack, in declaration order).
+///
+/// Rules (D6 hardening):
+/// * Every declared entry must name the bridge or one of the packs; typos and
+///   hashes for unrelated files are rejected instead of silently ignored.
+/// * Coverage is all-or-nothing: as soon as one hash is declared, the bridge
+///   and every pack must have one, so a partially covered multi-pack bundle
+///   cannot silently skip the remaining artifacts.
+fn resolve_coreclr_hashes(
+    base: &Path,
+    bridge: &Path,
+    packs: &[PathBuf],
+    declared: &BTreeMap<String, String>,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    if declared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut required: Vec<(&'static str, PathBuf)> = Vec::with_capacity(packs.len() + 1);
+    required.push(("bridge", bridge.to_path_buf()));
+    for pack in packs {
+        required.push(("pack", pack.clone()));
+    }
+    let mut normalized: Vec<(PathBuf, String)> = Vec::with_capacity(declared.len());
+    for (raw_path, raw_hash) in declared {
+        let resolved = resolve_manifest_path(base, raw_path).map_err(|error| {
+            format!("manifest hashes entry {raw_path:?} is invalid: {error}")
+        })?;
+        let expected = normalize_manifest_hash(raw_hash)
+            .map_err(|error| format!("manifest hash for {raw_path:?} is invalid: {error}"))?;
+        if !required.iter().any(|(_, artifact)| *artifact == resolved) {
+            return Err(format!(
+                "manifest hashes entry {raw_path:?} does not match the bridge or any declared pack"
+            ));
+        }
+        if normalized.iter().any(|(path, _)| *path == resolved) {
+            return Err(format!(
+                "manifest hashes declares duplicate entries for {raw_path:?}"
+            ));
+        }
+        normalized.push((resolved, expected));
+    }
+    let mut coverage = Vec::with_capacity(required.len());
+    let mut missing = Vec::new();
+    for (label, artifact) in required {
+        match normalized.iter().find(|(path, _)| *path == artifact) {
+            Some((_, expected)) => coverage.push((artifact, expected.clone())),
+            None => missing.push(format!("{label} {}", artifact.display())),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "manifest hashes incomplete: missing sha256 for {} (the bridge and every pack must be covered)",
+            missing.join(", ")
+        ));
+    }
+    Ok(coverage)
 }
 
 fn manifest_paths(manifest: &Path) -> Result<ManifestPlan, String> {
@@ -2144,6 +2484,7 @@ fn manifest_paths(manifest: &Path) -> Result<ManifestPlan, String> {
                 runtimeconfig: selected.runtimeconfig.clone(),
                 components: selected.components.clone(),
                 sha256: selected.sha256.clone(),
+                hashes: selected.hashes.clone(),
             }]
         }
     };
@@ -2157,12 +2498,13 @@ fn manifest_paths(manifest: &Path) -> Result<ManifestPlan, String> {
         } else {
             runtime.components.clone()
         };
-        let hash = if runtime.sha256.trim().is_empty() {
-            None
-        } else {
-            Some(runtime.sha256.trim().to_ascii_lowercase())
-        };
         if runtime.kind == "coreclr" {
+            if !runtime.sha256.trim().is_empty() {
+                return Err(
+                    "coreclr runtime entry must not use a single 'sha256' (it only covered the first pack); declare 'hashes' covering the bridge and every pack instead"
+                        .to_string(),
+                );
+            }
             if runtime.bridge.trim().is_empty() {
                 return Err("coreclr runtime requires a bridge path".to_string());
             }
@@ -2190,9 +2532,10 @@ fn manifest_paths(manifest: &Path) -> Result<ManifestPlan, String> {
             } else {
                 resolve_manifest_path(base, &runtime.runtimeconfig)?
             };
+            let artifact_hashes = resolve_coreclr_hashes(base, &bridge, &packs, &runtime.hashes)?;
             paths.push(bridge.to_string_lossy().into_owned());
             expected.push(runtime_expected);
-            hashes.push(hash);
+            hashes.push(None);
             coreclr.push(Some(CoreClrLaunch {
                 packs: packs
                     .iter()
@@ -2200,8 +2543,15 @@ fn manifest_paths(manifest: &Path) -> Result<ManifestPlan, String> {
                     .collect(),
                 runtimeconfig: runtimeconfig.to_string_lossy().into_owned(),
                 bundled_runtime: bundled_coreclr_runtime(base),
+                hashes: artifact_hashes,
             }));
             continue;
+        }
+        if !runtime.hashes.is_empty() {
+            return Err(
+                "manifest 'hashes' is only supported for coreclr runtime entries; use 'sha256' for nativeaot entries"
+                    .to_string(),
+            );
         }
         if !runtime.kind.is_empty()
             && runtime.kind != "nativeaot-pack"
@@ -2216,6 +2566,11 @@ fn manifest_paths(manifest: &Path) -> Result<ManifestPlan, String> {
             return Err("runtime requires a path".to_string());
         }
         let resolved = resolve_manifest_path(base, &runtime.path)?;
+        let hash = if runtime.sha256.trim().is_empty() {
+            None
+        } else {
+            Some(normalize_manifest_hash(&runtime.sha256)?)
+        };
         paths.push(resolved.to_string_lossy().into_owned());
         expected.push(runtime_expected);
         hashes.push(hash);
@@ -2450,29 +2805,82 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                 coreclr.runtimeconfig
             );
         }
-        let hash_path = coreclr_launch
-            .and_then(|launch| launch.packs.first())
-            .map(|pack| Path::new(pack.as_str()))
-            .unwrap_or(path);
         if let Some(Some(expected)) = plan.hashes.get(index) {
-            match sha256_file(hash_path) {
+            // Legacy single `sha256` applies to NativeAOT runtime paths only;
+            // CoreCLR entries use the complete `hashes` coverage below.
+            match sha256_file(path) {
                 Ok(actual) if actual == *expected => {
-                    log::info!(target: "oreo_ext", "manifest sha256 verified for {}: {}", hash_path.display(), actual);
+                    log::info!(target: "oreo_ext", "manifest sha256 verified for {}: {}", path.display(), actual);
                 }
                 Ok(actual) => {
                     log::error!(
                         target: "oreo_ext",
                         "manifest sha256 mismatch for {}: expected {}, actual {}",
-                        hash_path.display(),
+                        path.display(),
                         expected,
                         actual
                     );
                     continue;
                 }
                 Err(error) => {
-                    log::error!(target: "oreo_ext", "manifest sha256 failed for {}: {}", hash_path.display(), error);
+                    log::error!(target: "oreo_ext", "manifest sha256 failed for {}: {}", path.display(), error);
                     continue;
                 }
+            }
+        }
+        if let Some(launch) = coreclr_launch {
+            if launch.hashes.is_empty() {
+                log::info!(
+                    target: "oreo_ext",
+                    "manifest hashes: none declared for {} (artifacts not hash-verified)",
+                    path.display()
+                );
+            } else {
+                let mut verified = 0usize;
+                let mut hash_failed = false;
+                for (artifact, expected) in &launch.hashes {
+                    match sha256_file(artifact) {
+                        Ok(actual) if actual == *expected => {
+                            log::info!(
+                                target: "oreo_ext",
+                                "manifest sha256 verified for {}: {}",
+                                artifact.display(),
+                                actual
+                            );
+                            verified += 1;
+                        }
+                        Ok(actual) => {
+                            log::error!(
+                                target: "oreo_ext",
+                                "manifest sha256 mismatch for {}: expected {}, actual {}",
+                                artifact.display(),
+                                expected,
+                                actual
+                            );
+                            hash_failed = true;
+                            break;
+                        }
+                        Err(error) => {
+                            log::error!(
+                                target: "oreo_ext",
+                                "manifest sha256 failed for {}: {}",
+                                artifact.display(),
+                                error
+                            );
+                            hash_failed = true;
+                            break;
+                        }
+                    }
+                }
+                if hash_failed {
+                    continue;
+                }
+                log::info!(
+                    target: "oreo_ext",
+                    "manifest hashes verified for {}: {} artifact(s) (bridge + all packs)",
+                    path.display(),
+                    verified
+                );
             }
         }
         match unsafe { LoadedRuntime::load(path) } {
@@ -2608,6 +3016,12 @@ struct TechnoReceiveDamageResult {
 /// M0/M1 seed for the DP-compatible `OnReceiveDamage` point: called after the
 /// Foot parasite prefix and before the Phobos shield block. Returns a decided
 /// raw damage when a native extension handled the hook.
+///
+/// D11 chain: runtimes are dispatched once each in load order against the same
+/// `TechnoReceiveDamageResult`. The engine seeds it with the incoming damage
+/// and `handled = 0`; a pack that handled the hook writes back its damage and
+/// `handled = 1`, and the next pack reads that accumulated decision as its
+/// starting point (see the generated dispatch and `specs/api/README.md`).
 pub fn techno_receive_damage(
     sim: &mut Simulation,
     rules: &RuleSet,
@@ -2621,6 +3035,10 @@ pub fn techno_receive_damage(
     attacking_house: u64,
 ) -> Option<i64> {
     dispatch_with_world_value(sim, rules, |state| {
+        // Decision callbacks for 16/17 are read-only: world mutations are
+        // refused with status 8 so they cannot be drained mid-pipeline and
+        // overwritten/misordered by the outer damage settlement.
+        let _decision_readonly = DecisionReadOnlyGuard::enter(16);
         let mut payload = TechnoReceiveDamagePayload {
             subject,
             attacker,
@@ -2672,6 +3090,10 @@ struct TakeDamageResult {
 
 /// Final settled positive damage decision (hook 17), at the same point as the
 /// wasm `TakeDamage` decision: after cull and before the Strength write.
+///
+/// D11 chain: runtimes run once each in load order against the shared
+/// `TakeDamageResult`, seeded with the settled incoming damage and
+/// `handled = 0`; each handled decision is the next pack's baseline.
 pub fn take_damage(
     sim: &mut Simulation,
     rules: &RuleSet,
@@ -2681,6 +3103,9 @@ pub fn take_damage(
     damage: i64,
 ) -> Option<i64> {
     dispatch_with_world_value(sim, rules, |state| {
+        // See `techno_receive_damage`: OnTakeDamage decides through
+        // call.Damage/call.Handled only; Host writes return status 8.
+        let _decision_readonly = DecisionReadOnlyGuard::enter(17);
         let mut payload = TakeDamagePayload {
             subject,
             attacker,
@@ -3054,6 +3479,10 @@ struct ProjectileFrameResult {
 /// M0/M1 seed for the `ProjectileFrame` decision (Hook 22): the bullet's
 /// candidate step in its own Logic slot. It mirrors the wasm `ProjectileStep`
 /// idea with plain i32 leptons/velocity for the prototype.
+///
+/// D11 chain: runtimes run once each in load order against the shared
+/// `ProjectileFrameResult`, which starts zeroed (`handled = 0`). A handled
+/// proposal is the next pack's baseline; a non-handling pack preserves it.
 pub(crate) struct ProjectileFrameDecision {
     pub(crate) flags: i32,
     pub(crate) velocity: [i32; 3],
@@ -3136,6 +3565,10 @@ struct LaunchResult {
 /// wasm `PathSpec` result area (32-byte header + 24 bytes per point) when a
 /// component handles the launch, so the existing projectile path parser owns
 /// validation and flight semantics.
+///
+/// D11 chain: runtimes run once each in load order against the shared
+/// `LaunchResult`, which starts zeroed (`handled = 0`). A handled proposal is
+/// the next pack's baseline; a non-handling pack preserves it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn projectile_launch(
     sim: &mut Simulation,
@@ -3263,6 +3696,138 @@ mod tests {
         .expect("foreign thread joins");
         assert_eq!(foreign, 2, "foreign thread sees no thread-local world");
         drop(sim);
+    }
+
+    /// D20 1C hardening: while a decision Hook 16/17 dispatches, the Host
+    /// callbacks themselves must refuse Set, every non-Log Action and Modify
+    /// with the explicit status 8 without queueing anything, while Get and
+    /// Log keep working and the guard is restored/cleared correctly.
+    #[test]
+    fn decision_hooks_refuse_host_writes_with_status_8() {
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("decision read-only unit rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0012);
+        let id = sim
+            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+            .expect("read-only probe tank spawns");
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .expect("read-only probe tank")
+            .health
+            .set(280);
+        let russian = sim.houses.order().get(0).copied().expect("Russians house");
+        let credits_before = sim
+            .houses
+            .get(&russian)
+            .expect("Russians state")
+            .economy()
+            .credits();
+
+        // Install the same thread-local world/frame/read-only state a damage
+        // decision callback observes.
+        super::CURRENT_WORLD.with(|cell| cell.set(&sim as *const _));
+        super::CURRENT_RULES.with(|cell| cell.set(&rules as *const _));
+        super::SAFE_FRAMES.with(|frames| frames.borrow_mut().push(super::SafeFrame::default()));
+        super::SAFE_ACTIVE.with(|cell| cell.set(true));
+        {
+            let _readonly16 = super::DecisionReadOnlyGuard::enter(16);
+            assert_eq!(super::decision_readonly_hook(), Some(16));
+            {
+                let _readonly17 = super::DecisionReadOnlyGuard::enter(17);
+                assert_eq!(super::decision_readonly_hook(), Some(17));
+                assert_eq!(
+                    unsafe { super::host_set(std::ptr::null_mut(), id, 3, 300) },
+                    super::HOST_DECISION_READONLY_REFUSED,
+                    "nested guard keeps writes refused"
+                );
+            }
+            assert_eq!(
+                super::decision_readonly_hook(),
+                Some(16),
+                "nested guard restores the outer decision hook"
+            );
+            let mut out = 0i64;
+            assert_eq!(
+                unsafe { super::host_get(std::ptr::null_mut(), id, 3, &mut out) },
+                0,
+                "Get stays available in decision hooks"
+            );
+            assert_eq!(out, 280, "Get returns the authoritative Health");
+            let mut result = 0i64;
+            assert_eq!(
+                unsafe { super::host_set(std::ptr::null_mut(), id, 3, 300) },
+                super::HOST_DECISION_READONLY_REFUSED,
+                "Set Health refused with status 8"
+            );
+            assert_eq!(
+                unsafe { super::host_set(std::ptr::null_mut(), id, 1, 0x0000_8000_0000_0000) },
+                super::HOST_DECISION_READONLY_REFUSED,
+                "Set Owner refused with status 8"
+            );
+            for action in [1007i32, 1006, 1004, 1005, 1015, 1022] {
+                result = 7;
+                assert_eq!(
+                    unsafe { super::host_action(std::ptr::null_mut(), action, id, 25, &mut result) },
+                    super::HOST_DECISION_READONLY_REFUSED,
+                    "write action {action} refused with status 8"
+                );
+                assert_eq!(result, 7, "refused action {action} leaves the out receipt untouched");
+            }
+            result = 9;
+            assert_eq!(
+                unsafe {
+                    super::host_modify_api(
+                        std::ptr::null_mut(),
+                        id,
+                        39,
+                        0,
+                        0x10000,
+                        -1,
+                        0,
+                        0,
+                        &mut result,
+                    )
+                },
+                super::HOST_DECISION_READONLY_REFUSED,
+                "Modify refused with status 8"
+            );
+            assert_eq!(result, 9, "refused Modify leaves the out handle untouched");
+            let mut logged = 0i64;
+            assert_eq!(
+                unsafe { super::host_action(std::ptr::null_mut(), 1034, 0, 4242, &mut logged) },
+                0,
+                "Log action stays available in decision hooks"
+            );
+            assert_eq!(logged, 4242, "Log returns its immediate value");
+        }
+        assert_eq!(super::decision_readonly_hook(), None, "guard restores read-write state");
+        let frame = super::SAFE_FRAMES
+            .with(|frames| frames.borrow_mut().pop())
+            .expect("decision unit frame");
+        assert!(
+            frame.queue.is_empty(),
+            "refused Host writes enqueue nothing"
+        );
+        super::SAFE_ACTIVE.with(|cell| cell.set(false));
+        super::CURRENT_WORLD.with(|cell| cell.set(std::ptr::null()));
+        super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
+        let entity = sim.substrate.entities.get(id).expect("tank still alive");
+        assert_eq!(entity.health.current(), 280, "refused writes did not change Health");
+        assert_eq!(
+            sim.houses
+                .get(&russian)
+                .expect("Russians state")
+                .economy()
+                .credits(),
+            credits_before,
+            "refused AddMoney did not change credits"
+        );
     }
 
     /// Opt-in capability-mask test: a pack that binds only `FrameEnd` must not
@@ -4425,6 +4990,19 @@ mod tests {
         });
         let mut result = 0i64;
 
+        // Authoritative Host read with a pending deferred frame: host_get must
+        // return the world's current Health (200), never a staged/overlaid
+        // projection of commands queued below.
+        super::CURRENT_WORLD.with(|cell| cell.set(&sim as *const _));
+        super::CURRENT_RULES.with(|cell| cell.set(&rules as *const _));
+        let mut host_health = 0i64;
+        assert_eq!(
+            unsafe { super::host_get(std::ptr::null_mut(), id, 3, &mut host_health) },
+            0,
+            "host_get reads the authoritative world during a deferred frame"
+        );
+        assert_eq!(host_health, 200, "host_get before any queued command returns Health 200");
+
         // Heal(30): accepted receipt 1; Get/world still reports 200, not 230.
         assert_eq!(
             super::safe_handle_action(&sim, &rules, 1007, id, 30, &mut result),
@@ -4448,6 +5026,20 @@ mod tests {
             200,
             "Damage has not touched the world before drain"
         );
+        // host_get after queuing Heal(30) and Damage(40) in the same pending
+        // frame still reads the authoritative pre-drain Health 200.
+        let mut pending_host_health = 0i64;
+        assert_eq!(
+            unsafe { super::host_get(std::ptr::null_mut(), id, 3, &mut pending_host_health) },
+            0,
+            "host_get stays authoritative with queued Heal/Damage pending"
+        );
+        assert_eq!(
+            pending_host_health, 200,
+            "no read-your-writes overlay for host_get over pending Heal/Damage"
+        );
+        super::CURRENT_WORLD.with(|cell| cell.set(std::ptr::null()));
+        super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
 
         // SetMission(11): accepted receipt 1; Mission is not overlaid.
         let mission_before = sim
@@ -4529,6 +5121,202 @@ mod tests {
             "drain applied both queued AddMoney commands in order"
         );
     }
+    /// 1C hardening assertions driven by `RemoveGuardProbeComponent` in
+    /// Pack.TechnoOnly. The probe encodes role markers in fixture Health and
+    /// pays credits to the American house: each accepted Remove receipt = 1,
+    /// each OnTechnoRemove entry = 10, each OnObjectDestroyed entry = 100,
+    /// each refused nested self-Remove = 20 (TechnoRemove) / 200
+    /// (ObjectDestroyed), and an accepted Remove of the different live peer
+    /// from OnObjectDestroyed = 1000. Exact credits deltas therefore prove
+    /// both hook counts (one removal pass) and the refusal/acceptance path.
+    fn run_remove_guard_contract_assertions(
+        sim: &mut crate::sim::world::Simulation,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) {
+        let american = sim.houses.order().get(1).copied().expect("Americans house");
+        let credits = |sim: &crate::sim::world::Simulation| {
+            sim.houses
+                .get(&american)
+                .expect("Americans state")
+                .economy()
+                .credits()
+        };
+        let spawn_marked = |sim: &mut crate::sim::world::Simulation,
+                            rx: u16,
+                            ry: u16,
+                            health: i32| {
+            let id = sim
+                .spawn_object("MTNK", "Russians", rx, ry, 0, rules)
+                .expect("remove-guard tank spawns");
+            sim.substrate
+                .entities
+                .get_mut(id)
+                .expect("remove-guard tank")
+                .health
+                .set(health);
+            id
+        };
+
+        // 1) One accepted Remove queued from OnTechnoUpdate (UnInit queues
+        // finalization in the pending-delete queue; frame-end physical removal
+        // is a later step, so membership there proves UnInit ran). UnInit fires
+        // TechnoRemove and ObjectDestroyed once each; a Remove(self) queued
+        // from either removal hook is refused immediately by the in-progress
+        // guard (TryAction false, receipt 0), so there is no recursion and no
+        // second hook pass. Credits: 1 receipt + 10 + 20 + 100 + 200 = 331.
+        let self_tank = spawn_marked(sim, 3, 3, 4101);
+        let before = credits(sim);
+        super::techno_update(sim, rules, self_tank);
+        assert!(
+            sim.object_is_pending_delete(self_tank),
+            "role 4101 tank entered pending deletion through its queued Remove"
+        );
+        assert_eq!(
+            credits(sim) - before,
+            331,
+            "role 4101: one accepted Remove receipt and exactly one TechnoRemove/ObjectDestroyed pass with both self-Remove attempts refused"
+        );
+        assert!(
+            !super::UNINIT_IN_PROGRESS.with(|stack| stack.borrow().contains(&self_tank)),
+            "in-progress UnInit marker is cleared after the drain"
+        );
+
+        // 2) Two Remove(self) commands are queued into the same safe frame
+        // before the drain starts, so both return receipt 1 (paid 1+1). The
+        // first drains UnInit; the second is skipped because the target is
+        // already pending deletion, so both removal hooks still run once
+        // only. Credits: 1+1 receipts + 10 + 20 + 100 + 200 = 332 (a duplicate
+        // hook pass would add another 330).
+        let duplicate = spawn_marked(sim, 3, 5, 4103);
+        let before = credits(sim);
+        super::techno_update(sim, rules, duplicate);
+        assert!(
+            sim.object_is_pending_delete(duplicate),
+            "role 4103 tank entered pending deletion exactly once through its first queued Remove"
+        );
+        assert_eq!(
+            credits(sim) - before,
+            332,
+            "role 4103: both duplicate Remove commands accepted (1+1), exactly one UnInit/hook pass (10+20+100+200)"
+        );
+
+        // 3) Different target unaffected: role 4102 is remembered first.
+        // Removing role 4104 fires ObjectDestroyed, which queues
+        // Remove(PeerSubject). That is a different live target, so it is
+        // accepted (receipt 1, paid 1000) and its nested drain removes the
+        // peer with its own single hook pass. Credits: 1 + 10 + 20 + 100 +
+        // 200 + 1000 + 10 + 20 + 100 + 200 = 1661.
+        let peer = spawn_marked(sim, 3, 7, 4102);
+        let requester = spawn_marked(sim, 3, 9, 4104);
+        let before = credits(sim);
+        super::techno_update(sim, rules, peer);
+        assert!(
+            sim.substrate.entities.get(peer).is_some(),
+            "role 4102 peer is only remembered by its update"
+        );
+        assert_eq!(credits(sim) - before, 0, "remembering the peer queues no write");
+        super::techno_update(sim, rules, requester);
+        assert!(
+            sim.object_is_pending_delete(requester),
+            "role 4104 requester entered pending deletion through its queued Remove"
+        );
+        assert!(
+            sim.object_is_pending_delete(peer),
+            "different live target entered pending deletion from the requester's OnObjectDestroyed"
+        );
+        assert_eq!(
+            credits(sim) - before,
+            1661,
+            "role 4104 + peer: accepted self receipt(1), requester hooks(10+20+100+200), accepted different-target receipt(1000), peer hooks(10+20+100+200)"
+        );
+    }
+
+    /// 1C hardening assertions for read-only damage decisions, driven by
+    /// `DecisionReadonlyProbeComponent` in Pack.TechnoOnly through the real
+    /// `Damage(1006)` / direct-receiver settlement pipeline. On Hook 16
+    /// (Health 280, damage 40) the probe requires authoritative Get + immediate
+    /// Log and a false/zero-receipt refusal for Set (Health/Owner/Mission),
+    /// Heal, Damage, Remove, Kill, Modify action and direct Modify; only then
+    /// does it set call.Damage=27, Handled=true. On Hook 17 (Health 290) the
+    /// same checks allow call.Damage=29. The settled Health therefore proves
+    /// both that every write was refused (not queued into the pipeline) and
+    /// that the decision fields still control the final damage.
+    fn run_decision_readonly_pipeline_assertions() {
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[CombatDamage]\nC4Warhead=Super\n\
+             [Warheads]\n0=Super\n1=HE\n2=AP\n\
+             [Super]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [HE]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [Animations]\n0=FIRE\n\
+             [Weapons]\n0=Gun\n\
+             [Gun]\nDamage=25\nROF=30\nRange=4\nProjectile=Shell\nSpeed=10\nWarhead=AP\n\
+             [Shell]\nInviso=yes\n\
+             [SuperWeaponTypes]\n0=TestSW\n\
+             [TestSW]\nType=MultiMissile\nAction=Nuke\nRechargeTime=10\nIsPowered=no\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Armor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Gun\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        ))
+        .expect("decision read-only pipeline rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0013);
+        let receive_id = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("hook 16 read-only probe tank spawns");
+        sim.substrate
+            .entities
+            .get_mut(receive_id)
+            .expect("hook 16 probe tank")
+            .health
+            .set(280);
+        let take_id = sim
+            .spawn_object("MTNK", "Americans", 9, 16, 0, &rules)
+            .expect("hook 17 read-only probe tank spawns");
+        sim.substrate
+            .entities
+            .get_mut(take_id)
+            .expect("hook 17 probe tank")
+            .health
+            .set(290);
+        let mut result = 0i64;
+        assert_eq!(
+            super::apply_host_action(&mut sim, &rules, 1006, receive_id, 40, &mut result),
+            0,
+            "Damage(40) pipeline applies to the hook 16 probe tank"
+        );
+        assert_eq!(result, 1, "Damage action applied");
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(receive_id)
+                .expect("hook 16 tank after damage")
+                .health
+                .current(),
+            253,
+            "Hook 16 (TechnoReceiveDamage): Health 280 minus call.Damage 27; refused Set/Heal/Damage/Remove/Kill/Modify writes did not change or swallow the decision"
+        );
+        result = 0;
+        assert_eq!(
+            super::apply_host_action(&mut sim, &rules, 1006, take_id, 40, &mut result),
+            0,
+            "Damage(40) pipeline applies to the hook 17 probe tank"
+        );
+        assert_eq!(result, 1, "Damage action applied");
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(take_id)
+                .expect("hook 17 tank after damage")
+                .health
+                .current(),
+            261,
+            "Hook 17 (TakeDamage): Health 290 minus call.Damage 29; refused writes did not change or swallow the decision"
+        );
+    }
+
     /// D20 1C nested deferred-commit path: TechnoUpdate reads Health 250,
     /// queues Heal(+7) and Remove(1004), and keeps reading 250 after Heal
     /// (authoritative read, no overlay). The safe-point drain applies Heal
@@ -4537,6 +5325,14 @@ mod tests {
     /// 257 in the same callback, and pays 7 credits only when those 1C
     /// observations and accepted receipts hold. Nested drain applies both
     /// heals before UnInit completes. Safe dispatch remains the default path.
+    ///
+    /// Hardening extension (same Pack.TechnoOnly run): after the original
+    /// nested scenario, `run_remove_guard_contract_assertions` drives
+    /// `RemoveGuardProbeComponent` to prove that a Remove queued again from
+    /// OnTechnoRemove/OnObjectDestroyed is refused without recursion, that two
+    /// queued Remove commands for one target run UnInit/hooks only once, and
+    /// that removing a different live target from OnObjectDestroyed still
+    /// works.
     #[test]
     fn safe_dispatch_nested_deferred_commit() {
         let Ok(pack) = std::env::var("OREO_EXT_TEST_SAFE_DISPATCH") else {
@@ -4593,12 +5389,16 @@ mod tests {
         );
         let state = super::state_bytes().expect("safe-dispatch component state");
         assert!(!state.is_empty(), "safe-dispatch component state is non-empty");
+        run_remove_guard_contract_assertions(&mut sim, &rules);
     }
 
     /// Queue state-consistency: in-order application across two entities,
     /// stale Heal/Remove after the target was removed, duplicate Remove and a
     /// missing target must all fail cleanly without panicking or corrupting
-    /// the remaining entity.
+    /// the remaining entity. (Removal-hook counts for duplicate Remove are
+    /// asserted with the instrumented `RemoveGuardProbeComponent` in
+    /// `safe_dispatch_nested_deferred_commit`; this Rust-only test uses direct
+    /// `SafeCommand` pushes with no runtime loaded.)
     #[test]
     fn safe_queue_consistency_missing_and_duplicate_targets() {
         use crate::rules::ruleset::RuleSet;
@@ -4669,6 +5469,13 @@ mod tests {
     /// D19: Hooks 16/17 now carry a world context, so a decision component can
     /// Host Get Health and decide synchronously. The probe turns damage 40
     /// into 33 (ReceiveDamage) / 31 (TakeDamage) only when Health reads 250.
+    ///
+    /// Hardening extension (same Pack.TechnoOnly run): the read-only decision
+    /// probes attempt Host Set/Action/Modify writes from inside Hook 16 and
+    /// Hook 17 and assert they are refused, while Get/Log and call.Damage /
+    /// call.Handled keep working; `run_decision_readonly_pipeline_assertions`
+    /// then runs the real direct-receiver damage pipeline and checks the final
+    /// Health settled from the decided damage values.
     #[test]
     fn decision_hooks_have_world_context() {
         let Ok(pack) = std::env::var("OREO_EXT_TEST_DECISION_HOOKS") else {
@@ -4736,6 +5543,235 @@ mod tests {
             None,
             "non-matching damage is not decided"
         );
+        run_decision_readonly_pipeline_assertions();
+    }
+
+    /// D11 shared assertions for the sequential multi-pack chain. Alpha is the
+    /// only component of pack A; pack B contains Beta then Gamma in generated
+    /// registration order. Packs are run once each in manifest/load order
+    /// against the same per-Hook result (see `specs/api/README.md`, D11).
+    fn run_multi_pack_sequential_chain_assertions() {
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("chain rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0031);
+        // FrameEnd only loads the runtimes; the chain components do not bind
+        // Hook 1, so no state changes happen before the explicit calls below.
+        super::frame_end(&mut sim, &rules, 0);
+        assert!(
+            super::has_loaded_runtime(),
+            "multi-pack chain runtimes are loaded"
+        );
+
+        // Hook 16 TechnoReceiveDamage: Alpha maps 100 -> 90 and 70 -> 60 and
+        // sets Handled. Beta continues only when the accumulated call is
+        // already Handled: 90 -> 85; Gamma continues 85 -> 80. For 70 Beta and
+        // Gamma decline and Alpha's 60/Handled result must be preserved. Raw
+        // 90 (or 85) is not handled because Beta/Gamma never start from an
+        // unhandled raw payload.
+        for &(input, expected) in &[
+            (100i64, Some(80i64)),
+            (70, Some(60)),
+            (90, None),
+            (85, None),
+        ] {
+            assert_eq!(
+                super::techno_receive_damage(
+                    &mut sim, &rules, 42, 7, 0, input, 0, false, false, 0
+                ),
+                expected,
+                "D11 hook 16 chain for input {input}"
+            );
+        }
+
+        // Hook 17 TakeDamage: Alpha 100 -> 80 and 70 -> 50; Beta continues
+        // 80 -> 75; Gamma continues 75 -> 70. 70 -> 50 is preserved by the
+        // non-handling later packs; raw 80/75 is not handled.
+        for &(input, expected) in &[
+            (100i64, Some(70i64)),
+            (70, Some(50)),
+            (80, None),
+            (75, None),
+        ] {
+            assert_eq!(
+                super::take_damage(&mut sim, &rules, 42, 7, 0, input),
+                expected,
+                "D11 hook 17 chain for input {input}"
+            );
+        }
+
+        // Hook 22 ProjectileFrame whole-structure proposal. Elapsed 11:
+        // Alpha proposes SET_VELOCITY (3,4,5) with positions (111,222,333),
+        // Data0=0x1234. Beta adds SET_POSITION, bumps VelocityY to 5, replaces
+        // PositionX with 444 and sets Data1=0xBEEF; Gamma bumps VelocityZ to 6,
+        // replaces PositionZ with 555 and Data0 with 0x5678. PositionY stays
+        // 222 and Data1 stays 0xBEEF from the accumulated proposal.
+        let step = super::projectile_frame(&mut sim, &rules, 7, 11, 100, 200, 300)
+            .expect("ProjectileFrame chain decision");
+        assert!(step.handled);
+        assert_eq!(step.flags, 2 | 4);
+        assert_eq!(step.velocity, [3 << 16, 5 << 16, 6 << 16]);
+        assert_eq!(step.position, [444, 222, 555]);
+        assert_eq!(step.data0, 0x5678);
+        assert_eq!(step.data1, 0xBEEF);
+        // Elapsed 12: Alpha proposes DETONATE (Flags=1) with its own fields.
+        // Beta declines (Flags != 2) and Gamma declines (no SET_POSITION bit),
+        // so the whole accumulated Alpha proposal must be preserved intact.
+        let detonate = super::projectile_frame(&mut sim, &rules, 7, 12, 100, 200, 300)
+            .expect("ProjectileFrame preserved proposal");
+        assert!(detonate.handled);
+        assert_eq!(detonate.flags, 1);
+        assert_eq!(detonate.velocity, [7 << 16, 8 << 16, 9 << 16]);
+        assert_eq!(detonate.position, [10, 20, 30]);
+        assert_eq!(detonate.data0, 0xAA);
+        assert_eq!(detonate.data1, 0xBB);
+        // Elapsed 13: no pack proposes anything, so the result stays the
+        // zeroed unhandled baseline.
+        let untouched = super::projectile_frame(&mut sim, &rules, 7, 13, 100, 200, 300)
+            .expect("empty ProjectileFrame result");
+        assert!(!untouched.handled);
+        assert_eq!(untouched.flags, 0);
+        assert_eq!(untouched.velocity, [0; 3]);
+        assert_eq!(untouched.position, [0; 3]);
+        assert_eq!(untouched.data0, 0);
+        assert_eq!(untouched.data1, 0);
+
+        // Hook 23 Launch whole-structure proposal. Source 101: Alpha proposes
+        // Kind=3, two waypoints (100,200,300),(400,500,600), Speed=65536,
+        // Param0=11, Param1=22. Beta raises Speed to 98304, sets Param1=33 and
+        // moves the second waypoint X 400 -> 450. Gamma moves the third
+        // waypoint X 500 -> 525 and replaces Param0 with 12. Everything not
+        // replaced stays at the accumulated value.
+        let read_i32 = |bytes: &[u8], offset: usize| -> i32 {
+            i32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("i32 slice"))
+        };
+        let read_i64 = |bytes: &[u8], offset: usize| -> i64 {
+            i64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("i64 slice"))
+        };
+        let path = super::projectile_launch(&mut sim, &rules, 7, 101, 9, 0, -1, -1, -1)
+            .expect("Launch chain path");
+        assert_eq!(path.len(), 32 + 2 * 24, "two-point PathSpec result bytes");
+        assert_eq!(read_i32(&path, 0), 3, "Kind stays waypoints");
+        assert_eq!(read_i32(&path, 4), 2, "PointCount stays 2");
+        assert_eq!(read_i64(&path, 8), 65536 + 32768, "Beta raised Speed by 0.5");
+        assert_eq!(read_i64(&path, 16), 12, "Gamma replaced Param0");
+        assert_eq!(read_i64(&path, 24), 33, "Beta set Param1");
+        let points: Vec<i64> = (0..6)
+            .map(|index| read_i64(&path, 32 + index * 8))
+            .collect();
+        assert_eq!(points, vec![100, 200, 300, 450, 525, 600]);
+        // Source 102: Alpha's alternate Kind=1, one-waypoint proposal. Beta
+        // and Gamma decline and must preserve it untouched.
+        let alternate = super::projectile_launch(&mut sim, &rules, 7, 102, 9, 0, -1, -1, -1)
+            .expect("Launch preserved proposal");
+        assert_eq!(alternate.len(), 32 + 24, "one-point PathSpec result bytes");
+        assert_eq!(read_i32(&alternate, 0), 1);
+        assert_eq!(read_i32(&alternate, 4), 1);
+        assert_eq!(read_i64(&alternate, 8), 0);
+        assert_eq!(read_i64(&alternate, 16), 7);
+        assert_eq!(read_i64(&alternate, 24), 8);
+        let alt_points: Vec<i64> = (0..3)
+            .map(|index| read_i64(&alternate, 32 + index * 8))
+            .collect();
+        assert_eq!(alt_points, vec![9, 10, 11]);
+        // Source 103: no pack handles it, so no path bytes are produced.
+        assert_eq!(
+            super::projectile_launch(&mut sim, &rules, 7, 103, 9, 0, -1, -1, -1),
+            None,
+            "unhandled Launch yields no path"
+        );
+
+        // Notification/write ordering under D20 1C. Alpha, Beta and Gamma all
+        // run for the same Hook 6 notification in load order (A then B's
+        // Beta, Gamma). Each queues writes while Get still reads the
+        // authoritative Health 250 in every callback: queued writes from
+        // earlier packs are not overlaid on later packs. Drain applies commands
+        // FIFO: Alpha Set(Health,150), Alpha AddMoney(+11), Beta Set(Health,180),
+        // Gamma Heal(+5) -> Health 185 and the Russian owner's credits +11.
+        // Beta's later write overrides Alpha's earlier write to the same
+        // property; Alpha's AddMoney and the authoritative-read validation
+        // still happened. A reversed pack order would end at 150 (no +5 heal),
+        // and any same-callback overlay would prevent Beta/Gamma queueing.
+        let id = sim
+            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+            .expect("order-probe tank spawns");
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .expect("order-probe tank")
+            .health
+            .set(250);
+        let russian = sim.houses.order().get(0).copied().expect("Russians house");
+        let credits_before = sim
+            .houses
+            .get(&russian)
+            .expect("Russians house state")
+            .economy()
+            .credits();
+        super::techno_update(&mut sim, &rules, id);
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(id)
+                .expect("order-probe tank after drain")
+                .health
+                .current(),
+            185,
+            "FIFO drain: Alpha Set 150 -> Beta Set 180 (same-property override) -> Gamma Heal +5"
+        );
+        let credits_after = sim
+            .houses
+            .get(&russian)
+            .expect("Russians house state")
+            .economy()
+            .credits();
+        assert_eq!(
+            credits_after - credits_before,
+            11,
+            "Alpha's AddMoney, queued before Beta/Gamma, still applied even though its Health write was overridden"
+        );
+    }
+
+    /// D11: native multi-runtime sequential chain. `OREO_EXT_TEST_CHAIN_NATIVE`
+    /// is a `;`-separated list `Pack.ChainA;Pack.ChainB`; both NativeAOT packs
+    /// load into one engine world in that order. Every notification calls both
+    /// packs and queues writes into the same 1C FIFO frame; decision hooks
+    /// chain Alpha -> Beta -> Gamma through the shared result.
+    #[test]
+    fn multi_pack_sequential_chain_native() {
+        let Ok(packs) = std::env::var("OREO_EXT_TEST_CHAIN_NATIVE") else {
+            return;
+        };
+        if packs.trim().is_empty() {
+            return;
+        }
+        // Safe in this focused test: only this test is run and it runs alone.
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &packs);
+        }
+        run_multi_pack_sequential_chain_assertions();
+    }
+
+    /// D11: the same sequential chain through the native CoreCLR bridge with
+    /// two managed packs loaded in manifest `packs` order
+    /// (`OREO_EXT_TEST_CHAIN_MANIFEST=manifest.coreclr.chain.json`).
+    #[test]
+    fn multi_pack_sequential_chain_coreclr_bridge() {
+        let Ok(manifest) = std::env::var("OREO_EXT_TEST_CHAIN_MANIFEST") else {
+            return;
+        };
+        if manifest.trim().is_empty() {
+            return;
+        }
+        // Safe in this focused test: only this test is run and it runs alone.
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS_MANIFEST", &manifest);
+        }
+        run_multi_pack_sequential_chain_assertions();
     }
 
     /// Opt-in integration test for the M0 engine bridge. Run with

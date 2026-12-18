@@ -95,6 +95,12 @@ impl Simulation {
     }
 
     pub fn uninit_with_context(&mut self, stable_id: u64, mut context: UninitContext<'_>) {
+        // Extension safety guard: for the whole UnInit (including
+        // TechnoRemove/ObjectDestroyed and the nested safe-point drains they
+        // trigger), a Host Remove for this same target is refused/skipped
+        // instead of re-entering UnInit and recursing through the hooks.
+        let _uninit_in_progress =
+            crate::sim::ext_native::UninitInProgressGuard::enter(stable_id);
         let is_entity = self.substrate.entities.get(stable_id).is_some();
         if is_entity {
             crate::sim::ext_native::techno_remove(self, context.rules(), stable_id);

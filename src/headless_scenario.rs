@@ -555,7 +555,20 @@ pub fn load_with_mod_folder_for_tooling(
     seed: u32,
     mod_dir: &Path,
 ) -> Result<HeadlessScenario, String> {
-    let session = battle_session(map_file_name, &[]);
+    load_with_mod_folder_and_opponents_for_tooling(retail_dir, map_file_name, seed, mod_dir, &[])
+}
+
+/// Round 54 tooling: mod-folder load with real computer opponents (match /
+/// skirmish AI), for real-data combat E2E that triggers real projectiles and
+/// superweapons instead of only a passive march map.
+pub fn load_with_mod_folder_and_opponents_for_tooling(
+    retail_dir: &Path,
+    map_file_name: &str,
+    seed: u32,
+    mod_dir: &Path,
+    opponents: &[(crate::skirmish_launch::LaunchCountry, crate::skirmish_launch::AiDifficulty)],
+) -> Result<HeadlessScenario, String> {
+    let session = battle_session(map_file_name, opponents);
     let launch = crate::sim::scenario_bootstrap::MatchLaunchDescriptor::from_resolved(session)
         .map_err(|error| format!("resolve Battle launch: {error}"))?;
     let mut assets =

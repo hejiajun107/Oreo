@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use vera20k_core::assets::asset_manager::{AssetManager, MediaArchiveMode};
 use vera20k_core::headless_scenario::{self, SIM_TICK_MS};
+use vera20k_core::skirmish_launch::{AiDifficulty, LaunchCountry};
 use vera20k_core::sim::ext_native;
 
 struct Args {
@@ -31,6 +32,7 @@ struct Args {
     ticks: u32,
     mod_dir: Option<PathBuf>,
     extract_inis: Option<PathBuf>,
+    opponents: u32,
 }
 
 fn parse_u32(text: &str) -> Result<u32, String> {
@@ -51,6 +53,7 @@ fn parse_args() -> Result<Args, String> {
         ticks: 20,
         mod_dir: None,
         extract_inis: None,
+        opponents: 0,
     };
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
@@ -66,6 +69,14 @@ fn parse_args() -> Result<Args, String> {
             }
             "--mod-dir" => args.mod_dir = Some(PathBuf::from(value()?)),
             "--extract-inis" => args.extract_inis = Some(PathBuf::from(value()?)),
+            "--opponents" => {
+                args.opponents = value()?
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --opponents".to_string())?;
+                if args.opponents > 10 {
+                    return Err("--opponents must be 0..=10 for the stock battle roster".to_string());
+                }
+            }
             other => return Err(format!("unrecognised argument {other}")),
         }
     }
@@ -127,10 +138,27 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let load_started = Instant::now();
+    let opponents: Vec<(LaunchCountry, AiDifficulty)> = (0..args.opponents)
+        .map(|index| {
+            let country = match index % 4 {
+                0 => LaunchCountry::Russia,
+                1 => LaunchCountry::America,
+                2 => LaunchCountry::France,
+                _ => LaunchCountry::Iraq,
+            };
+            (country, AiDifficulty::Normal)
+        })
+        .collect();
     let mut scenario = if let Some(mod_dir) = &args.mod_dir {
-        headless_scenario::load_with_mod_folder_for_tooling(&args.ra2_dir, &args.map, args.seed, mod_dir)?
-    } else {
+        if opponents.is_empty() {
+            headless_scenario::load_with_mod_folder_for_tooling(&args.ra2_dir, &args.map, args.seed, mod_dir)?
+        } else {
+            headless_scenario::load_with_mod_folder_and_opponents_for_tooling(&args.ra2_dir, &args.map, args.seed, mod_dir, &opponents)?
+        }
+    } else if opponents.is_empty() {
         headless_scenario::load(&args.ra2_dir, &args.map, args.seed)?
+    } else {
+        headless_scenario::load_session(&args.ra2_dir, &args.map, args.seed, headless_scenario::battle_session(&args.map, &opponents))?
     };
     let load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
     let loaded_runtime = ext_native::has_loaded_runtime();

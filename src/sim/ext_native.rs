@@ -59,44 +59,8 @@ use std::cell::Cell;
 use crate::sim::world::Simulation;
 use crate::rules::ruleset::RuleSet;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct OreoComponentInfo {
-    id: *const c_char,
-    version: *const c_char,
-    flags: u64,
-    schema: u32,
-    _padding: u32,
-}
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct OreoRuntimeDescriptor {
-    abi_major: u32,
-    abi_minor: u32,
-    backend_kind: u32,
-    component_count: u32,
-    runtime_id: *const c_char,
-    runtime_version: *const c_char,
-    components: *const OreoComponentInfo,
-    capabilities: u64,
-}
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct OreoHookCall {
-    hook_id: u32,
-    flags: u32,
-    payload_size: u32,
-    result_cap: u32,
-    payload: *mut c_void,
-    result: *mut c_void,
-    result_len: u32,
-    _padding: u32,
-    reserved0: u64,
-    reserved1: u64,
-    reserved2: u64,
-}
 
 impl Default for OreoHookCall {
     fn default() -> Self {
@@ -137,24 +101,6 @@ type TypeScriptsFn =
     Option<unsafe extern "C" fn(*mut c_void, u32, u64, *mut u8, u32) -> i32>;
 type SubjectExistsFn = Option<unsafe extern "C" fn(*mut c_void, u32, u64) -> i32>;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct OreoHostApi {
-    abi_version: u32,
-    struct_size: u32,
-    capabilities: u64,
-    ctx: *mut c_void,
-    frame: FrameFn,
-    random: RandomFn,
-    log: LogFn,
-    get: GetFn,
-    set: SetFn,
-    action: ActionFn,
-    modify: ModifyFn,
-    scenario_seed: ScenarioSeedFn,
-    type_scripts: TypeScriptsFn,
-    subject_exists: SubjectExistsFn,
-}
 
 type DescribeFn = unsafe extern "C" fn() -> *const OreoRuntimeDescriptor;
 /// Optional additive export: last fatal runtime/bridge load error as a
@@ -169,12 +115,6 @@ type LoadStateFn = unsafe extern "C" fn(*const u8, usize) -> i32;
 /// `FilterComponents` retains the per-component behavior.
 type AcceptsSubjectFn = unsafe extern "C" fn(u32, u64) -> i32;
 
-#[repr(C)]
-struct OreoStateWriter {
-    ctx: *mut c_void,
-    write: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32>,
-    max_size: usize,
-}
 
 struct DynamicLibrary {
     handle: *mut c_void,
@@ -3399,25 +3339,7 @@ pub fn frame_end(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
     }
 }
 
-#[repr(C)]
-struct TechnoReceiveDamagePayload {
-    subject: u64,
-    attacker: u64,
-    warhead: u64,
-    damage: i64,
-    distance: i32,
-    ignore_defenses: u32,
-    prevent_passenger_escape: u32,
-    attacking_house: u64,
-}
 
-#[repr(C)]
-#[derive(Default)]
-struct TechnoReceiveDamageResult {
-    damage: i64,
-    handled: u32,
-    padding: u32,
-}
 
 /// M0/M1 seed for the DP-compatible `OnReceiveDamage` point: called after the
 /// Foot parasite prefix and before the Phobos shield block. Returns a decided
@@ -3478,21 +3400,7 @@ pub fn techno_receive_damage(
     .flatten()
 }
 
-#[repr(C)]
-struct TakeDamagePayload {
-    subject: u64,
-    attacker: u64,
-    warhead: u64,
-    damage: i64,
-}
 
-#[repr(C)]
-#[derive(Default)]
-struct TakeDamageResult {
-    damage: i64,
-    handled: u32,
-    padding: u32,
-}
 
 /// Final settled positive damage decision (hook 17), at the same point as the
 /// wasm `TakeDamage` decision: after cull and before the Strength write.
@@ -3541,13 +3449,6 @@ pub fn take_damage(
     .flatten()
 }
 
-#[repr(C)]
-struct TechnoFireAtPayload {
-    subject: u64,
-    target: u64,
-    weapon_index: i32,
-    padding: i32,
-}
 
 /// Pre-fire notification at the FireAt emission entry (DP `OnFire` seed).
 /// No result: components may run actions; no native damage decision is made.
@@ -3580,10 +3481,6 @@ pub fn techno_fire_at(
     });
 }
 
-#[repr(C)]
-struct SubjectHookPayload {
-    subject: u64,
-}
 
 fn type_name_hash(name: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -3745,10 +3642,6 @@ pub fn techno_remove(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
     dispatch_subject_hook(sim, rules, 15, subject, "TechnoRemove");
 }
 
-#[repr(C)]
-struct LogicFramePayload {
-    frame: i64,
-}
 
 fn dispatch_logic_frame_hook(
     sim: &mut Simulation,
@@ -3788,13 +3681,6 @@ pub fn logic_late_update(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
     dispatch_logic_frame_hook(sim, rules, 21, frame, "LogicLateUpdate");
 }
 
-#[repr(C)]
-struct ObjectCreatedPayload {
-    subject: u64,
-    category: u32,
-    padding: u32,
-    owner: u64,
-}
 
 pub fn object_created(
     sim: &mut Simulation,
@@ -3829,12 +3715,6 @@ pub fn object_destroyed(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
     dispatch_subject_hook(sim, rules, 5, subject, "ObjectDestroyed");
 }
 
-#[repr(C)]
-struct BulletDetonatePayload {
-    subject: u64,
-    cell: u64,
-    warhead: u64,
-}
 
 pub fn bullet_detonate(
     sim: &mut Simulation,
@@ -3864,13 +3744,6 @@ pub fn bullet_detonate(
     });
 }
 
-#[repr(C)]
-struct SuperWeaponLaunchPayload {
-    house: u64,
-    super_type: u64,
-    cell: u64,
-    generation: u64,
-}
 
 /// `SuperClass::Launch` entry notification (Hook 13).
 pub fn super_weapon_launch(
@@ -3915,34 +3788,7 @@ pub fn super_weapon_launch(
     });
 }
 
-#[repr(C)]
-struct ProjectileFramePayload {
-    subject: u64,
-    elapsed: i64,
-    x: i32,
-    y: i32,
-    z: i32,
-    padding: i32,
-}
 
-#[repr(C)]
-#[derive(Default)]
-struct ProjectileFrameResult {
-    flags: i32,
-    reserved: i32,
-    velocity_x: i32,
-    velocity_y: i32,
-    velocity_z: i32,
-    reserved2: i32,
-    position_x: i32,
-    position_y: i32,
-    position_z: i32,
-    reserved3: i32,
-    data0: u64,
-    data1: u64,
-    handled: u32,
-    padding: u32,
-}
 
 /// M0/M1 seed for the `ProjectileFrame` decision (Hook 22): the bullet's
 /// candidate step in its own Logic slot. It mirrors the wasm `ProjectileStep`
@@ -4010,64 +3856,12 @@ pub(crate) fn projectile_frame(
 /// position.
 pub(crate) const LAUNCH_FLAG_ABSOLUTE_ORIGIN: i32 = 1;
 
-/// Hook 23 `Launch` input payload.
-///
-/// Bytes 0..48 are the original v0 prefix, unchanged in order and meaning.
-/// D8 appends the wasm `ProjectileSpec` fields at bytes 48..80 (append-only;
-/// prebuilt packs generated against the 48-byte prefix still read it):
-///
-/// | offset | field | wasm `ProjectileSpec` | meaning |
-/// |--------|-------|-----------------------|---------|
-/// | 0  | `subject` | – | bullet handle |
-/// | 8  | `source` | – | `Projectile::source_id()` (firers id, or 0/absent) |
-/// | 16 | `target` | `target` (object ref) | target entity id, or 0 |
-/// | 24 | `cell` | `target` (cell ref) | packed target cell `(x << 32) | y` |
-/// | 32 | `weapon_index` | `weapon` | rules index, −1 absent |
-/// | 36 | `warhead_index` | – | rules index, −1 absent |
-/// | 40 | `projectile_type_index` | `projectile_type` | rules index, −1 absent |
-/// | 44 | `padding` | – | reserved, 0 |
-/// | 48 | `data0` | `data[0..8]` | module data bytes 0..7, little-endian |
-/// | 56 | `data1` | `data[8..16]` | module data bytes 8..15, little-endian |
-/// | 64 | `flags` | `flags` | bit 0 = `origin` absolute (`LAUNCH_FLAG_ABSOLUTE_ORIGIN`) |
-/// | 68 | `origin_x` | `origin[0]` | launch position X, leptons |
-/// | 72 | `origin_y` | `origin[1]` | launch position Y, leptons |
-/// | 76 | `origin_z` | `origin[2]` | launch position Z, leptons |
-#[repr(C)]
-struct LaunchPayload {
-    // v0 prefix (bytes 0..48).
-    subject: u64,
-    source: u64,
-    target: u64,
-    cell: u64,
-    weapon_index: i32,
-    warhead_index: i32,
-    projectile_type_index: i32,
-    padding: i32,
-    // D8 append-only ProjectileSpec-aligned extension (bytes 48..80).
-    data0: u64,
-    data1: u64,
-    flags: i32,
-    origin_x: i32,
-    origin_y: i32,
-    origin_z: i32,
-}
 
 const _: () = assert!(
     std::mem::size_of::<LaunchPayload>() == 80,
     "LaunchPayload is the 48-byte v0 prefix plus the 32-byte D8 ProjectileSpec tail"
 );
 
-#[repr(C)]
-struct LaunchResult {
-    kind: i32,
-    point_count: i32,
-    speed: i64,
-    param0: i64,
-    param1: i64,
-    points: [i64; 48],
-    handled: u32,
-    padding: u32,
-}
 
 /// Validates a handled `LaunchResult` and serialises it into the canonical
 /// wasm `PathSpec` result area (32-byte header + 24 bytes per point).

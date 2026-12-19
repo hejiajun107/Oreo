@@ -1786,11 +1786,7 @@ impl RuleSet {
         // SuperWeapon type sections. These registries are parsed from the
         // same processed INI as the object types; only sections that author a
         // non-empty Scripts= list enter the catalog.
-        for (kind, registry_name) in [
-            (1u8, "Animations"),
-            (2u8, "Projectiles"),
-            (3u8, "SuperWeaponTypes"),
-        ] {
+        for (kind, registry_name) in [(1u8, "Animations"), (3u8, "SuperWeaponTypes")] {
             for id in parse_registry(ini, registry_name) {
                 // Insert known types even with an empty list so the Host can
                 // distinguish "known type, no Scripts=" (0 -> detach old
@@ -1877,6 +1873,17 @@ impl RuleSet {
             {
                 projectile_ids.push(proj_id);
             }
+        }
+        // Round 51 fix: retail rules have no `[Projectiles]` registry; the
+        // engine discovers projectile types from weapon `Projectile=` names.
+        // Build the kind-2 Scripts= catalog from those real projectile sections
+        // (known types with no Scripts= are inserted as empty lists).
+        for proj_id in &projectile_ids {
+            let scripts = ini
+                .section(proj_id)
+                .map(parse_type_scripts)
+                .unwrap_or_default();
+            other_scripts.insert((2u8, type_name_fnv(proj_id)), scripts);
         }
         for proj_id in projectile_ids {
             if let Some(section) = ini.section(proj_id) {

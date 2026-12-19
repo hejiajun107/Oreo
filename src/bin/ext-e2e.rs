@@ -20,6 +20,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use vera20k_core::assets::asset_manager::{AssetManager, MediaArchiveMode};
 use vera20k_core::headless_scenario::{self, SIM_TICK_MS};
 use vera20k_core::sim::ext_native;
 
@@ -28,6 +29,8 @@ struct Args {
     map: String,
     seed: u32,
     ticks: u32,
+    mod_dir: Option<PathBuf>,
+    extract_inis: Option<PathBuf>,
 }
 
 fn parse_u32(text: &str) -> Result<u32, String> {
@@ -46,6 +49,8 @@ fn parse_args() -> Result<Args, String> {
         map: "2peaks.map".to_string(),
         seed: 0x5EED_0001,
         ticks: 20,
+        mod_dir: None,
+        extract_inis: None,
     };
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
@@ -59,6 +64,8 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<u32>()
                     .map_err(|_| "invalid --ticks".to_string())?;
             }
+            "--mod-dir" => args.mod_dir = Some(PathBuf::from(value()?)),
+            "--extract-inis" => args.extract_inis = Some(PathBuf::from(value()?)),
             other => return Err(format!("unrecognised argument {other}")),
         }
     }
@@ -100,8 +107,31 @@ fn house_credits(scenario: &headless_scenario::HeadlessScenario) -> Vec<(String,
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
+    if let Some(dir) = &args.extract_inis {
+        // Tooling helper for the real-data mod overlay E2E: extract the retail
+        // rules/art roots so a test script can append `Scripts=` to real types
+        // and pass the folder via `--mod-dir`.
+        std::fs::create_dir_all(dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
+        let assets = AssetManager::new(&args.ra2_dir, MediaArchiveMode::STOCK_DIGITAL)
+            .map_err(|error| format!("open retail MIX: {error}"))?;
+        let mut written = Vec::new();
+        for name in ["rulesmd.ini", "artmd.ini"] {
+            let Some((data, source)) = assets.get_with_source(name) else {
+                return Err(format!("retail archive has no {name}"));
+            };
+            let path = dir.join(name);
+            std::fs::write(&path, &data).map_err(|error| format!("write {}: {error}", path.display()))?;
+            written.push(format!("{name}:{} bytes from {source}", data.len()));
+        }
+        println!("{{\"tool\":\"ext-e2e-extract\",\"files\":[{}]}}", written.iter().map(|line| format!("\"{}\"", json_escape(line))).collect::<Vec<_>>().join(","));
+        return Ok(());
+    }
     let load_started = Instant::now();
-    let mut scenario = headless_scenario::load(&args.ra2_dir, &args.map, args.seed)?;
+    let mut scenario = if let Some(mod_dir) = &args.mod_dir {
+        headless_scenario::load_with_mod_folder_for_tooling(&args.ra2_dir, &args.map, args.seed, mod_dir)?
+    } else {
+        headless_scenario::load(&args.ra2_dir, &args.map, args.seed)?
+    };
     let load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
     let loaded_runtime = ext_native::has_loaded_runtime();
     let caps = ext_native::hook_capability_mask();

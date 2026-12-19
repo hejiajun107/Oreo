@@ -543,6 +543,38 @@ pub fn load_with_mod_folder(
     .map_err(|error| error.to_string())
 }
 
+/// Round 51 tooling: [`load_with_mod_folder`] without the `test-support`
+/// compile gate, for the `ext-e2e` headless harness and other GPU-free tools
+/// that exercise real retail data with a temporary mod overlay (for example
+/// appended `Scripts=` entries on real types). Same semantics as the test
+/// helper: the mod folder's files sit on top of the installation; a map in it
+/// is found first.
+pub fn load_with_mod_folder_for_tooling(
+    retail_dir: &Path,
+    map_file_name: &str,
+    seed: u32,
+    mod_dir: &Path,
+) -> Result<HeadlessScenario, String> {
+    let session = battle_session(map_file_name, &[]);
+    let launch = crate::sim::scenario_bootstrap::MatchLaunchDescriptor::from_resolved(session)
+        .map_err(|error| format!("resolve Battle launch: {error}"))?;
+    let mut assets =
+        AssetManager::with_mod(retail_dir, Some(mod_dir), MediaArchiveMode::STOCK_DIGITAL)
+            .and_then(|assets| assets.with_ini_roots(&Default::default()))
+            .map_err(|error| format!("open retail MIX archives with the mod: {error}"))?;
+    load_with_assets(
+        retail_dir,
+        map_file_name,
+        seed,
+        HeadlessLaunch::Slots(&launch),
+        &mut assets,
+        crate::sim::scenario_session::ScenarioGameMode::Skirmish,
+        None,
+        None,
+    )
+    .map_err(|error| error.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_with_assets(
     retail_dir: &Path,

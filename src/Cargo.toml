@@ -26,6 +26,12 @@ path = "bin/parity-digest.rs"
 name = "sim-bench"
 path = "bin/sim-bench.rs"
 
+# Round 50: headless real-retail E2E harness for the C# extension loader
+# (vera20k-core + real Full-Win64 Game\Data + NativeAOT/CoreCLR packs).
+[[bin]]
+name = "ext-e2e"
+path = "bin/ext-e2e.rs"
+
 # The saved-game layout id the browser build compiles in (tools/wasm/build.py).
 [[bin]]
 name = "snapshot-layout"

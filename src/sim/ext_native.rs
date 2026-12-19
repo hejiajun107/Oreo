@@ -6142,6 +6142,90 @@ mod tests {
         super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
     }
 
+    /// Round 46: real-frame smoke test for the idiomatic C# SDK facade
+    /// (<c>context.Techno(subject)</c>, property getters/setters, verb methods,
+    /// house credits, variables and CreateObject). The Pack.TechnoOnly probe
+    /// verifies committed typed reads on later ticks, then Damages and Removes
+    /// the original tank; this test proves those phases passed by comparing the
+    /// final world, credits and stock variable.
+    #[test]
+    fn typed_csharp_facade_roundtrip() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_TYPED_API") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        // Safe in this focused test: only this test is run and it runs alone.
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[Warheads]\n0=HE\n\
+             [HE]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\nAmmo=20\n\
+             Armor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Gun\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        ))
+        .expect("typed facade rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0025);
+        let american = sim.houses.order().get(1).copied().expect("Americans house");
+        let credits_before = sim
+            .houses
+            .get(&american)
+            .expect("Americans state")
+            .economy()
+            .credits();
+        let id = sim
+            .spawn_object("MTNK", "Americans", 11, 11, 0, &rules)
+            .expect("typed facade tank spawns");
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .expect("typed facade tank")
+            .health
+            .set(222);
+        for _ in 0..4 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "typed facade pack loaded");
+        assert!(
+            sim.substrate.entities.get(id).is_none(),
+            "typed probe verified committed property reads and removed the original tank through the typed facade"
+        );
+        let remaining: Vec<u64> = sim
+            .substrate
+            .entities
+            .iter_sorted()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "typed CreateObject produced one Russian tank and the original tank was removed"
+        );
+        assert_ne!(remaining[0], id);
+        assert_eq!(
+            crate::sim::ext_modules::read_stock_var_for_test(&sim, 0, 1),
+            Some(1),
+            "typed context.Variables[1] = 42 wrote the stock variable"
+        );
+        let credits_after = sim
+            .houses
+            .get(&american)
+            .expect("Americans state")
+            .economy()
+            .credits();
+        assert_eq!(
+            credits_after - credits_before,
+            77,
+            "typed House.AddMoney(77) and House.Credits getter round-tripped through the safe-point drain"
+        );
+    }
+
     /// D19: Hooks 16/17 now carry a world context, so a decision component can
     /// Host Get Health and decide synchronously. The probe turns damage 40
     /// into 33 (ReceiveDamage) / 31 (TakeDamage) only when Health reads 250.

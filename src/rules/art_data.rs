@@ -1380,6 +1380,13 @@ pub struct ArtRegistry {
     /// (Anim types live in artmd.ini). Keyed by exact ART section name; merged
     /// into the RuleSet Anim catalog when `install_art_data` binds the art.
     anim_scripts: HashMap<String, Vec<String>>,
+    /// Round 55: raw stored `(key, value)` entries of every non-VERA-only ART
+    /// section, in authored key order, keyed by exact section name. The ART
+    /// registry is the sole owner of AnimType config text (an AnimType's
+    /// Rules body is empty), so [`RuleSet::install_art_data`] copies the
+    /// entries of allocated AnimTypes' exact-named sections into the generic
+    /// extension INI store (category 1). Never interpreted here.
+    raw_sections: HashMap<String, Vec<(String, String)>>,
     /// Exact ART section -> its sole metadata entry. Both maps are only
     /// looked up, and draws look art up for every object each frame, so they
     /// take the lookup hasher.
@@ -1674,6 +1681,7 @@ impl ArtRegistry {
         let mut anim_runtime_configs = AnimConfigs::default();
         let mut anim_theater_flags = HashMap::new();
         let mut anim_scripts: HashMap<String, Vec<String>> = HashMap::new();
+        let mut raw_sections: HashMap<String, Vec<(String, String)>> = HashMap::new();
 
         for section_name in ini.section_names() {
             let section = match ini.section(section_name) {
@@ -1877,6 +1885,20 @@ impl ArtRegistry {
             let section_key = section_name.to_uppercase();
             let vera_only = vera_only_section(section);
             if !vera_only {
+                // Round 55: keep the section's raw stored text for the generic
+                // extension INI store. `peek_value` is the same non-recording
+                // raw lookup the `Scripts=` walk above uses; it returns the
+                // entry a native reader selects (for a fresh ART file, the
+                // native CRC choice among exact duplicate keys). Keys stay in
+                // first-insertion order so the first spelling of a key wins
+                // once the RuleSet lowercases keys for case-insensitive reads.
+                let mut raw = Vec::with_capacity(section.entry_count());
+                for key in section.keys() {
+                    if let Some(value) = section.peek_value(key) {
+                        raw.push((key.to_owned(), value.to_owned()));
+                    }
+                }
+                raw_sections.insert(section_name.to_owned(), raw);
                 can_hide_things.insert(section_key.clone(), can_hide);
                 occupy_heights.insert(section_key.clone(), occupy_height);
                 anim_runtime_configs.insert(section_name.to_ascii_uppercase(), anim_runtime_config);
@@ -1968,6 +1990,7 @@ impl ArtRegistry {
         log::info!("ArtRegistry: {} entries loaded from art.ini", entries.len());
         let mut registry = ArtRegistry {
             anim_scripts,
+            raw_sections,
             entries,
             entry_names,
             vera_entries,
@@ -1990,6 +2013,7 @@ impl ArtRegistry {
     pub fn empty() -> Self {
         ArtRegistry {
             anim_scripts: HashMap::new(),
+            raw_sections: HashMap::new(),
             entries: LookupMap::default(),
             entry_names: LookupMap::default(),
             vera_entries: LookupMap::default(),
@@ -2014,6 +2038,15 @@ impl ArtRegistry {
     /// Round 49: ART-section `Scripts=` lists (Anim catalog source).
     pub fn anim_scripts(&self) -> &HashMap<String, Vec<String>> {
         &self.anim_scripts
+    }
+
+    /// Round 55: raw stored `(key, value)` entries of the exact-named ART
+    /// section, in authored key order, or `None` when no such section exists
+    /// (exact case, as the simulation's ART lookup is exact-case; VERA-only
+    /// drawing sections are omitted). The RuleSet copies these into its
+    /// generic extension INI store when ART is bound.
+    pub(crate) fn raw_section_entries(&self, section: &str) -> Option<&[(String, String)]> {
+        self.raw_sections.get(section).map(Vec::as_slice)
     }
 
     /// VERA-only, experimental (`docs/en/picture-model-art.md`, "Interface

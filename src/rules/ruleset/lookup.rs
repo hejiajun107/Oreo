@@ -1498,6 +1498,61 @@ impl RuleSet {
         }
     }
 
+    /// Round 55: final merged raw INI value of `key` on the registered type
+    /// identified by `(category, type_name_hash)`, or `None` when the type was
+    /// not registered or the key was not authored. See
+    /// [`crate::rules::extension_ini`] for the category bytes, the categories
+    /// that are populated, and key/value canonicalization.
+    ///
+    /// * `category`: [`EXTENSION_INI_CATEGORY_TECHNO`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_TECHNO)
+    ///   (`0`, Infantry/Vehicle/Aircraft/Building),
+    ///   [`EXTENSION_INI_CATEGORY_ANIM`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_ANIM)
+    ///   (`1`, from bound ART),
+    ///   [`EXTENSION_INI_CATEGORY_PROJECTILE`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_PROJECTILE)
+    ///   (`2`) or
+    ///   [`EXTENSION_INI_CATEGORY_SUPERWEAPON`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_SUPERWEAPON)
+    ///   (`3`).
+    /// * `type_name_hash`: FNV-1a 64-bit hash of the canonical type name, as
+    ///   [`crate::rules::extension_ini::type_name_hash`] computes it and as
+    ///   Host `TypeNameHash` reports it.
+    /// * `key`: looked up ASCII case-insensitively; the value is returned
+    ///   verbatim as the final INI store holds it.
+    ///
+    /// The store is built once with the rules (category 1 is refreshed by
+    /// [`Self::install_art_data`] when ART is bound). It is read-only
+    /// thereafter: callers get one immutable final value per type, shared by
+    /// every object of that type, and a type conversion reads the new type's
+    /// own entry. Values are not re-read from disk at runtime.
+    pub fn extension_ini_value(
+        &self,
+        category: u8,
+        type_name_hash: u64,
+        key: &str,
+    ) -> Option<&str> {
+        let lookup = (category, type_name_hash, key.to_ascii_lowercase());
+        self.extension_ini.get(&lookup).map(String::as_str)
+    }
+
+    /// Round 55: whether the final merged section of the registered type
+    /// retained an entry for `key` (ASCII case-insensitive). A known type
+    /// with no such key answers `false`, as does an unregistered type; see
+    /// [`Self::extension_ini_value`].
+    pub fn has_extension_ini(&self, category: u8, type_name_hash: u64, key: &str) -> bool {
+        self.extension_ini_value(category, type_name_hash, key).is_some()
+    }
+
+    /// Round 55: every retained extension INI entry in deterministic sorted
+    /// order: category, type-name hash, lowercase key, raw value. Useful for
+    /// diagnostics and identity tests; normal readers use
+    /// [`Self::extension_ini_value`].
+    pub fn extension_ini_entries(&self) -> impl Iterator<Item = (u8, u64, &str, &str)> {
+        self.extension_ini
+            .iter()
+            .map(|((category, type_name_hash, key), value)| {
+                (*category, *type_name_hash, key.as_str(), value.as_str())
+            })
+    }
+
     /// Visit AlphaImage names only for typed families whose native
     /// ObjectTypeClass reader has an allocated Rust owner. AnimType names are
     /// restricted to ART bodies admitted by the Rules processor.

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
+use crate::rules::extension_ini::EXTENSION_INI_CATEGORY_ANIM;
 use crate::rules::object_type::ObjectCategory;
 use crate::util::native_x87::NativeF64Bits;
 
@@ -2003,7 +2004,60 @@ impl RuleSet {
             .hash(&mut hasher);
         self.hash_building_body_config(&mut hasher);
         self.hash_building_slot_config(&mut hasher);
+        self.hash_extension_ini_anim_identity(&mut hasher);
         hasher.finish()
+    }
+
+    /// Round 55: fold the ART-authored Anim extension INI entries into the
+    /// compatibility identity. Rules-authored extension entries (categories
+    /// 0/2/3) are already covered by `source_ini_hash`, which hashes every
+    /// raw rules layer, and the multiplayer rules digest hashes all raw INI
+    /// sources including ART. ART text is not part of `source_ini_hash`
+    /// (`config_hash.rs` elsewhere folds only the ART inputs the simulation
+    /// reads), so without this a mod's custom Anim key in artmd.ini would
+    /// change the network digest but not save/replay identity. Present
+    /// metadata adds a tag and the sorted entries; absent metadata adds
+    /// nothing, so rulesets with no bound Anim metadata keep their previous
+    /// identity. Entries are stored in a BTreeMap, so section/key order in
+    /// the ART file cannot affect the hash.
+    ///
+    /// Keys that only the Phobos switch activates stay out of a non-Phobos
+    /// digest, matching `AnimTypeRuntimeConfig`'s hash contract: with Phobos
+    /// off, `MakeInfantryOwner=`, `CreateUnit=`, `CreateUnit.Owner=`,
+    /// `CreateUnit.RemapAnim=`, `CreateUnit.InheritFacings=` and
+    /// `CreateUnit.InheritTurretFacings=` are dormant native keys, so an
+    /// Ares default such as `MakeInfantryOwner=Invoker` must not perturb the
+    /// stock digest (their typed values are hashed separately only when
+    /// `self.phobos()` holds). All other raw Anim keys, including every
+    /// custom extension key, are folded regardless of the Phobos switch.
+    fn hash_extension_ini_anim_identity(&self, hasher: &mut impl Hasher) {
+        let entries: Vec<_> = self
+            .extension_ini
+            .iter()
+            .filter(|((category, _, _), _)| *category == EXTENSION_INI_CATEGORY_ANIM)
+            .filter(|((_, _, key), _)| {
+                self.phobos()
+                    || !matches!(
+                        key.as_str(),
+                        "makeinfantryowner"
+                            | "createunit"
+                            | "createunit.owner"
+                            | "createunit.remapanim"
+                            | "createunit.inheritfacings"
+                            | "createunit.inheritturretfacings"
+                    )
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        b"extension-ini-anim-v1".hash(hasher);
+        entries.len().hash(hasher);
+        for ((_, type_name_hash, key), value) in entries {
+            type_name_hash.hash(hasher);
+            key.hash(hasher);
+            value.hash(hasher);
+        }
     }
 
     /// VERA: what the simulation takes from the contents of picture and

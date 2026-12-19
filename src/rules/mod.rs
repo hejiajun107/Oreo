@@ -241,6 +241,8 @@ mod country_veterancy_tests;
 pub mod effect_asset_catalog;
 pub mod end_game;
 pub mod error;
+/// Round 55: generic raw extension INI metadata retention/read channel (§17).
+pub mod extension_ini;
 #[cfg(all(test, tests_rules_a_n))]
 mod extension_switch_tests;
 pub mod flh;

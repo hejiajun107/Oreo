@@ -6733,6 +6733,590 @@ fn script_categories_auto_host() {
         assert!(!state.is_empty(), "auto-host state trailer is present");
     }
 
+    // ------------------------------------------------------------------
+    // Round 55: [OreoObjectExtension] automatic per-object extension data.
+    // Pack.ObjectExt contains only three [OreoObjectExtension] classes and
+    // zero [OreoExtension] components; it must still load, relay hooks and
+    // serialize state with no driver component and no INI Scripts= entry.
+    // ------------------------------------------------------------------
+
+    struct ObjectExtCursor<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> ObjectExtCursor<'a> {
+        fn new(bytes: &'a [u8]) -> Self {
+            Self { bytes, pos: 0 }
+        }
+
+        fn remaining(&self) -> usize {
+            self.bytes.len() - self.pos
+        }
+
+        fn take(&mut self, count: usize) -> &'a [u8] {
+            let end = self.pos + count;
+            let slice = &self.bytes[self.pos..end];
+            self.pos = end;
+            slice
+        }
+
+        fn u8(&mut self) -> u8 {
+            self.take(1)[0]
+        }
+
+        fn i32(&mut self) -> i32 {
+            i32::from_le_bytes(self.take(4).try_into().unwrap())
+        }
+
+        fn i64(&mut self) -> i64 {
+            i64::from_le_bytes(self.take(8).try_into().unwrap())
+        }
+
+        fn u64(&mut self) -> u64 {
+            u64::from_le_bytes(self.take(8).try_into().unwrap())
+        }
+
+        // BinaryWriter.Write(string): 7-bit encoded byte length then UTF-8.
+        fn binary_string(&mut self) -> String {
+            let mut length = 0usize;
+            let mut shift = 0u32;
+            loop {
+                let byte = self.u8();
+                length |= ((byte & 0x7F) as usize) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            String::from_utf8(self.take(length).to_vec()).expect("UTF-8 type id/string field")
+        }
+    }
+
+    struct ObjectExtTypeState {
+        type_id: String,
+        version: String,
+        schema: i32,
+        entries: Vec<(u64, Vec<u8>)>,
+    }
+
+    /// Parses the OEX1 state bytes of Pack.ObjectExt: the engine's
+    /// `state_bytes()` framing (u64 length + payload), zero component records,
+    /// then the tagged OEXT section. Asserts the deterministic on-wire order
+    /// (types sorted by id, entries sorted by ascending handle) and that no
+    /// trailing bytes exist. Each entry carries the SDK's type/owner
+    /// observation baselines before the length-prefixed generated field data,
+    /// so conversion/owner detection survives load.
+    fn object_ext_parse_state(bytes: &[u8]) -> Vec<ObjectExtTypeState> {
+        assert!(bytes.len() >= 8, "state_bytes() starts with the per-runtime u64 length prefix");
+        let pack_length = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        assert_eq!(
+            pack_length + 8,
+            bytes.len(),
+            "state_bytes() holds exactly one length-prefixed runtime pack state"
+        );
+        let mut cursor = ObjectExtCursor::new(&bytes[8..]);
+        assert_eq!(cursor.take(4), b"OEX1", "OEX1 pack state header");
+        assert_eq!(cursor.i32(), 1, "OEX1 state format version");
+        assert_eq!(
+            cursor.i32(),
+            0,
+            "Pack.ObjectExt has no [OreoExtension] components; the runtime still owns object extension state"
+        );
+        assert_eq!(cursor.take(4), b"OEXT", "tagged object extension trailer follows the component records");
+        assert_eq!(cursor.i32(), 1, "OEXT trailer version");
+        let type_count = cursor.i32();
+        assert!(type_count > 0, "at least one extension type is serialized");
+        let mut types = Vec::with_capacity(type_count as usize);
+        let mut previous_id: Option<String> = None;
+        for _ in 0..type_count {
+            let type_id = cursor.binary_string();
+            let version = cursor.binary_string();
+            let schema = cursor.i32();
+            if let Some(previous) = &previous_id {
+                assert!(
+                    previous.as_str() < type_id.as_str(),
+                    "extension types must be sorted by TypeId ordinal: {previous} then {type_id}"
+                );
+            }
+            previous_id = Some(type_id.clone());
+            let entry_count = cursor.i32();
+            assert!(entry_count >= 0);
+            let mut entries = Vec::with_capacity(entry_count as usize);
+            let mut previous_handle: Option<u64> = None;
+            for _ in 0..entry_count {
+                let handle = cursor.u64();
+                let _last_type = cursor.u64();
+                let _last_owner = cursor.u64();
+                let length = cursor.i32();
+                assert!(length >= 0, "field data length must be non-negative");
+                if let Some(previous) = previous_handle {
+                    assert!(previous < handle, "handles must be sorted ascending: {previous} then {handle}");
+                }
+                previous_handle = Some(handle);
+                let data = cursor.take(length as usize).to_vec();
+                entries.push((handle, data));
+            }
+            types.push(ObjectExtTypeState {
+                type_id,
+                version,
+                schema,
+                entries,
+            });
+        }
+        assert_eq!(cursor.remaining(), 0, "no trailing bytes after the OEXT trailer");
+        types
+    }
+
+    fn object_ext_type<'a>(types: &'a [ObjectExtTypeState], type_id: &str) -> &'a ObjectExtTypeState {
+        types
+            .iter()
+            .find(|state| state.type_id == type_id)
+            .unwrap_or_else(|| panic!("missing object extension type {type_id} in OEXT state"))
+    }
+
+    fn object_ext_handles(state: &ObjectExtTypeState) -> Vec<u64> {
+        state.entries.iter().map(|(handle, _)| *handle).collect()
+    }
+
+    /// UnitCounterExt field layout (declaration order): Int64 Counter, Int64 Bonus, String Tag.
+    fn object_ext_unit_counter(data: &[u8]) -> (i64, i64, String) {
+        let mut cursor = ObjectExtCursor::new(data);
+        let counter = cursor.i64();
+        let bonus = cursor.i64();
+        let tag = cursor.binary_string();
+        assert_eq!(cursor.remaining(), 0, "UnitCounterExt has exactly three [SaveField] values");
+        (counter, bonus, tag)
+    }
+
+    /// Single-Int64 extensions: CounterAuditExt.Audits and ResettableCounterExt.Count.
+    fn object_ext_single_i64(data: &[u8]) -> i64 {
+        let mut cursor = ObjectExtCursor::new(data);
+        let value = cursor.i64();
+        assert_eq!(cursor.remaining(), 0, "expected exactly one [SaveField] Int64");
+        value
+    }
+
+    fn object_ext_i64_values(state: &ObjectExtTypeState) -> Vec<i64> {
+        state
+            .entries
+            .iter()
+            .map(|(_, data)| object_ext_single_i64(data))
+            .collect()
+    }
+
+    fn object_ext_credit_delta(sim: &Simulation, last: &mut i64, expected: i64, what: &str) {
+        let now = r47_credits(sim, 0);
+        assert_eq!(
+            now - *last,
+            expected,
+            "object extension credit ledger mismatch for {what}: expected +{expected}, got +{} (cumulative {})",
+            now - *last,
+            now
+        );
+        *last = now;
+    }
+
+    fn object_ext_rules() -> crate::rules::ruleset::RuleSet {
+        // Deliberately no Scripts= entries anywhere: [OreoObjectExtension]
+        // instances and relay dispatch must not depend on INI Scripts=.
+        crate::rules::ruleset::RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n1=HTNK\n2=APOC\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Speed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\n\
+             [HTNK]\nOwner=Americans,Russians\nCost=900\nTechLevel=1\nStrength=400\nSight=6\n\
+             Speed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\n\
+             [APOC]\nOwner=Americans,Russians\nCost=1500\nTechLevel=1\nStrength=600\nSight=6\n\
+             Speed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\n",
+        ))
+        .expect("object extension rules")
+    }
+
+    fn object_ext_action(
+        sim: &mut Simulation,
+        rules: &crate::rules::ruleset::RuleSet,
+        action: i32,
+        target: u64,
+        value: i64,
+    ) {
+        let frame = super::SafeFrame {
+            queue: vec![super::SafeCommand::Action {
+                action,
+                target,
+                value,
+            }],
+        };
+        super::drain_safe_commands(sim, rules, frame);
+    }
+
+    /// Round 55 real-frame contract shared by NativeAOT and the CoreCLR bridge.
+    ///
+    /// Sample ledger (all markers paid to House 0):
+    /// - CounterAuditExt runs before ResettableCounterExt and UnitCounterExt
+    ///   (registration = TypeId ordinal) and mutates UnitCounterExt.Bonus and
+    ///   its own Audits through ctx.Ext<T>/ctx.Techno(h).Ext<T>().
+    /// - UnitCounterExt pays: heartbeat 1; Counter==2 -> 10+Bonus;
+    ///   Counter==4 -> 30+Tag.Length+Bonus; Counter==5 -> 50+Bonus when
+    ///   Tag=="owner-0-1" else 5+Bonus; OnTechnoRemove -> 100+Counter.
+    /// - ResettableCounterExt (ResetOnConvert=true) pays 7 when Count==2 and
+    ///   200+Count in OnConvert.
+    fn run_object_extension_contract() {
+        let rules = object_ext_rules();
+        let seed = 0x7055_0000_0055u64;
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, seed);
+        let id_a = sim
+            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+            .expect("MTNK A");
+        let id_b = sim
+            .spawn_object("HTNK", "Americans", 8, 8, 0, &rules)
+            .expect("HTNK B");
+        let id_c = sim
+            .spawn_object("APOC", "Russians", 9, 9, 0, &rules)
+            .expect("APOC C");
+        assert!(
+            super::has_loaded_runtime(),
+            "Pack.ObjectExt (three [OreoObjectExtension] classes, zero components) auto-loaded"
+        );
+        assert!(id_a != 0 && id_a < id_b && id_b < id_c, "stable handles ascend with spawn order");
+        let initial = r47_credits(&sim, 0);
+        let mut last = initial;
+
+        // Put/Created already fired during spawn: every matching Techno has an
+        // automatic instance with default field values plus the Put tag.
+        assert_eq!(
+            r47_credits(&sim, 0),
+            initial,
+            "spawning/creating a Techno must not run update credits"
+        );
+        let state_spawn = super::state_bytes().expect("object extension state after spawn");
+        let spawn_types = object_ext_parse_state(&state_spawn);
+        let expected_ids = [
+            "ObjectExtDemo.CounterAuditExt",
+            "ObjectExtDemo.ResettableCounterExt",
+            "ObjectExtDemo.UnitCounterExt",
+        ];
+        assert_eq!(
+            spawn_types.iter().map(|state| state.type_id.as_str()).collect::<Vec<_>>(),
+            expected_ids,
+            "OEXT types are written in deterministic TypeId ordinal order"
+        );
+        for state in &spawn_types {
+            assert_eq!(state.version, "1.0.0", "generated registration carries the default version");
+            assert_eq!(state.schema, 1, "generated registration carries the default schema");
+            assert_eq!(
+                object_ext_handles(state),
+                vec![id_a, id_b, id_c],
+                "{} instances exist for all three Technos before the first update",
+                state.type_id
+            );
+        }
+        let unit_spawn = object_ext_type(&spawn_types, "ObjectExtDemo.UnitCounterExt");
+        assert_eq!(
+            unit_spawn
+                .entries
+                .iter()
+                .map(|(_, data)| object_ext_unit_counter(data))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 0, "put".to_string()),
+                (0, 0, "put".to_string()),
+                (0, 0, "put".to_string())
+            ],
+            "OnTechnoPut ran once per Techno and set the serialized Tag string"
+        );
+        assert_eq!(
+            object_ext_i64_values(object_ext_type(&spawn_types, "ObjectExtDemo.CounterAuditExt")),
+            vec![0, 0, 0],
+            "CounterAuditExt instances start fresh"
+        );
+        assert_eq!(
+            object_ext_i64_values(object_ext_type(&spawn_types, "ObjectExtDemo.ResettableCounterExt")),
+            vec![0, 0, 0],
+            "ResettableCounterExt instances start fresh"
+        );
+
+        // Tick 1: heartbeat 1 x3 = 3.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last, 3, "tick 1 (three heartbeats)");
+        // Tick 2: UnitCounter (10 + Bonus 2) x3 = 36; Resettable Count==2 -> 7 x3 = 21.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last, 57, "tick 2 (Counter/Bonus milestone + resettable tier)");
+        // Tick 3: heartbeat 1 x3 = 3.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last, 3, "tick 3 (three heartbeats)");
+
+        let state3 = super::state_bytes().expect("object extension state after tick 3");
+        let types3 = object_ext_parse_state(&state3);
+        let unit3 = object_ext_type(&types3, "ObjectExtDemo.UnitCounterExt");
+        assert_eq!(object_ext_handles(unit3), vec![id_a, id_b, id_c]);
+        assert_eq!(
+            unit3
+                .entries
+                .iter()
+                .map(|(_, data)| object_ext_unit_counter(data))
+                .collect::<Vec<_>>(),
+            vec![
+                (3, 3, "put".to_string()),
+                (3, 3, "put".to_string()),
+                (3, 3, "put".to_string())
+            ],
+            "per-handle Counter/Bonus/Tag fields after three real frames"
+        );
+        assert_eq!(
+            object_ext_i64_values(object_ext_type(&types3, "ObjectExtDemo.CounterAuditExt")),
+            vec![3, 3, 3],
+            "CounterAuditExt.Audits serialized per handle"
+        );
+        assert_eq!(
+            object_ext_i64_values(object_ext_type(&types3, "ObjectExtDemo.ResettableCounterExt")),
+            vec![3, 3, 3],
+            "ResettableCounterExt.Count serialized per handle"
+        );
+        let credits_after_3 = r47_credits(&sim, 0);
+        let map_name = sim.session.map_name().to_owned();
+        let snapshot3 = crate::sim::snapshot::GameSnapshot::save(&sim, 0, 0, &map_name, 0);
+
+        // Convert A (MTNK -> HTNK). CounterAuditExt and UnitCounterExt preserve
+        // state by default; ResettableCounterExt resets before OnConvert.
+        r47_apply_convert(&mut sim, &rules, id_a);
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        // Tick 4: UnitCounter A = 30+7("convert")+4 = 41; B,C = 30+3("put")+4 = 37 each;
+        // Resettable OnConvert A = 200 + reset Count 0; all three Audit Bonus -> 4.
+        object_ext_credit_delta(&sim, &mut last, 315, "tick 4 (conversion: preserve vs ResetOnConvert)");
+
+        // Transfer C (Russians=house index 0 -> Americans=house index 1).
+        object_ext_action(&mut sim, &rules, 1017, id_c, ((1u64 << 47) | 1) as i64);
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        // Tick 5: UnitCounter A(convert)=5+5=10, B(put)=5+5=10, C(owner)=50+5=55;
+        // Resettable A Count==2 -> 7.
+        object_ext_credit_delta(&sim, &mut last, 82, "tick 5 (owner change on C)");
+
+        // Remove B: OnTechnoRemove pays 100 + Counter(5) = 105 and the store
+        // entry is dropped; the other two keep updating.
+        r47_apply_remove(&mut sim, &rules, id_b);
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last, 107, "tick 6 (B removed: 105 marker + two heartbeats)");
+        let types6 = object_ext_parse_state(&super::state_bytes().expect("state after removal"));
+        for state in &types6 {
+            assert_eq!(
+                object_ext_handles(state),
+                vec![id_a, id_c],
+                "{} dropped the removed Techno handle {} (no leak in OEXT state)",
+                state.type_id,
+                id_b
+            );
+        }
+
+        // Spawn D after removal: new stable handle, fresh state, no residue
+        // from removed B.
+        let id_d = sim
+            .spawn_object("MTNK", "Russians", 10, 10, 0, &rules)
+            .expect("MTNK D");
+        assert!(id_d > id_c, "new object gets a new stable handle, not removed B's {id_b}");
+        assert_eq!(r47_credits(&sim, 0), last, "spawn itself pays no credits");
+        let types_spawn_d = object_ext_parse_state(&super::state_bytes().expect("state after spawn D"));
+        for state in &types_spawn_d {
+            assert_eq!(
+                object_ext_handles(state),
+                vec![id_a, id_c, id_d],
+                "{} auto-created a fresh entry for D and kept A/C",
+                state.type_id
+            );
+        }
+        assert_eq!(
+            object_ext_unit_counter(
+                &object_ext_type(&types_spawn_d, "ObjectExtDemo.UnitCounterExt").entries[2].1
+            ),
+            (0, 0, "put".to_string()),
+            "new Techno D starts with a fresh UnitCounterExt (not B's preserved Counter/bonus/tag)"
+        );
+        assert_eq!(
+            object_ext_i64_values(object_ext_type(&types_spawn_d, "ObjectExtDemo.CounterAuditExt")),
+            vec![6, 6, 0],
+            "A Audits=6 (ticks 1-6), C Audits=6, D Audits=0"
+        );
+
+        // Tick 7: A,C,D heartbeat 1 x3 = 3; D Audit Bonus -> 1.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last, 3, "tick 7 (A/C/D heartbeats)");
+        // Tick 8: UnitCounter A,C heartbeat 1 each; D Counter==2 -> 10+Bonus 2 = 12;
+        // Resettable D Count==2 -> 7. Total 2 + 12 + 7 = 21.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last, 21, "tick 8 (fresh D milestone, A/C heartbeats)");
+
+        let state8 = super::state_bytes().expect("object extension state after tick 8");
+        let types8 = object_ext_parse_state(&state8);
+        let unit8 = object_ext_type(&types8, "ObjectExtDemo.UnitCounterExt");
+        assert_eq!(object_ext_handles(unit8), vec![id_a, id_c, id_d]);
+        assert_eq!(
+            unit8
+                .entries
+                .iter()
+                .map(|(_, data)| object_ext_unit_counter(data))
+                .collect::<Vec<_>>(),
+            vec![
+                (8, 8, "convert".to_string()),
+                (8, 8, "owner-0-1".to_string()),
+                (2, 2, "put".to_string())
+            ],
+            "final per-handle UnitCounterExt state: A preserved through conversion with Tag convert; C Tag owner-0-1; fresh D"
+        );
+        assert_eq!(
+            object_ext_i64_values(object_ext_type(&types8, "ObjectExtDemo.CounterAuditExt")),
+            vec![8, 8, 2],
+            "CounterAuditExt.Audits after tick 8"
+        );
+        assert_eq!(
+            object_ext_i64_values(object_ext_type(&types8, "ObjectExtDemo.ResettableCounterExt")),
+            vec![5, 8, 2],
+            "ResettableCounterExt A reset at conversion then counted ticks 4..8 (5); C=8; D=2"
+        );
+        let credits8 = r47_credits(&sim, 0);
+        let snapshot8 = crate::sim::snapshot::GameSnapshot::save(&sim, 0, 0, &map_name, 0);
+
+        // Original run continues two more frames (ticks 9 and 10) and yields
+        // the reference extension bytes and credits for replay comparisons.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last, 3, "tick 9 (three heartbeats)");
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        // Tick 10: UnitCounter A,C heartbeat 1 each; D Counter==4 -> 30+3("put")+Bonus 4 = 37; total 39.
+        object_ext_credit_delta(&sim, &mut last, 39, "tick 10 (D Counter==4 with Tag put)");
+        let state10 = super::state_bytes().expect("object extension state after tick 10");
+        let credits10 = r47_credits(&sim, 0);
+        assert_ne!(state8, state10, "extension bytes advanced across ticks 9 and 10");
+        let _ = sim.state_hash();
+        assert_eq!(sim.state_hash(), sim.state_hash(), "original state hash is stable");
+
+        // 1) Restore the tick-3 snapshot and replay the whole conversion /
+        //    owner-change / removal / respawn / milestone sequence.
+        let mut replay3 = crate::sim::snapshot::GameSnapshot::load_validated(&snapshot3, 0, 0, &map_name)
+            .expect("tick-3 snapshot loads")
+            .sim;
+        assert_eq!(
+            super::state_bytes().expect("restored tick-3 state"),
+            state3,
+            "GameSnapshot load restored the exact OEXT bytes at tick 3"
+        );
+        assert_eq!(r47_credits(&replay3, 0), credits_after_3, "snapshot restored credits at tick 3");
+        let replay_order = replay3.live_object_order_snapshot();
+        replay3.set_logic_order_for_test(replay_order);
+        let mut replay_last = credits_after_3;
+        r47_apply_convert(&mut replay3, &rules, id_a);
+        replay3.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&replay3, &mut replay_last, 315, "replay tick 4 (conversion)");
+        object_ext_action(&mut replay3, &rules, 1017, id_c, ((1u64 << 47) | 1) as i64);
+        replay3.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&replay3, &mut replay_last, 82, "replay tick 5 (owner change)");
+        r47_apply_remove(&mut replay3, &rules, id_b);
+        replay3.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&replay3, &mut replay_last, 107, "replay tick 6 (remove B)");
+        let id_d_replay = replay3
+            .spawn_object("MTNK", "Russians", 10, 10, 0, &rules)
+            .expect("replayed MTNK D");
+        assert_eq!(id_d_replay, id_d, "stable handle allocation resumes identically after snapshot load");
+        replay3.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&replay3, &mut replay_last, 3, "replay tick 7");
+        replay3.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&replay3, &mut replay_last, 21, "replay tick 8");
+        assert_eq!(
+            super::state_bytes().expect("replayed tick-8 extension state"),
+            state8,
+            "full replay from the tick-3 snapshot reproduces byte-identical OEXT state at tick 8"
+        );
+        assert_eq!(r47_credits(&replay3, 0), credits8, "replayed credits at tick 8 match the original");
+
+        // 2) Continue the replayed simulation to tick 10; compare bytes and credits.
+        let replay_order2 = replay3.live_object_order_snapshot();
+        replay3.set_logic_order_for_test(replay_order2);
+        replay3.advance_tick(&[], Some(&rules), None, None, 33);
+        replay3.advance_tick(&[], Some(&rules), None, None, 33);
+        assert_eq!(r47_credits(&replay3, 0), credits10, "replayed tick-10 credits match the original");
+        assert_eq!(
+            super::state_bytes().expect("replayed tick-10 extension state"),
+            state10,
+            "replayed tick-10 OEXT bytes match the original"
+        );
+        assert_eq!(replay3.state_hash(), replay3.state_hash(), "replayed state hash is stable");
+
+        // 3) Restore the tick-8 snapshot (post-removal, post-respawn) and
+        //    replay ticks 9-10: state bytes, credits and stable hash again match.
+        let mut restored8 = crate::sim::snapshot::GameSnapshot::load_validated(&snapshot8, 0, 0, &map_name)
+            .expect("tick-8 snapshot loads")
+            .sim;
+        assert_eq!(
+            super::state_bytes().expect("restored tick-8 extension state"),
+            state8,
+            "GameSnapshot load restored the exact OEXT bytes at tick 8 (including removal/respawn layout)"
+        );
+        assert_eq!(r47_credits(&restored8, 0), credits8, "snapshot restored credits at tick 8");
+        let restored_order = restored8.live_object_order_snapshot();
+        restored8.set_logic_order_for_test(restored_order);
+        restored8.advance_tick(&[], Some(&rules), None, None, 33);
+        restored8.advance_tick(&[], Some(&rules), None, None, 33);
+        assert_eq!(
+            super::state_bytes().expect("restored tick-10 extension state"),
+            state10,
+            "replayed ticks 9-10 from the tick-8 snapshot reproduce byte-identical OEXT state"
+        );
+        assert_eq!(r47_credits(&restored8, 0), credits10, "restored tick-10 credits match the original");
+        assert_eq!(restored8.state_hash(), restored8.state_hash(), "restored state hash is stable");
+
+        // Cross-backend determinism: the native run writes its final canonical
+        // OEXT-bearing pack state bytes; the CoreCLR run asserts byte equality.
+        if let Ok(path) = std::env::var("OREO_EXT_TEST_OBJECT_EXT_STATE_OUT") {
+            if !path.trim().is_empty() {
+                std::fs::write(&path, &state10).expect("write NativeAOT object extension state baseline");
+            }
+        }
+        if let Ok(path) = std::env::var("OREO_EXT_TEST_OBJECT_EXT_NATIVE_STATE") {
+            if !path.trim().is_empty() {
+                let native = std::fs::read(&path).expect("read NativeAOT object extension state baseline");
+                assert_eq!(
+                    state10, native,
+                    "CoreCLR OEXT state bytes (and pack OEX1 envelope) must equal the NativeAOT baseline"
+                );
+                assert_eq!(
+                    state10.len(),
+                    native.len(),
+                    "CoreCLR and NativeAOT state trailers must have identical lengths"
+                );
+            }
+        }
+    }
+
+    /// Round 55: real-frame [OreoObjectExtension] round-trip using the
+    /// NativeAOT Pack.ObjectExt (object extensions only; zero components).
+    #[test]
+    fn object_extension_roundtrip() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_OBJECT_EXT") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        run_object_extension_contract();
+    }
+
+    /// Round 55: same contract through the CoreCLR bridge using
+    /// manifest.coreclr.objectext.json.
+    #[test]
+    fn object_extension_roundtrip_coreclr() {
+        let Ok(manifest) = std::env::var("OREO_EXT_TEST_OBJECT_EXT_CORECLR") else {
+            return;
+        };
+        if manifest.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS_MANIFEST", &manifest);
+        }
+        run_object_extension_contract();
+    }
+
     /// D19: Hooks 16/17 now carry a world context, so a decision component can
     /// Host Get Health and decide synchronously. The probe turns damage 40
     /// into 33 (ReceiveDamage) / 31 (TakeDamage) only when Health reads 250.

@@ -4,6 +4,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::rules::extension_ini::{
+    EXTENSION_INI_CATEGORY_ANIM, retain_raw_entries, type_name_hash,
+};
 use crate::rules::object_type::{ObjectCategory, ObjectType};
 use crate::rules::voxel_anim_type::VoxelAnimTypeId;
 #[cfg(any(test, feature = "test-support"))]
@@ -27,6 +30,9 @@ impl RuleSet {
             self.other_scripts.insert((1u8, hash), scripts.clone());
         }
         self.art_registry = art;
+        // Round 55: ART is the owner of AnimType config text, so the Anim
+        // extension INI entries are (re)built from the freshly bound registry.
+        self.refresh_anim_extension_ini();
         self.art_registry
             .apply_anim_type_read_states(&self.anim_type_art_read_states);
         self.art_registry
@@ -34,6 +40,30 @@ impl RuleSet {
         self.art_registry
             .apply_anim_type_references(&self.anim_type_references);
         self.project_art_data();
+    }
+
+    /// Round 55: rebuild category-1 extension INI metadata from the bound ART
+    /// registry. Every allocated AnimType whose exact-named ART section exists
+    /// contributes that section's raw entries, keyed by the AnimType's
+    /// native name hash (the spelling Hook `TypeNameHash` reports). Previous
+    /// category-1 entries are dropped first so rebinding or replacing ART
+    /// never leaves stale values; categories 0/2/3 are untouched. Unallocated
+    /// ART sections (vehicle/building art, or Anim sections never registered
+    /// or referenced) are not copied.
+    fn refresh_anim_extension_ini(&mut self) {
+        self.extension_ini
+            .retain(|(category, _, _), _| *category != EXTENSION_INI_CATEGORY_ANIM);
+        for (name, _art_read) in &self.anim_type_art_read_states {
+            let Some(entries) = self.art_registry.raw_section_entries(name) else {
+                continue;
+            };
+            retain_raw_entries(
+                &mut self.extension_ini,
+                EXTENSION_INI_CATEGORY_ANIM,
+                type_name_hash(name),
+                entries,
+            );
+        }
     }
 
     fn project_art_data(&mut self) {
@@ -230,6 +260,7 @@ impl RuleSet {
     #[cfg(any(test, feature = "test-support"))]
     pub fn install_art_fixture(&mut self, art: crate::rules::art_data::ArtRegistry) {
         self.art_registry = art;
+        self.refresh_anim_extension_ini();
         self.art_registry
             .apply_anim_type_references(&self.anim_type_references);
         self.project_art_data();
@@ -241,6 +272,7 @@ impl RuleSet {
     #[cfg(any(test, feature = "test-support"))]
     pub fn replace_art_registry_for_test(&mut self, art: crate::rules::art_data::ArtRegistry) {
         self.art_registry = art;
+        self.refresh_anim_extension_ini();
         self.voxel_assets = Default::default();
         for object in &mut self.object_list {
             object.project_silo_damage(&self.art_registry);

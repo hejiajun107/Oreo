@@ -7,7 +7,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::rules::combat_damage::CombatDamageDefaults;
 use crate::rules::crate_rules::CrateRules;
 use crate::rules::error::RulesError;
-use crate::rules::ini_parser::IniFile;
+use crate::rules::extension_ini::{
+    EXTENSION_INI_CATEGORY_PROJECTILE, EXTENSION_INI_CATEGORY_SUPERWEAPON,
+    EXTENSION_INI_CATEGORY_TECHNO, ExtensionIniKey, retain_section_entries,
+    type_name_hash as type_name_fnv,
+};
+use crate::rules::ini_parser::{IniFile, IniSection};
 use crate::rules::ini_value::NPATCH_ACTION_NAMES;
 use crate::rules::mission_data::MissionControl;
 use crate::rules::native_processing::{
@@ -48,16 +53,9 @@ fn parse_type_scripts(section: &crate::rules::ini_parser::IniSection) -> Vec<Str
         .collect()
 }
 
-/// FNV-1a 64-bit hash of a type name, matching Host `TypeNameHash` (property
-/// 26) and hook `OreoHookCall.Reserved0` for Anim/Bullet subjects.
-fn type_name_fnv(name: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in name.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
+// `type_name_fnv` is `crate::rules::extension_ini::type_name_hash`, the
+// FNV-1a 64-bit hash of a type name matching Host `TypeNameHash` (property
+// 26) and hook `OreoHookCall.Reserved0` for Anim/Bullet subjects.
 
 impl RuleSet {
     /// Build from the active ordered rules sources.
@@ -1461,6 +1459,8 @@ impl RuleSet {
             std::collections::HashMap::new();
         let mut other_scripts: std::collections::HashMap<(u8, u64), Vec<String>> =
             std::collections::HashMap::new();
+        // Round 55: generic extension INI metadata ([`crate::rules::extension_ini`]).
+        let mut extension_ini: BTreeMap<ExtensionIniKey, String> = BTreeMap::new();
         let mut object_index: LookupMap<String, TypeHandle> = LookupMap::default();
         let mut object_category_index: CategoryIndex<TypeHandle> = CategoryIndex::default();
         let mut type_array_indices: CategoryIndex<i32> = CategoryIndex::default();
@@ -1773,6 +1773,26 @@ impl RuleSet {
             }
         }
 
+        // Round 55: retain the final merged raw INI entries of every
+        // registered Techno/object type section under category 0. The
+        // processed INI replaces each allocated type's body with its final
+        // live text (all layers/inherits/includes/map overrides merged), so
+        // this copies what the native processor settled on, not a base layer.
+        // Iterating the final object list keeps canonical registered ids
+        // (case-duplicate registry entries merged onto one slot) and never
+        // retains unregistered sections. Values are raw strings: the engine
+        // does not interpret or filter extension keys.
+        for object in &object_list {
+            if let Some(section) = ini.section(&object.id) {
+                retain_section_entries(
+                    &mut extension_ini,
+                    EXTENSION_INI_CATEGORY_TECHNO,
+                    type_name_fnv(&object.id),
+                    section,
+                );
+            }
+        }
+
         // Step 2: WeaponTypes. The ordered Rules processor allocated every
         // weapon a reached reader names (TechnoType slots, DeathWeapon,
         // OccupyWeapon, SuperWeapon WeaponType, [CombatDamage] DeathWeapon,
@@ -1933,6 +1953,21 @@ impl RuleSet {
             }
         }
         for (canonical, scripts) in projectile_script_entries {
+            // Round 55: retain the projectile/bullet section's final merged
+            // raw entries under category 2, keyed by the canonical authored
+            // section spelling (the round-49 `Scripts=` convention). The
+            // processed projection can carry an empty member-body section
+            // named by a case-mismatched weapon reference (`mybolt`) beside
+            // the authored `[MyBolt]` section; prefer the section that holds
+            // the authored entries so both resolve to FNV("MyBolt").
+            if let Some(section) = projectile_extension_section(ini, &canonical) {
+                retain_section_entries(
+                    &mut extension_ini,
+                    EXTENSION_INI_CATEGORY_PROJECTILE,
+                    type_name_fnv(&section.name),
+                    section,
+                );
+            }
             other_scripts.insert((2u8, type_name_fnv(&canonical)), scripts);
         }
 
@@ -1950,6 +1985,14 @@ impl RuleSet {
         let super_weapon_order: Vec<String> = sw_ids.clone();
         for sw_id in &sw_ids {
             if let Some(section) = ini.section(sw_id) {
+                // Round 55: retain the registered superweapon section's final
+                // merged raw entries under category 3.
+                retain_section_entries(
+                    &mut extension_ini,
+                    EXTENSION_INI_CATEGORY_SUPERWEAPON,
+                    type_name_fnv(sw_id),
+                    section,
+                );
                 let sw = SuperWeaponType::from_ini_section_with_range(
                     sw_id,
                     section,
@@ -2082,6 +2125,7 @@ impl RuleSet {
             object_index,
             object_scripts,
             other_scripts,
+            extension_ini,
             serial: next_rule_set_serial(),
             sound_names: Default::default(),
             object_category_index,
@@ -2267,6 +2311,23 @@ impl RuleSet {
         rules.rebuild_animation_sequences();
         Ok(rules)
     }
+}
+
+/// Round 55: pick the section carrying a projectile type's authored raw INI
+/// entries. Prefer the exact-name section when it has entries; otherwise take
+/// the first ASCII-case-insensitive section that has entries. The processed
+/// projection can hold an empty member-body section under a case-mismatched
+/// reference spelling (`mybolt`) next to the authored `[MyBolt]` section.
+fn projectile_extension_section<'a>(ini: &'a IniFile, type_id: &str) -> Option<&'a IniSection> {
+    let exact = ini.section(type_id);
+    if exact.is_some_and(|section| section.entry_count() > 0) {
+        return exact;
+    }
+    ini.section_names()
+        .into_iter()
+        .filter(|name| name.eq_ignore_ascii_case(type_id))
+        .filter_map(|name| ini.section(name))
+        .find(|section| section.entry_count() > 0)
 }
 
 /// Parse a type registry section (e.g., [InfantryTypes]) into a list of IDs.

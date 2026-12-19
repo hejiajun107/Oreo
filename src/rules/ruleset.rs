@@ -72,6 +72,12 @@ pub use sections::{
     ParadropList, PrismSupportRules, ProductionRules, RadiationRules,
 };
 pub use sound_names::{SoundName, SoundNameId, SoundNames};
+/// Round 55: extension INI category bytes, shared with
+/// [`crate::rules::extension_ini`] and the Host's type-kind mapping.
+pub use crate::rules::extension_ini::{
+    EXTENSION_INI_CATEGORY_ANIM, EXTENSION_INI_CATEGORY_PROJECTILE,
+    EXTENSION_INI_CATEGORY_SUPERWEAPON, EXTENSION_INI_CATEGORY_TECHNO,
+};
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -818,6 +824,14 @@ pub struct RuleSet {
     /// (Bullet), 3 = SuperWeapon. Object/Techno scripts remain in
     /// `object_scripts` (kind 0).
     other_scripts: HashMap<(u8, u64), Vec<String>>,
+    /// Round 55: generic extension INI metadata ([`crate::rules::extension_ini`]).
+    /// Final merged raw `(category, FNV-1a 64-bit type-name hash, lowercase
+    /// key) -> value` of every registered/allocated type section, copied
+    /// without interpreting field semantics. Sorted (BTreeMap) so iteration
+    /// and the category-1 identity fold are deterministic. Categories 0/2/3
+    /// come from the processed rules INI; category 1 is (re)built from the
+    /// bound ART registry by [`Self::install_art_data`]. Not serialized.
+    extension_ini: BTreeMap<crate::rules::extension_ini::ExtensionIniKey, String>,
     /// Distinct for every `RuleSet` the process builds, so a cache of this
     /// set's handles can tell it from another set ([`Self::serial`]).
     serial: u64,
@@ -1328,3 +1342,7 @@ mod global_promotion_tests;
 #[cfg(all(test, tests_rules_o_z))]
 #[path = "ares_script_conversion_tests.rs"]
 mod ares_script_conversion_tests;
+
+#[cfg(all(test, tests_rules_o_z))]
+#[path = "ruleset/extension_ini_tests.rs"]
+mod extension_ini_tests;

@@ -6822,8 +6822,54 @@ mod tests {
     ///   AnimTracker attach 1 + 10/update + remove 100;
     ///   BulletTracker attach 2 + 20/update + remove 200;
     ///   GLOW (no Scripts) must contribute 0.
-    #[test]
-    fn script_categories_auto_host() {
+#[test]
+fn script_catalog_projectile_canonical_name_and_registry_union() {
+    use crate::rules::ruleset::RuleSet;
+    fn fnv(name: &str) -> u64 {
+        let mut hash: u64 = 14695981039346656037;
+        for byte in name.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(1099511628211);
+        }
+        hash
+    }
+    // QA Round51 M1/M4 regression: the weapon references [MyBolt] as
+    // `mybolt` (case mismatch); runtime hooks hash the canonical section name
+    // "MyBolt". A registry-only projectile ("RegistryOnly", no weapon
+    // reference) must also be present in the kind-2 Scripts catalog.
+    let rules_ini = crate::sim::arena_fixture::clear_ground_ini(
+        "[CombatDamage]\nC4Warhead=Super\n\
+[Warheads]\n0=Super\n1=AP\n\
+[Super]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+[AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+[Projectiles]\n0=MyBolt\n1=RegistryOnly\n\
+[MyBolt]\nInviso=no\nScripts=BulletTracker\n\
+[RegistryOnly]\nInviso=no\nScripts=BulletTracker\n\
+[Weapons]\n0=Gun\n\
+[Gun]\nDamage=10\nROF=30\nRange=4\nProjectile=mybolt\nSpeed=1\nWarhead=AP\n",
+    );
+    let art_ini = crate::rules::ini_parser::IniFile::from_str("");
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini)
+        .expect("projectile script catalog rules");
+    let expected = Some(vec!["BulletTracker".to_string()]);
+    assert_eq!(
+        rules
+            .scripts_by_kind(2, fnv("MyBolt"))
+            .map(|scripts| scripts.to_vec()),
+        expected,
+        "kind-2 catalog must key the canonical projectile section name MyBolt, not the reference spelling mybolt"
+    );
+    assert_eq!(
+        rules
+            .scripts_by_kind(2, fnv("RegistryOnly"))
+            .map(|scripts| scripts.to_vec()),
+        expected,
+        "kind-2 catalog must include registry-only projectile types as well as weapon-referenced ones"
+    );
+}
+
+#[test]
+fn script_categories_auto_host() {
         let Ok(pack) = std::env::var("OREO_EXT_TEST_SCRIPT_CATEGORIES") else {
             return;
         };
@@ -8198,3 +8244,6 @@ mod tests {
         assert_eq!(i64::from_le_bytes(fast[8..16].try_into().unwrap()), 98304);
     }
 }
+
+// Round 52: generated ABI size/offset assertions (source specs/abi/native-abi.v1.json).
+include!("abi_layout_generated.rs");

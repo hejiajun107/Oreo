@@ -1874,24 +1874,41 @@ impl RuleSet {
                 projectile_ids.push(proj_id);
             }
         }
-        // Round 51 fix: retail rules have no `[Projectiles]` registry; the
-        // engine discovers projectile types from weapon `Projectile=` names.
-        // Build the kind-2 Scripts= catalog from those real projectile sections
-        // (known types with no Scripts= are inserted as empty lists).
-        for proj_id in &projectile_ids {
-            let scripts = ini
-                .section(proj_id)
-                .map(parse_type_scripts)
-                .unwrap_or_default();
-            other_scripts.insert((2u8, type_name_fnv(proj_id)), scripts);
-        }
+        // Round 51/52 fix (QA M1/M4): retail rules have no `[Projectiles]`
+        // registry; the engine discovers projectile types from weapon
+        // `Projectile=` names. Build the kind-2 Scripts= catalog from the
+        // canonical section names of BOTH weapon-referenced projectile IDs and
+        // explicit `[Projectiles]` registry IDs (union, append-only). Runtime
+        // hooks hash `ProjectileType.id` (the canonical section name), so a
+        // case-mismatched reference like `Projectile=mybolt` must still key
+        // `FNV("MyBolt")`; known types with no Scripts= get an empty list.
+        // Section lookup is exact-case in the fresh INI projection; a mod may
+        // still spell `Projectile=mybolt` while the section is `[MyBolt]`.
+        // Resolve case-insensitively so the engine allocates the canonical
+        // `MyBolt` projectile type and the catalog hashes its canonical name.
+        let find_projectile_section = |id: &str| {
+            ini.section(id).or_else(|| {
+                ini.section_names()
+                    .into_iter()
+                    .find(|name| name.eq_ignore_ascii_case(id))
+                    .and_then(|name| ini.section(name))
+            })
+        };
+        let mut projectile_script_entries: Vec<(String, Vec<String>)> = Vec::new();
         for proj_id in projectile_ids {
-            if let Some(section) = ini.section(proj_id) {
+            if let Some(section) = find_projectile_section(proj_id) {
                 // Find-or-allocate by canonical section name (see warheads above).
                 // Stock rulesmd references [InvisibleLow] as both "InvisibleLow"
                 // and "Invisiblelow"; this collapses them to one entry, as the
                 // original engine does.
                 let canonical = section.name.clone();
+                if !projectile_script_entries
+                    .iter()
+                    .any(|(name, _)| name == &canonical)
+                {
+                    projectile_script_entries
+                        .push((canonical.clone(), parse_type_scripts(section)));
+                }
                 projectiles.entry(canonical.clone()).or_insert_with(|| {
                     projectile_types
                         .push(ProjectileType::from_ini_section(&canonical, section, None));
@@ -1900,6 +1917,23 @@ impl RuleSet {
             } else {
                 log::trace!("Projectile '{}' referenced but has no section", proj_id);
             }
+        }
+        // Registry-only projectile IDs (no weapon `Projectile=` reference, e.g.
+        // Fire-plan/allocated bullet types) are part of the kind-2 catalog too.
+        for registry_id in parse_registry(ini, "Projectiles") {
+            if let Some(section) = find_projectile_section(&registry_id) {
+                let canonical = section.name.clone();
+                if !projectile_script_entries
+                    .iter()
+                    .any(|(name, _)| name == &canonical)
+                {
+                    projectile_script_entries
+                        .push((canonical, parse_type_scripts(section)));
+                }
+            }
+        }
+        for (canonical, scripts) in projectile_script_entries {
+            other_scripts.insert((2u8, type_name_fnv(&canonical)), scripts);
         }
 
         // Step 5: Parse superweapon type registry.

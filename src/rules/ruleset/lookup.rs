@@ -1434,6 +1434,39 @@ impl RuleSet {
         self.object_list.iter()
     }
 
+    /// Round 47: the INI `Scripts=` list authored on an object type, in source
+    /// order (empty when the type has none). This is the extension-layer script
+    /// catalog, not the AI `[ScriptTypes]` registry.
+    pub fn type_scripts(&self, handle: TypeHandle) -> &[String] {
+        self.object_scripts
+            .get(&handle)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Round 47: look up an object type's `Scripts=` list by type id/name.
+    pub fn type_scripts_by_name(&self, id: &str) -> Option<&[String]> {
+        let handle = self.type_handle(id)?;
+        Some(self.type_scripts(handle))
+    }
+
+    /// Round 47: look up an object type's `Scripts=` list by the FNV-1a 64-bit
+    /// hash of its type id (matching Host `TypeNameHash` / hook Reserved0).
+    pub fn type_scripts_by_hash(&self, type_name_hash: u64) -> Option<&[String]> {
+        for handle in self.object_scripts.keys() {
+            let id = &self.object_list[handle.0 as usize].id;
+            let mut hash = 14695981039346656037u64;
+            for byte in id.as_bytes() {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(1099511628211);
+            }
+            if hash == type_name_hash {
+                return self.object_scripts.get(handle).map(Vec::as_slice);
+            }
+        }
+        None
+    }
+
     /// Visit AlphaImage names only for typed families whose native
     /// ObjectTypeClass reader has an allocated Rust owner. AnimType names are
     /// restricted to ART bodies admitted by the Rules processor.

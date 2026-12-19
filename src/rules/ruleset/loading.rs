@@ -34,6 +34,20 @@ use super::{
     ambient_change_terms, next_rule_set_serial,
 };
 
+/// Round 47: parse an object type section's extension-layer `Scripts=` list.
+/// Names keep their authored spelling and INI order; duplicates are preserved
+/// for the SDK to diagnose. Empty items and surrounding whitespace are dropped.
+fn parse_type_scripts(section: &crate::rules::ini_parser::IniSection) -> Vec<String> {
+    let Some(raw) = section.peek_value("Scripts") else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 impl RuleSet {
     /// Build from the active ordered rules sources.
     pub fn from_rules_layers(layers: &RulesLayerStack) -> Result<Self, RulesError> {
@@ -1432,6 +1446,8 @@ impl RuleSet {
     ) -> Result<Self, RulesError> {
         let ini = processed.ini();
         let mut object_list: Vec<ObjectType> = Vec::new();
+        let mut object_scripts: std::collections::HashMap<TypeHandle, Vec<String>> =
+            std::collections::HashMap::new();
         let mut object_index: LookupMap<String, TypeHandle> = LookupMap::default();
         let mut object_category_index: CategoryIndex<TypeHandle> = CategoryIndex::default();
         let mut type_array_indices: CategoryIndex<i32> = CategoryIndex::default();
@@ -1713,6 +1729,10 @@ impl RuleSet {
                             handle
                         }
                     };
+                    let scripts = parse_type_scripts(section);
+                    if !scripts.is_empty() {
+                        object_scripts.insert(handle, scripts);
+                    }
                     if object_index.get(&key).is_some_and(|prior| *prior != handle) {
                         log::warn!(
                             "Object '{}' is registered in multiple native type categories",
@@ -1986,6 +2006,7 @@ impl RuleSet {
         let mut rules = RuleSet {
             object_list,
             object_index,
+            object_scripts,
             serial: next_rule_set_serial(),
             sound_names: Default::default(),
             object_category_index,

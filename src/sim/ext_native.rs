@@ -126,6 +126,14 @@ type ActionFn =
 type ModifyFn = Option<
     unsafe extern "C" fn(*mut c_void, u64, i32, i32, i64, i32, u64, i32, *mut i64) -> i32,
 >;
+/// Round 47: read the authoritative scenario construction seed. Returns 0 on
+/// success, 1 for a null out pointer, 2 without a world, or the host
+/// access-refused status outside/over-deep in a hook.
+type ScenarioSeedFn = Option<unsafe extern "C" fn(*mut c_void, *mut u64) -> i32>;
+/// Round 47: read an object type's INI `Scripts=` list by type-name FNV hash.
+/// Returns required UTF-8 bytes (newline-separated ids in authored order), or
+/// negative on error.
+type TypeScriptsFn = Option<unsafe extern "C" fn(*mut c_void, u64, *mut u8, u32) -> i32>;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -141,6 +149,8 @@ struct OreoHostApi {
     set: SetFn,
     action: ActionFn,
     modify: ModifyFn,
+    scenario_seed: ScenarioSeedFn,
+    type_scripts: TypeScriptsFn,
 }
 
 type DescribeFn = unsafe extern "C" fn() -> *const OreoRuntimeDescriptor;
@@ -1476,6 +1486,65 @@ unsafe extern "C" fn host_random(_ctx: *mut c_void, lo: i32, hi: i32) -> i32 {
     }
     let span = (hi as i64 - lo as i64 + 1).max(1);
     lo.wrapping_add((CURRENT_FRAME.load(Ordering::Relaxed).rem_euclid(span)) as i32)
+}
+
+/// Round 47: authoritative scenario construction seed (`ScenarioSession::seed`,
+/// the negotiated per-match value). Read-only; scripts derive independent
+/// deterministic streams in managed code instead of consuming `scenario_rng`.
+unsafe extern "C" fn host_scenario_seed(_ctx: *mut c_void, out: *mut u64) -> i32 {
+    let Some(out) = out.as_mut() else {
+        return 1;
+    };
+    let world_pointer = CURRENT_WORLD.with(Cell::get);
+    if world_pointer.is_null() {
+        return 2;
+    }
+    if !host_world_access_permitted() {
+        return HOST_WORLD_REFUSED;
+    }
+    // SAFETY: WorldGuard keeps the simulation alive for this synchronous host
+    // callback.
+    let world = unsafe { &*world_pointer };
+    *out = world.session().seed();
+    0
+}
+
+/// Round 47: read an object type's INI `Scripts=` list by type-name hash
+/// (authored order, newline-separated UTF-8). Read-only; the rules pointer is
+/// installed by the hook WorldGuard. Negative status: -1 unknown type hash,
+/// -2 no rules, -7 refused outside/over-deep hook access.
+unsafe extern "C" fn host_type_scripts(
+    _ctx: *mut c_void,
+    type_name_hash: u64,
+    out: *mut u8,
+    out_cap: u32,
+) -> i32 {
+    if !host_world_access_permitted() {
+        return -7;
+    }
+    let rules_pointer = CURRENT_RULES.with(Cell::get);
+    if rules_pointer.is_null() {
+        return -2;
+    }
+    // SAFETY: WorldGuard owns the rules reference for the synchronous callback.
+    let rules = unsafe { &*rules_pointer };
+    let Some(scripts) = rules.type_scripts_by_hash(type_name_hash) else {
+        return -1;
+    };
+    if scripts.is_empty() {
+        return 0;
+    }
+    let joined = scripts.join("\n");
+    let bytes = joined.as_bytes();
+    let Ok(required) = i32::try_from(bytes.len()) else {
+        return -1;
+    };
+    if !out.is_null() && out_cap >= bytes.len() as u32 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+        }
+    }
+    required
 }
 
 unsafe extern "C" fn host_log(_ctx: *mut c_void, _level: i32, utf8: *const u8, len: u32) {
@@ -3063,9 +3132,11 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
         log: Some(host_log),
         get: Some(host_get),
         set: Some(host_set),
-        action: Some(host_action),
-        modify: Some(host_modify_api),
-    });
+    action: Some(host_action),
+    modify: Some(host_modify_api),
+    scenario_seed: Some(host_scenario_seed),
+    type_scripts: Some(host_type_scripts),
+});
     let host_ptr: *mut OreoHostApi = &mut *host;
     let mut runtimes = Vec::new();
     for (index, raw) in plan.paths.iter().enumerate() {
@@ -6142,12 +6213,15 @@ mod tests {
         super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
     }
 
-    /// Round 46: real-frame smoke test for the idiomatic C# SDK facade
+    /// Round 46/47: real-frame test for the idiomatic C# SDK facade
     /// (<c>context.Techno(subject)</c>, property getters/setters, verb methods,
     /// house credits, variables and CreateObject). The Pack.TechnoOnly probe
-    /// verifies committed typed reads on later ticks, then Damages and Removes
-    /// the original tank; this test proves those phases passed by comparing the
-    /// final world, credits and stock variable.
+    /// first verifies that unbound House/None mission assignments throw, then
+    /// queues typed writes/actions, verifies committed reads and the saved
+    /// same-callback authoritative reads on the next tick, and finally removes
+    /// the original tank through the typed facade. Teleport/Modify/AllowType
+    /// are queued-only smoke coverage here; typed Damage is not asserted in
+    /// this minimal fixture.
     #[test]
     fn typed_csharp_facade_roundtrip() {
         let Ok(pack) = std::env::var("OREO_EXT_TEST_TYPED_API") else {
@@ -6208,6 +6282,15 @@ mod tests {
             "typed CreateObject produced one Russian tank and the original tank was removed"
         );
         assert_ne!(remaining[0], id);
+        let created = sim
+            .substrate
+            .entities
+            .get(remaining[0])
+            .expect("typed-created tank exists");
+        let russian = sim.houses.order().get(0).copied().expect("Russians house");
+        assert_eq!(created.owner(), russian, "typed CreateObject used the Russian house");
+        assert_eq!(sim.interner.resolve(created.type_ref()), "MTNK", "typed CreateObject used ObjectType index 0");
+        assert_eq!((created.position.rx(), created.position.ry()), (5, 5), "typed CreateObject placed the tank at MapCell.At(5,5)");
         assert_eq!(
             crate::sim::ext_modules::read_stock_var_for_test(&sim, 0, 1),
             Some(1),
@@ -6224,6 +6307,246 @@ mod tests {
             77,
             "typed House.AddMoney(77) and House.Credits getter round-tripped through the safe-point drain"
         );
+    }
+
+    use crate::sim::world::Simulation;
+
+    fn r47_mix64(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Rust mirror of OreoRandom.DeriveSeed/NextUInt64 for the Round 47 probe
+    /// stream ("round47.rng.main", handle 0x524F4E4431). One frame draws two
+    /// words; credits paid = first word % 7 + 1.
+    fn r47_rng_credits(seed: u64, ticks: usize) -> i64 {
+        let mut hash = 14695981039346656037u64;
+        for byte in b"round47.rng.main" {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(1099511628211);
+        }
+        let handle_mix = r47_mix64(0x524F_4E44_31u64.wrapping_add(0x9E37_79B9_7F4A_7C15));
+        let mut state = r47_mix64(
+            seed ^ hash ^ handle_mix ^ 0xD1B5_4A32_D192_ED03,
+        );
+        if state == 0 {
+            state = 0x6A09_E667_F3BC_C909;
+        }
+        let mut total = 0i64;
+        for _ in 0..ticks {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let x = r47_mix64(state);
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let _y = r47_mix64(state);
+            total += (x % 7) as i64 + 1;
+        }
+        total
+    }
+
+    fn r47_rules() -> crate::rules::ruleset::RuleSet {
+        crate::rules::ruleset::RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n1=HTNK\n2=APOC\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Speed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nScripts=Alpha, Beta\n\
+             [HTNK]\nOwner=Americans,Russians\nCost=900\nTechLevel=1\nStrength=400\nSight=6\n\
+             Speed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nScripts=Alpha,Gamma\n\
+             [APOC]\nOwner=Americans,Russians\nCost=1500\nTechLevel=1\nStrength=600\nSight=6\n\
+             Speed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nScripts=Alpha,Alpha,Missing\n",
+        ))
+        .expect("round47 rules")
+    }
+
+    fn r47_credits(sim: &Simulation, house_index: usize) -> i64 {
+        let house = sim.houses.order().get(house_index).copied().expect("round47 house");
+        i64::from(
+            sim.houses
+                .get(&house)
+                .expect("round47 house state")
+                .economy()
+                .credits(),
+        )
+    }
+
+    fn r47_expected_script_credits(
+        ticks: usize,
+        converted: bool,
+        removed: bool,
+    ) -> i64 {
+        // MTNK: Alpha attach1/update10/remove100; Beta attach2/update20/remove200.
+        // HTNK: Alpha + Gamma attach4/update40/remove400.
+        // APOC: Alpha only (duplicate Alpha + unknown Missing are Faulted).
+        // Tick 1 attaches all: (1+2+10+20) + (1+4+10+40) + (1+10) = 99.
+        // Tick 2 updates: (10+20) + (10+40) + 10 = 90.
+        let mut total = 0i64;
+        for tick in 1..=ticks {
+            match tick {
+                1 => total += 99,
+                2 => total += 90,
+                _ => {
+                    // id1 behaves as MTNK before conversion and as HTNK after.
+                    let id1 = if converted { 10 + 40 } else { 10 + 20 };
+                    // id2 is always HTNK.
+                    let id2 = 10 + 40;
+                    // id3 APOC exists until it is removed.
+                    let id3 = if removed && tick > 3 { 0 } else { 10 };
+                    total += id1 + id2 + id3;
+                }
+            }
+        }
+        if converted {
+            // At conversion (after tick 2): Beta detaches (+200), Gamma attaches (+4).
+            total += 200 + 4;
+        }
+        if removed {
+            // APOC removal fires OnTechnoRemove -> Alpha OnRemove pays 100.
+            total += 100;
+        }
+        total
+    }
+
+    fn r47_apply_convert(sim: &mut Simulation, rules: &crate::rules::ruleset::RuleSet, target: u64) {
+        let frame = super::SafeFrame {
+            queue: vec![super::SafeCommand::Action {
+                action: 1035,
+                target,
+                value: 1, // HTNK
+            }],
+        };
+        super::drain_safe_commands(sim, rules, frame);
+    }
+
+    fn r47_apply_remove(sim: &mut Simulation, rules: &crate::rules::ruleset::RuleSet, target: u64) {
+        let frame = super::SafeFrame {
+            queue: vec![super::SafeCommand::Remove { target }],
+        };
+        super::drain_safe_commands(sim, rules, frame);
+    }
+
+    /// Round 47: deterministic RNG Option A + DP `Scripts=` Techno MVP.
+    /// Runs the same real multi-tick scenario against Pack.Round47 (NativeAOT)
+    /// and asserts: scenario-seed-derived SplitMix64 stream matches an
+    /// independent Rust mirror; stream/handle domain separation holds; RNG and
+    /// script state survive GameSnapshot save/load/replay; type conversion
+    /// reconciles Scripts= (detach Beta, keep Alpha, attach Gamma); duplicate
+    /// and unknown INI names are Faulted/skipped; removal detaches scripts.
+    fn run_round47_contract() {
+        let rules = r47_rules();
+        let seed = 0x7055_0000_0047u64;
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, seed);
+        let id_mtnk = sim.spawn_object("MTNK", "Russians", 7, 7, 0, &rules).expect("MTNK");
+        let _id_htnk = sim.spawn_object("HTNK", "Americans", 8, 8, 0, &rules).expect("HTNK");
+        let id_apoc = sim.spawn_object("APOC", "Russians", 9, 9, 0, &rules).expect("APOC");
+        let before_ru = r47_credits(&sim, 0);
+        let before_us = r47_credits(&sim, 1);
+
+        for _ in 0..2 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert_eq!(
+            r47_credits(&sim, 1) - before_us,
+            r47_rng_credits(seed, 2),
+            "Round47 RNG: two frames of SplitMix64 credits match the Rust mirror (domain separation succeeded)"
+        );
+        assert_eq!(
+            r47_credits(&sim, 0) - before_ru,
+            r47_expected_script_credits(2, false, false),
+            "Scripts= MTNK(Alpha,Beta), HTNK(Alpha,Gamma), APOC(Alpha,Alpha,Missing): attach/update/fault behavior"
+        );
+        let state_after_2 = super::state_bytes().expect("Round47 state after 2 ticks");
+        let map_name = sim.session.map_name().to_owned();
+        let snapshot = crate::sim::snapshot::GameSnapshot::save(&sim, 0, 0, &map_name, 0);
+
+        // Type conversion on MTNK -> HTNK must reconcile the Scripts= list.
+        r47_apply_convert(&mut sim, &rules, id_mtnk);
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        assert_eq!(
+            r47_credits(&sim, 1) - before_us,
+            r47_rng_credits(seed, 3),
+            "Round47 RNG: third frame after conversion"
+        );
+        assert_eq!(
+            r47_credits(&sim, 0) - before_ru,
+            r47_expected_script_credits(3, true, false),
+            "Scripts= conversion: Beta detached (+200), Alpha kept, Gamma attached (+4); updates continue"
+        );
+        // Removing APOC detaches its Alpha script through OnTechnoRemove.
+        r47_apply_remove(&mut sim, &rules, id_apoc);
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        assert_eq!(
+            r47_credits(&sim, 1) - before_us,
+            r47_rng_credits(seed, 4),
+            "Round47 RNG: fourth frame"
+        );
+        assert_eq!(
+            r47_credits(&sim, 0) - before_ru,
+            r47_expected_script_credits(4, true, true),
+            "Scripts= removal: OnTechnoRemove detaches APOC Alpha (+100), remaining scripts update"
+        );
+        let state_after_4 = super::state_bytes().expect("Round47 state after 4 ticks");
+
+        // Save/load/replay from the tick-2 snapshot must reproduce the same
+        // RNG/script state, credits and extension bytes as the uninterrupted run.
+        let mut restored = crate::sim::snapshot::GameSnapshot::load_validated(&snapshot, 0, 0, &map_name)
+            .expect("Round47 snapshot loads")
+            .sim;
+        assert_eq!(
+            super::state_bytes().expect("Round47 restored state"),
+            state_after_2,
+            "GameSnapshot load restores RNG state, script attachments and script state"
+        );
+        assert_eq!(r47_credits(&restored, 0) - before_ru, r47_expected_script_credits(2, false, false));
+        assert_eq!(r47_credits(&restored, 1) - before_us, r47_rng_credits(seed, 2));
+        let restored_order = restored.live_object_order_snapshot();
+        restored.set_logic_order_for_test(restored_order);
+        r47_apply_convert(&mut restored, &rules, id_mtnk);
+        restored.advance_tick(&[], Some(&rules), None, None, 33);
+        r47_apply_remove(&mut restored, &rules, id_apoc);
+        restored.advance_tick(&[], Some(&rules), None, None, 33);
+        assert_eq!(
+            r47_credits(&restored, 0) - before_ru,
+            r47_expected_script_credits(4, true, true),
+            "replayed scripts/credits after snapshot load"
+        );
+        assert_eq!(
+            r47_credits(&restored, 1) - before_us,
+            r47_rng_credits(seed, 4),
+            "replayed RNG stream after snapshot load"
+        );
+        assert_eq!(
+            super::state_bytes().expect("Round47 replayed state"),
+            state_after_4,
+            "replayed extension state bytes match the uninterrupted run"
+        );
+    }
+
+    #[test]
+    fn round47_rng_and_scripts_native() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_ROUND47_NATIVE") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        run_round47_contract();
+    }
+
+    #[test]
+    fn round47_rng_and_scripts_coreclr() {
+        let Ok(manifest) = std::env::var("OREO_EXT_TEST_ROUND47_CORECLR") else {
+            return;
+        };
+        if manifest.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS_MANIFEST", &manifest);
+        }
+        run_round47_contract();
     }
 
     /// D19: Hooks 16/17 now carry a world context, so a decision component can

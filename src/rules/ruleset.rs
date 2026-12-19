@@ -809,6 +809,10 @@ pub struct RuleSet {
     /// Uppercase type ID → handle. Uppercase keys give O(1) case-insensitive
     /// resolution, matching the engine's case-insensitive find-or-allocate.
     object_index: LookupMap<String, TypeHandle>,
+    /// Round 47: per-object-type INI `Scripts=` ids in source order. This is
+    /// the extension-layer object script list (DP `CommonTypeExtension`), kept
+    /// separate from the AI `[ScriptTypes]` mission VM registry.
+    object_scripts: HashMap<TypeHandle, Vec<String>>,
     /// Distinct for every `RuleSet` the process builds, so a cache of this
     /// set's handles can tell it from another set ([`Self::serial`]).
     serial: u64,

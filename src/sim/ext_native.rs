@@ -6549,6 +6549,169 @@ mod tests {
         run_round47_contract();
     }
 
+    /// Round 48: typed-action matrix. Every verb/property is called through
+    /// the strongly typed C# SDK facade on real frames; this Rust test asserts
+    /// the committed world effects for typed Set/Heal/Damage/Kill/Remove/
+    /// FireWeapon/ConvertTo/Teleport/Modify/AttachAnimation/PlayAnimation/
+    /// AllowType/LaunchSuperWeapon/DetonateWarhead/Variables/CreateObject.
+    #[test]
+    fn typed_action_matrix() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_TYPED_MATRIX") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules_ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[CombatDamage]\nC4Warhead=Super\n\
+             [Warheads]\n0=Super\n1=HE\n2=AP\n\
+             [Super]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [HE]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [Animations]\n0=FIRE\n\
+             [Weapons]\n0=Gun\n\
+             [Gun]\nDamage=25\nROF=30\nRange=4\nProjectile=Shell\nSpeed=10\nWarhead=AP\n\
+             [Shell]\nInviso=yes\n\
+             [SuperWeaponTypes]\n0=TestSW\n\
+             [TestSW]\nType=MultiMissile\nAction=Nuke\nRechargeTime=10\nIsPowered=no\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n1=HTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Armor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Gun\nAmmo=20\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+             [HTNK]\nOwner=Americans,Russians\nCost=900\nTechLevel=1\nStrength=400\nSight=6\n\
+             Armor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Gun\nAmmo=20\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        );
+        let art_ini = crate::rules::ini_parser::IniFile::from_str("[FIRE]\nEnd=20\n");
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini)
+            .expect("typed matrix rules");
+        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art_ini));
+        rules.bind_anim_frame_count_for_test("FIRE", 20);
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0048);
+        let russian = sim.houses.order().get(0).copied().expect("Russians house");
+        let american = sim.houses.order().get(1).copied().expect("Americans house");
+        sim.houses_mut_for_test()
+            .get_mut(&russian)
+            .expect("Russians house state")
+            .set_base_center_for_test(Some((20, 20)));
+        let sw_type = sim.intern("TestSW");
+        let mut sw_instance = crate::sim::superweapon::SuperWeaponInstance::new(sw_type, russian, 0);
+        sw_instance.set_is_active_for_test(true);
+        sw_instance.set_is_ready_for_test(true);
+        sim.super_weapons_mut_for_test()
+            .entry(russian)
+            .or_default()
+            .insert(sw_type, sw_instance);
+        let sw_before = sim
+            .super_weapons()
+            .get(&russian)
+            .and_then(|m| m.get(&sw_type))
+            .map(|i| (i.is_active(), i.is_ready()))
+            .expect("ready superweapon");
+        let main = sim.spawn_object("MTNK", "Americans", 8, 16, 0, &rules).expect("main tank");
+        let target = sim.spawn_object("MTNK", "Russians", 9, 16, 0, &rules).expect("attack target");
+        let convert = sim.spawn_object("MTNK", "Russians", 6, 6, 0, &rules).expect("convert tank");
+        let kill = sim.spawn_object("MTNK", "Russians", 4, 4, 0, &rules).expect("kill tank");
+        let remove = sim.spawn_object("MTNK", "Russians", 7, 7, 0, &rules).expect("remove tank");
+        let tele = sim.spawn_object("MTNK", "Americans", 2, 2, 0, &rules).expect("teleport tank");
+        let det = sim.spawn_object("MTNK", "Russians", 12, 12, 0, &rules).expect("detonate target");
+        assert!(
+            crate::sim::combat::install_entity_attack_target_for_test(&mut sim.substrate.entities, main, target),
+            "main tank targets the enemy MTNK"
+        );
+        let anims_before = sim.substrate.anims.len();
+
+        // Tick 1: every queued typed verb drains. Main remains alive for the
+        // next-tick Health/Mission readback; Kill/Remove/Convert/Teleport/
+        // Detonate/LaunchSW/CreateObject/Variables/Anim effect happen here.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        assert_eq!(
+            sim.substrate.entities.get(main).map(|e| e.health.current()),
+            Some(282),
+            "typed Health=280 + Damage(8) + Heal(10) -> committed 282"
+        );
+        assert_eq!(
+            sim.substrate.entities.get(main).map(|e| (e.position.rx(), e.position.ry())),
+            Some((8, 16)),
+            "main tank is still present for the next tick's typed verification"
+        );
+        assert!(sim.substrate.entities.get(kill).is_none(), "typed Kill removed the (4,4) Russian tank");
+        assert_eq!(
+            sim.substrate.entities.get(convert).map(|e| sim.interner.resolve(e.type_ref()).to_owned()),
+            Some("HTNK".to_owned()),
+            "typed ConvertTo(ObjectType index 1) changed MTNK to HTNK"
+        );
+        assert!(
+            sim.substrate.entities.get(det).is_none_or(|e| e.health.current() < 300),
+            "typed DetonateWarhead at (12,12) damaged the tank in that cell"
+        );
+        assert!(
+            sim.substrate.anims.len() >= anims_before + 2,
+            "typed AttachAnimation + PlayAnimation created at least two animation instances (before={anims_before}, after={})",
+            sim.substrate.anims.len()
+        );
+        let sw_after = sim
+            .super_weapons()
+            .get(&russian)
+            .and_then(|m| m.get(&sw_type))
+            .map(|i| (i.is_active(), i.is_ready()))
+            .expect("superweapon still exists");
+        assert_ne!(sw_before, sw_after, "typed House.LaunchSuperWeapon changed the ready/active superweapon state");
+        let created: Vec<u64> = sim
+            .substrate
+            .entities
+            .iter_sorted()
+            .filter_map(|(id, e)| ((e.position.rx(), e.position.ry()) == (5, 5) && e.owner() == russian).then_some(id))
+            .collect();
+        assert_eq!(created.len(), 1, "typed CreateObject placed one Russian MTNK at MapCell.At(5,5)");
+        assert_eq!(
+            crate::sim::ext_modules::read_stock_var_for_test(&sim, 0, 1),
+            Some(1),
+            "typed context.Variables[1]=42 wrote the stock variable"
+        );
+
+        // Tick 2: the probe verifies committed Health/Mission and queues typed
+        // Kill on the main tank; the FireWeapon projectile flies to the target.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        // Tick 3: main removed by typed Kill; target damaged by typed FireWeapon.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        assert!(super::has_loaded_runtime(), "typed matrix pack loaded");
+        assert!(sim.substrate.entities.get(main).is_none(), "typed Kill removed the main tank after the Health/Mission readback");
+        assert!(sim.substrate.entities.get(remove).is_none(), "typed Remove removed the (7,7) Russian tank");
+        let target_health = sim
+            .substrate
+            .entities
+            .get(target)
+            .map(|e| e.health.current())
+            .unwrap_or(0);
+        assert!(target_health < 300, "typed FireWeapon(0) projectile damaged the attack target: {target_health}");
+        assert!(sim.substrate.entities.get(tele).is_some(), "teleported tank survives the matrix scenario");
+        // Teleport arms the native chrono-warp piggyback; the actual move is
+        // delayed by the chrono warp timeline. Advance real frames until the
+        // tank lands at the typed MapCell destination.
+        let mut landed = false;
+        for _ in 0..180 {
+            if sim
+                .substrate
+                .entities
+                .get(tele)
+                .is_some_and(|e| (e.position.rx(), e.position.ry()) == (10, 10))
+            {
+                landed = true;
+                break;
+            }
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(landed, "typed Teleport(MapCell.At(10,10)) landed the tank at (10,10) after the chrono warp delay");
+        let state = super::state_bytes().expect("typed matrix state exported");
+        assert!(!state.is_empty(), "typed matrix state is non-empty");
+    }
+
     /// D19: Hooks 16/17 now carry a world context, so a decision component can
     /// Host Get Health and decide synchronously. The probe turns damage 40
     /// into 33 (ReceiveDamage) / 31 (TakeDamage) only when Health reads 250.

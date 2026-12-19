@@ -653,6 +653,12 @@ fn safe_enqueue_remove(world: &Simulation, target: u64, result: *mut i64) -> i32
 
 const SAFE_HOUSE_REF_BIT: u64 = 1 << 47;
 
+/// Read-only house credit balance (`OreoProperty.Money`, append-only schema
+/// id 82, the same numeric id as wasm-ext's house `Money` property). It is
+/// the only Host Get property whose subject is a house reference; every
+/// existing object property id keeps its meaning.
+const HOST_PROPERTY_MONEY: i32 = 82;
+
 fn safe_house_index(value: u64) -> Option<usize> {
     (value & SAFE_HOUSE_REF_BIT != 0).then_some((value & !SAFE_HOUSE_REF_BIT) as usize)
 }
@@ -661,6 +667,17 @@ fn safe_write_result(result: *mut i64, value: i64) {
     if let Some(result) = unsafe { result.as_mut() } {
         *result = value;
     }
+}
+
+/// Resolves a `(cell x, cell y)` pair to its own world coordinate on the
+/// current terrain, using the same canonical-cell path as the drain's
+/// `CreateObject`/`DetonateWarhead` arms. `None` when the map has no resolved
+/// terrain or the cell cannot be resolved; this is a pure read.
+fn host_resolved_cell_coord(world: &Simulation, x: u16, y: u16) -> Option<(i64, i64, i64)> {
+    let terrain = world.map.resolved_terrain.as_ref()?;
+    let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
+    let cell = cells.lookup((x as i16, y as i16));
+    crate::sim::cell_kernel::native_cell_own_coords(cell, &cells)
 }
 
 /// 1C deferred-command contract: validate the Action against the read-only
@@ -697,11 +714,28 @@ fn safe_handle_action(
             0
         }
         1006 => {
-            if world.substrate.entities.get(target).is_none() {
+            // Read-only mirror of the Drain preconditions in
+            // `apply_host_action` (Damage arm): the target is a live,
+            // non-limbo object with positive Health, the amount fits i32 and
+            // is not negative, and the first warhead resolves. Armor/shield/
+            // death settlement still belongs to the drain.
+            let Some(entity) = world.substrate.entities.get(target) else {
                 return 3;
-            }
-            if i32::try_from(value).is_err() {
+            };
+            let Ok(damage) = i32::try_from(value) else {
                 return 5;
+            };
+            if damage < 0 {
+                return 5;
+            }
+            if rules.warhead_at(0).is_none() {
+                return 4;
+            }
+            if entity.health.current() <= 0
+                || !entity.lifecycle.object_alive()
+                || entity.lifecycle.in_limbo()
+            {
+                return 3;
             }
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
@@ -789,8 +823,68 @@ fn safe_handle_action(
             safe_write_result(result, 1);
             0
         }
-        1005 | 1000 | 1003 => {
-            if world.substrate.entities.get(target).is_none() {
+        1005 => {
+            // Kill(1005): same read-only gates as its drain arm: a live,
+            // non-limbo target with positive Health and a resolvable
+            // C4Warhead. The direct-receiver damage/death remains at drain.
+            let Some(entity) = world.substrate.entities.get(target) else {
+                return 3;
+            };
+            if entity.health.current() <= 0
+                || !entity.lifecycle.object_alive()
+                || entity.lifecycle.in_limbo()
+            {
+                return 3;
+            }
+            if rules.warhead(&rules.bridge_warheads.c4_name).is_none() {
+                return 4;
+            }
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        1000 => {
+            // FireWeapon(1000): slot 0..=1, a live/non-limbo shooter, and an
+            // existing attack target are all read-only facts the drain
+            // requires before `commit_fire_visit`. Whether the shot actually
+            // emits (weapon/ROF/ammo/range) remains settlement.
+            let Some(entity) = world.substrate.entities.get(target) else {
+                return 3;
+            };
+            let Ok(slot) = u8::try_from(value) else {
+                return 5;
+            };
+            if slot > 1 {
+                return 5;
+            }
+            if !entity.lifecycle.object_alive() || entity.lifecycle.in_limbo() {
+                return 3;
+            }
+            if entity.attack_target.target().is_none() {
+                return 3;
+            }
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        1003 => {
+            // AttachAnim(1003): i32 value naming an existing AnimType and an
+            // `object_alive` target. Whether a held anim can actually be
+            // spawned at the object's coordinate stays a drain result.
+            let Some(entity) = world.substrate.entities.get(target) else {
+                return 3;
+            };
+            let Ok(index) = i32::try_from(value) else {
+                return 5;
+            };
+            if rules.anim_type_runtime_key_by_index(index).is_none() {
+                return 5;
+            }
+            if !entity.lifecycle.object_alive() {
                 return 3;
             }
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
@@ -800,11 +894,49 @@ fn safe_handle_action(
             0
         }
         1001 => {
-            if !matches!(
-                decode_ref(target as i64),
-                Ok(Some(crate::sim::ext_modules::Ref::House(index))) if world.houses.order().get(index).is_some()
-            ) {
+            // LaunchSuperWeapon(1001): beyond the house reference, resolve the
+            // superweapon order index, its interned type, the base center and
+            // the retained instance. For an ordinary ready-based type (not
+            // `UseChargeDrain=` and not `PostClick=`) the stock admission
+            // requires a started timer on a granted, charged instance. Other
+            // Ares/charge-drain/dynamic launch gates remain fire-time checks.
+            let Ok(Some(crate::sim::ext_modules::Ref::House(index))) =
+                decode_ref(target as i64)
+            else {
                 return 6;
+            };
+            let Some(owner) = world.houses.order().get(index).copied() else {
+                return 6;
+            };
+            let Ok(sw_index) = usize::try_from(value) else {
+                return 5;
+            };
+            let Some(name) = rules.super_weapon_order.get(sw_index) else {
+                return 5;
+            };
+            let Some(sw_type_id) = world.interner.get(name) else {
+                return 5;
+            };
+            if world.houses[&owner].base_center().is_none() {
+                return 3;
+            }
+            let Some(sw) = rules.super_weapon(name) else {
+                return 3;
+            };
+            let Some(instance) = world
+                .super_weapons()
+                .get(&owner)
+                .and_then(|supers| supers.get(&sw_type_id))
+            else {
+                return 3;
+            };
+            if !sw.use_charge_drain
+                && !sw.post_click
+                && !(instance.charge_start_tick() != -1
+                    && instance.is_active()
+                    && instance.is_ready())
+            {
+                return 3;
             }
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
@@ -812,12 +944,48 @@ fn safe_handle_action(
             safe_write_result(result, 1);
             0
         }
-        1002 | 1026 => {
+        1002 => {
+            // SpawnAnim(1002): a Cell reference plus an i32 value naming an
+            // existing AnimType. Terrain resolution and whether the anim
+            // constructor succeeds are the drain's result.
             if !matches!(
                 decode_ref(target as i64),
                 Ok(Some(crate::sim::ext_modules::Ref::Cell { .. }))
             ) {
                 return 6;
+            }
+            let Ok(index) = i32::try_from(value) else {
+                return 5;
+            };
+            if rules.anim_type_runtime_key_by_index(index).is_none() {
+                return 5;
+            }
+            if !safe_push_command(SafeCommand::Action { action, target, value }) {
+                return 4;
+            }
+            safe_write_result(result, 1);
+            0
+        }
+        1026 => {
+            // DetonateWarhead(1026): a Cell reference, an i32 non-negative
+            // damage, a resolvable warhead index 0, and a cell that resolves
+            // on the current terrain. Area-damage settlement stays at drain.
+            let Ok(Some(crate::sim::ext_modules::Ref::Cell { x, y })) =
+                decode_ref(target as i64)
+            else {
+                return 6;
+            };
+            let Ok(damage) = i32::try_from(value) else {
+                return 5;
+            };
+            if damage < 0 {
+                return 5;
+            }
+            if rules.warhead_at(0).is_none() {
+                return 4;
+            }
+            if host_resolved_cell_coord(world, x, y).is_none() {
+                return 3;
             }
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
@@ -892,8 +1060,15 @@ fn safe_handle_action(
             0
         }
         1024 => {
-            if i32::try_from(target).is_err() {
+            // SetVar(1024): the variable id must fit i32 and pass the same
+            // read-only scope/declaration/stock-id gates `host_set_var`
+            // applies: declared scoped (house/object) variables and unknown
+            // stock ids can never be written by this one-value Host action.
+            let Ok(var) = i32::try_from(target) else {
                 return 5;
+            };
+            if let Err(code) = crate::sim::ext_modules::host_set_var_precheck(world, var) {
+                return code;
             }
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
                 return 4;
@@ -905,10 +1080,31 @@ fn safe_handle_action(
             let Ok(index) = usize::try_from(value) else {
                 return 5;
             };
-            if rules.all_objects().nth(index).is_none() {
+            let Some(object) = rules.all_objects().nth(index) else {
                 return 5;
+            };
+            let Some(entity) = world.substrate.entities.get(target) else {
+                return 3;
+            };
+            // Read-only mirror of `convert_techno_type`'s support checks: only
+            // Infantry/Unit/Aircraft can convert, the destination must belong
+            // to the converted actor's object category, its type must exist
+            // in that registry, and the source type must resolve. Temporal /
+            // house-tracking / locomotor settlement remains at drain.
+            use crate::rules::object_type::ObjectCategory;
+            if !matches!(
+                entity.category(),
+                crate::map::entities::EntityCategory::Infantry
+                    | crate::map::entities::EntityCategory::Unit
+                    | crate::map::entities::EntityCategory::Aircraft
+            ) || ObjectCategory::from(entity.category()) != object.category
+            {
+                return 3;
             }
-            if world.substrate.entities.get(target).is_none() {
+            if rules.object_in_category(object.category, &object.id).is_none() {
+                return 3;
+            }
+            if crate::sim::world::entity_object_type(&world.interner, entity, rules).is_none() {
                 return 3;
             }
             if !safe_push_command(SafeCommand::Action { action, target, value }) {
@@ -1079,51 +1275,57 @@ fn drain_safe_commands(sim: &mut Simulation, rules: &RuleSet, frame: SafeFrame) 
                 }
                 status == 0
             }
-    SafeCommand::Action {
-        action,
-        target,
-        value,
-    } => {
-        if pending_delete_entity(sim, target) {
-            log::warn!(
-                target: "oreo_ext",
-                "safe-dispatch queued action {action} target={target} skipped at drain: target is pending deletion"
-            );
-            false
-        } else {
-        let mut result = 0i64;
-        let status = apply_host_action(sim, rules, action, target, value, &mut result);
-        if status != 0 {
-                    log::error!(
+            SafeCommand::Action {
+                action,
+                target,
+                value,
+            } => {
+                // M3 pending-delete gate: only entity-targeted actions are
+                // skipped when an earlier command doomed that entity. SetVar
+                // (1024) carries a variable id in `target`, whose domain (stock
+                // 0..150, declared >= 1000) overlaps entity stable ids; it must
+                // never be dropped because an entity with the same number is
+                // pending deletion. House/cell refs were already disjoint.
+                if action_targets_entity_slot(action) && pending_delete_entity(sim, target) {
+                    log::warn!(
                         target: "oreo_ext",
-                        "safe-dispatch queued action {action} failed at drain: {status}"
+                        "safe-dispatch queued action {action} target={target} skipped at drain: target is pending deletion"
                     );
-        }
-        status == 0
-        }
-    }
-    SafeCommand::Set {
-        subject,
-        property,
-        value,
-    } => {
-        if pending_delete_entity(sim, subject) {
-            log::warn!(
-                target: "oreo_ext",
-                "safe-dispatch queued set {property} subject={subject} skipped at drain: subject is pending deletion"
-            );
-            false
-        } else {
-        let status = apply_host_set(sim, rules, subject, property, value);
-        if status != 0 {
-                    log::error!(
+                    false
+                } else {
+                    let mut result = 0i64;
+                    let status = apply_host_action(sim, rules, action, target, value, &mut result);
+                    if status != 0 {
+                        log::error!(
+                            target: "oreo_ext",
+                            "safe-dispatch queued action {action} failed at drain: {status}"
+                        );
+                    }
+                    status == 0
+                }
+            }
+            SafeCommand::Set {
+                subject,
+                property,
+                value,
+            } => {
+                if pending_delete_entity(sim, subject) {
+                    log::warn!(
                         target: "oreo_ext",
-                        "safe-dispatch queued set {property} failed at drain: {status}"
+                        "safe-dispatch queued set {property} subject={subject} skipped at drain: subject is pending deletion"
                     );
-        }
-        status == 0
-        }
-    }
+                    false
+                } else {
+                    let status = apply_host_set(sim, rules, subject, property, value);
+                    if status != 0 {
+                        log::error!(
+                            target: "oreo_ext",
+                            "safe-dispatch queued set {property} failed at drain: {status}"
+                        );
+                    }
+                    status == 0
+                }
+            }
             SafeCommand::Modify {
                 subject,
                 property,
@@ -1132,39 +1334,48 @@ fn drain_safe_commands(sim: &mut Simulation, rules: &RuleSet, frame: SafeFrame) 
                 frames,
                 source,
                 group,
-    } => {
-        if pending_delete_entity(sim, subject) {
-            log::warn!(
-                target: "oreo_ext",
-                "safe-dispatch queued modify property={property} subject={subject} skipped at drain: subject is pending deletion"
-            );
-            false
-        } else {
-        let mut result = 0i64;
-        let status = apply_host_modify(
-                    sim,
-                    rules,
-                    subject,
-                    property,
-                    op,
-                    value,
-                    frames,
-                    source,
-                    group,
-                    &mut result,
-                );
-                if status != 0 {
-                    log::error!(
+            } => {
+                if pending_delete_entity(sim, subject) {
+                    log::warn!(
                         target: "oreo_ext",
-                        "safe-dispatch queued modify failed at drain: {status}"
+                        "safe-dispatch queued modify property={property} subject={subject} skipped at drain: subject is pending deletion"
                     );
-        }
-        status == 0
-        }
-    }
+                    false
+                } else {
+                    let mut result = 0i64;
+                    let status = apply_host_modify(
+                        sim,
+                        rules,
+                        subject,
+                        property,
+                        op,
+                        value,
+                        frames,
+                        source,
+                        group,
+                        &mut result,
+                    );
+                    if status != 0 {
+                        log::error!(
+                            target: "oreo_ext",
+                            "safe-dispatch queued modify failed at drain: {status}"
+                        );
+                    }
+                    status == 0
+                }
+            }
         };
-    let _ = applied;
+        let _ = applied;
     }
+}
+
+/// True when the queued Action's `target` operand is an entity slot for the
+/// M3 pending-delete gate. `SetVar(1024)` carries a variable id there (stock
+/// 0..150 or declared >= 1000, overlapping entity stable ids), so it is never
+/// gated by an entity's pending deletion; `Log(1034)` is handled immediately
+/// and never queued. All other Actions take an entity, house or cell target.
+fn action_targets_entity_slot(action: i32) -> bool {
+    action != 1024
 }
 
 /// True when `target` is a live entity-store slot already queued for deletion
@@ -2090,6 +2301,24 @@ unsafe extern "C" fn host_get(
     // SAFETY: WorldGuard keeps the simulation alive for the synchronous host
     // callback; only the public entity store is read here.
     let world = unsafe { &*world_pointer };
+    // House-scoped read (`Money`, id 82) is resolved before the entity
+    // lookup: its subject is a house reference (bit 47 + house registration
+    // index), not an entity slot. Reads stay authoritative like every other
+    // Get: pending AddMoney commands are not overlaid until the safe-point
+    // drain. Any other property, or a non-house subject, keeps the existing
+    // entity path and its unsupported/unavailable status codes.
+    if property == HOST_PROPERTY_MONEY
+        && let Some(index) = safe_house_index(subject)
+    {
+        let Some(owner) = world.houses.order().get(index).copied() else {
+            return 3;
+        };
+        let Some(house) = world.houses.get(&owner) else {
+            return 3;
+        };
+        *out = i64::from(house.economy().credits());
+        return 0;
+    }
     let Some(entity) = world.substrate.entities.get(subject) else {
         return 3;
     };
@@ -2439,6 +2668,22 @@ fn normalize_manifest_hash(raw: &str) -> Result<String, String> {
 /// * Coverage is all-or-nothing: as soon as one hash is declared, the bridge
 ///   and every pack must have one, so a partially covered multi-pack bundle
 ///   cannot silently skip the remaining artifacts.
+/// * Paths that name the same existing file are compared canonically (the
+///   same `same_coreclr_artifact` rule as `ext_probe`), so a Windows manifest
+///   may spell a bridge/pack differently in `bridge`, `packs` and the
+///   `hashes` keys (case or separator alias). Missing/unreadable paths and
+///   merely similar names are never aliases: fail closed.
+fn same_coreclr_artifact(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        // Missing/unreadable paths are never treated as aliases: fail closed.
+        _ => false,
+    }
+}
+
 fn resolve_coreclr_hashes(
     base: &Path,
     bridge: &Path,
@@ -2460,12 +2705,18 @@ fn resolve_coreclr_hashes(
         })?;
         let expected = normalize_manifest_hash(raw_hash)
             .map_err(|error| format!("manifest hash for {raw_path:?} is invalid: {error}"))?;
-        if !required.iter().any(|(_, artifact)| *artifact == resolved) {
+        if !required
+            .iter()
+            .any(|(_, artifact)| same_coreclr_artifact(artifact, &resolved))
+        {
             return Err(format!(
                 "manifest hashes entry {raw_path:?} does not match the bridge or any declared pack"
             ));
         }
-        if normalized.iter().any(|(path, _)| *path == resolved) {
+        if normalized
+            .iter()
+            .any(|(path, _)| same_coreclr_artifact(path, &resolved))
+        {
             return Err(format!(
                 "manifest hashes declares duplicate entries for {raw_path:?}"
             ));
@@ -2475,7 +2726,10 @@ fn resolve_coreclr_hashes(
     let mut coverage = Vec::with_capacity(required.len());
     let mut missing = Vec::new();
     for (label, artifact) in required {
-        match normalized.iter().find(|(path, _)| *path == artifact) {
+        match normalized
+            .iter()
+            .find(|(path, _)| same_coreclr_artifact(path, &artifact))
+        {
             Some((_, expected)) => coverage.push((artifact, expected.clone())),
             None => missing.push(format!("{label} {}", artifact.display())),
         }
@@ -5117,7 +5371,9 @@ mod tests {
     fn deferred_commit_contract_v0() {
         use crate::rules::ruleset::RuleSet;
         let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
-            "[General]\nBaseUnit=AMCV\n\
+            "[Warheads]\n0=HE\n\
+             [HE]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [General]\nBaseUnit=AMCV\n\
              [VehicleTypes]\n0=MTNK\n\
              [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
         ))
@@ -5713,6 +5969,177 @@ mod tests {
             "house-target AddMoney after Remove is not blocked by the entity pending-delete gate"
         );
         let _ = sim.state_hash();
+    }
+
+    /// Round 45 QA M1: a stock `SetVar` variable id overlaps entity stable ids
+    /// (the first spawned tank is id 1, stock variable 1 is valid). Removing
+    /// that tank in the same FIFO frame must not drop the queued `SetVar(1,42)`.
+    #[test]
+    fn pending_delete_gate_does_not_block_set_var_with_overlapping_id() {
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("setvar overlap rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0023);
+        let id = sim
+            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+            .expect("setvar tank spawns");
+        assert_eq!(id, 1, "fresh fixture's first stable entity id is the stock variable id 1");
+        let var = i32::try_from(id).expect("stock variable id") ;
+        assert_eq!(
+            crate::sim::ext_modules::read_stock_var_for_test(&sim, 0, var),
+            Some(0),
+            "stock variable 1 starts clear"
+        );
+        let frame = super::SafeFrame {
+            queue: vec![
+                super::SafeCommand::Remove { target: id },
+                super::SafeCommand::Action {
+                    action: 1024,
+                    target: id,
+                    value: 42,
+                },
+            ],
+        };
+        super::drain_safe_commands(&mut sim, &rules, frame);
+        assert!(sim.object_is_pending_delete(id), "the entity id 1 was removed");
+        assert_eq!(
+            crate::sim::ext_modules::read_stock_var_for_test(&sim, 0, var),
+            Some(1),
+            "SetVar(1,42) after Remove(entity id 1) must still write the stock variable"
+        );
+    }
+
+    /// Round 45: read-only house credit visibility (`Money` property 82) plus
+    /// enqueue-time prevalidation mirrors for the newly guarded Actions.
+    #[test]
+    fn host_money_read_and_action_prevalidation_contract() {
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+        ))
+        .expect("money/prevalidation rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0024);
+        let id = sim
+            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+            .expect("prevalidation tank spawns");
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .expect("prevalidation tank")
+            .health
+            .set(250);
+        let russian = sim.houses.order().get(0).copied().expect("Russians house");
+        let credits_before = sim
+            .houses
+            .get(&russian)
+            .expect("Russians state")
+            .economy()
+            .credits();
+        let house_ref = 0x0000_8000_0000_0000u64;
+        super::SAFE_FRAMES.with(|frames| {
+            frames.borrow_mut().push(super::SafeFrame::default());
+        });
+        super::CURRENT_WORLD.with(|cell| cell.set(&sim as *const _));
+        super::CURRENT_RULES.with(|cell| cell.set(&rules as *const _));
+        let mut money = 0i64;
+        assert_eq!(
+            unsafe { super::host_get(std::ptr::null_mut(), house_ref, super::HOST_PROPERTY_MONEY, &mut money) },
+            0,
+            "Money(82) reads a house reference before entity lookup"
+        );
+        assert_eq!(
+            money,
+            i64::from(credits_before),
+            "Money returns the authoritative pre-drain credits"
+        );
+        let mut result = 0i64;
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1015, house_ref, 25, &mut result),
+            0
+        );
+        assert_eq!(result, 1);
+        let mut pending_money = 0i64;
+        assert_eq!(
+            unsafe { super::host_get(std::ptr::null_mut(), house_ref, super::HOST_PROPERTY_MONEY, &mut pending_money) },
+            0
+        );
+        assert_eq!(
+            pending_money,
+            i64::from(credits_before),
+            "queued AddMoney is not overlaid on Money Get in the same callback"
+        );
+        super::CURRENT_WORLD.with(|cell| cell.set(std::ptr::null()));
+        super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
+        let frame = super::SAFE_FRAMES
+            .with(|frames| frames.borrow_mut().pop())
+            .expect("money frame");
+        super::drain_safe_commands(&mut sim, &rules, frame);
+        super::CURRENT_WORLD.with(|cell| cell.set(&sim as *const _));
+        super::CURRENT_RULES.with(|cell| cell.set(&rules as *const _));
+        let mut after_money = 0i64;
+        assert_eq!(
+            unsafe { super::host_get(std::ptr::null_mut(), house_ref, super::HOST_PROPERTY_MONEY, &mut after_money) },
+            0
+        );
+        assert_eq!(
+            after_money,
+            i64::from(credits_before) + 25,
+            "after drain, Money(82) exposes the committed AddMoney result to later callbacks"
+        );
+
+        // Invalid enqueue-time inputs are now rejected before receipt 1 and
+        // leave the SafeFrame queue empty.
+        super::SAFE_FRAMES.with(|frames| frames.borrow_mut().push(super::SafeFrame::default()));
+        result = 0;
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1006, id, -1, &mut result),
+            5,
+            "Damage rejects a negative amount at enqueue"
+        );
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1000, id, 2, &mut result),
+            5,
+            "FireWeapon rejects a slot outside 0/1 at enqueue"
+        );
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1000, id, 0, &mut result),
+            3,
+            "FireWeapon rejects a shooter without an attack target at enqueue"
+        );
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1003, id, -1, &mut result),
+            5,
+            "AttachAnim rejects an invalid AnimType index at enqueue"
+        );
+        let cell = crate::sim::ext_modules::cell_ref(5, 5);
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1002, cell as u64, -1, &mut result),
+            5,
+            "SpawnAnim rejects an invalid AnimType index at enqueue"
+        );
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1026, cell as u64, -1, &mut result),
+            5,
+            "DetonateWarhead rejects a negative damage value at enqueue"
+        );
+        assert_eq!(
+            super::safe_handle_action(&sim, &rules, 1024, 9999, 1, &mut result),
+            5,
+            "SetVar rejects an unknown declared variable id at enqueue"
+        );
+        assert_eq!(super::action_targets_entity_slot(1024), false, "SetVar target is a variable id, never an entity slot");
+        assert_eq!(super::action_targets_entity_slot(1006), true);
+        let queued = super::SAFE_FRAMES.with(|frames| frames.borrow().last().map_or(0, |frame| frame.queue.len()));
+        assert_eq!(queued, 0, "all rejected calls left the deferred queue empty");
+        let _ = super::SAFE_FRAMES.with(|frames| frames.borrow_mut().pop());
+        super::CURRENT_WORLD.with(|cell| cell.set(std::ptr::null()));
+        super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
     }
 
     /// D19: Hooks 16/17 now carry a world context, so a decision component can

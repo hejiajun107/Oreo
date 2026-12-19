@@ -95,6 +95,46 @@ pub(crate) fn host_allow_type(sim: &mut crate::sim::world::Simulation, house: u3
     sim.ext_modules.held.allow_type(house, type_id, allow);
 }
 
+/// Read-only enqueue precheck for Host `SetVar(1024)`: the scope,
+/// declaration and stock-id gates `host_set_var` applies before it writes
+/// anything. `Ok(())` means the variable writer would be reached at drain;
+/// `Err(3)` is a declared house/object-scoped variable (the one-value Host
+/// action has no scope context); `Err(5)` is an unknown declared id or an id
+/// outside the stock local (0..100) / global (100..150) variables. It never
+/// predicts the resulting value or trigger side effects.
+pub(crate) fn host_set_var_precheck(
+    sim: &crate::sim::world::Simulation,
+    var: i32,
+) -> Result<(), i32> {
+    use vera20k_wasm_ext::VarScope;
+    if var >= vars::FIRST_DECLARED_VAR {
+        return match sim.ext_modules.vars.scope(var) {
+            Some(VarScope::Global) => Ok(()),
+            Some(_) => Err(3),
+            None => Err(5),
+        };
+    }
+    stock_variable(0, var).map(|_| ()).map_err(|_| 5)
+}
+
+/// Test-only observation of a stock trigger variable written through Host
+/// `SetVar` (stock variables store the boolean `value != 0` at drain).
+#[cfg(test)]
+pub(crate) fn read_stock_var_for_test(
+    sim: &crate::sim::world::Simulation,
+    scope: i64,
+    var: i32,
+) -> Option<i64> {
+    let (global, index) = stock_variable(scope, var).ok()?;
+    let runtime = &sim.trigger_runtime;
+    let set = if global {
+        runtime.global_variable_is_set(index)
+    } else {
+        runtime.local_variable_is_set(index)
+    };
+    Some(i64::from(set))
+}
+
 /// Host API `SetVar`: write a global-scope module variable. Scoped variables
 /// need an object/house context the one-value Host API action lacks.
 pub(crate) fn host_set_var(
@@ -102,11 +142,8 @@ pub(crate) fn host_set_var(
     var: i32,
     value: i64,
 ) -> Result<(), i32> {
-    use vera20k_wasm_ext::{Status, VarScope};
-    match sim.ext_modules.vars.scope(var) {
-        None | Some(VarScope::Global) => {}
-        Some(_) => return Err(3),
-    }
+    use vera20k_wasm_ext::Status;
+    host_set_var_precheck(sim, var)?;
     match write_module_var(
         &sim.substrate.entities,
         &sim.session,

@@ -48,6 +48,17 @@ fn parse_type_scripts(section: &crate::rules::ini_parser::IniSection) -> Vec<Str
         .collect()
 }
 
+/// FNV-1a 64-bit hash of a type name, matching Host `TypeNameHash` (property
+/// 26) and hook `OreoHookCall.Reserved0` for Anim/Bullet subjects.
+fn type_name_fnv(name: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 impl RuleSet {
     /// Build from the active ordered rules sources.
     pub fn from_rules_layers(layers: &RulesLayerStack) -> Result<Self, RulesError> {
@@ -1448,6 +1459,8 @@ impl RuleSet {
         let mut object_list: Vec<ObjectType> = Vec::new();
         let mut object_scripts: std::collections::HashMap<TypeHandle, Vec<String>> =
             std::collections::HashMap::new();
+        let mut other_scripts: std::collections::HashMap<(u8, u64), Vec<String>> =
+            std::collections::HashMap::new();
         let mut object_index: LookupMap<String, TypeHandle> = LookupMap::default();
         let mut object_category_index: CategoryIndex<TypeHandle> = CategoryIndex::default();
         let mut type_array_indices: CategoryIndex<i32> = CategoryIndex::default();
@@ -1769,6 +1782,26 @@ impl RuleSet {
         // Projectile, Warhead, Anim, OccupantAnim, OpenToppedAnim and
         // AttachedParticleSystem are retained here; AssaultAnim is retained by
         // this pass too, and Report lists bind below through the SOUNDMD catalog.
+        // Round 49: Scripts= catalogs for Anim / Projectile (Bullet) /
+        // SuperWeapon type sections. These registries are parsed from the
+        // same processed INI as the object types; only sections that author a
+        // non-empty Scripts= list enter the catalog.
+        for (kind, registry_name) in [
+            (1u8, "Animations"),
+            (2u8, "Projectiles"),
+            (3u8, "SuperWeaponTypes"),
+        ] {
+            for id in parse_registry(ini, registry_name) {
+                // Insert known types even with an empty list so the Host can
+                // distinguish "known type, no Scripts=" (0 -> detach old
+                // scripts during type conversion) from "unknown type" (-1).
+                let scripts = ini
+                    .section(&id)
+                    .map(parse_type_scripts)
+                    .unwrap_or_default();
+                other_scripts.insert((kind, type_name_fnv(&id)), scripts);
+            }
+        }
         let mut weapons: LookupMap<String, WeaponHandle> = LookupMap::default();
         let mut weapon_types: Vec<WeaponType> = Vec::new();
         for state in processed.weapon_states() {
@@ -2007,6 +2040,7 @@ impl RuleSet {
             object_list,
             object_index,
             object_scripts,
+            other_scripts,
             serial: next_rule_set_serial(),
             sound_names: Default::default(),
             object_category_index,

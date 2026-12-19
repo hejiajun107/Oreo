@@ -1376,6 +1376,10 @@ pub struct ResolvedObjectArt<'a> {
 /// Lookup table for art.ini rendering data.
 #[derive(Debug, Clone)]
 pub struct ArtRegistry {
+    /// Round 49: extension-layer `Scripts=` lists authored on ART sections
+    /// (Anim types live in artmd.ini). Keyed by exact ART section name; merged
+    /// into the RuleSet Anim catalog when `install_art_data` binds the art.
+    anim_scripts: HashMap<String, Vec<String>>,
     /// Exact ART section -> its sole metadata entry. Both maps are only
     /// looked up, and draws look art up for every object each frame, so they
     /// take the lookup hasher.
@@ -1669,12 +1673,24 @@ impl ArtRegistry {
         let mut occupy_heights: HashMap<String, i32> = HashMap::new();
         let mut anim_runtime_configs = AnimConfigs::default();
         let mut anim_theater_flags = HashMap::new();
+        let mut anim_scripts: HashMap<String, Vec<String>> = HashMap::new();
 
         for section_name in ini.section_names() {
             let section = match ini.section(section_name) {
                 Some(s) => s,
                 None => continue,
             };
+            if let Some(raw) = section.peek_value("Scripts") {
+                let scripts: Vec<String> = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if !scripts.is_empty() {
+                    anim_scripts.insert(section_name.to_owned(), scripts);
+                }
+            }
 
             // Text keys at their native buffers: BuildingType art `Image=`
             // (`0x0045F945`, `char[64]`), TechnoType art `Cameo=`/`AltCameo=`
@@ -1951,6 +1967,7 @@ impl ArtRegistry {
 
         log::info!("ArtRegistry: {} entries loaded from art.ini", entries.len());
         let mut registry = ArtRegistry {
+            anim_scripts,
             entries,
             entry_names,
             vera_entries,
@@ -1972,6 +1989,7 @@ impl ArtRegistry {
     /// Create an empty registry (used when art.ini is unavailable).
     pub fn empty() -> Self {
         ArtRegistry {
+            anim_scripts: HashMap::new(),
             entries: LookupMap::default(),
             entry_names: LookupMap::default(),
             vera_entries: LookupMap::default(),
@@ -1991,6 +2009,11 @@ impl ArtRegistry {
     /// Look up art entry for an image ID (case-insensitive).
     pub fn get(&self, image_id: &str) -> Option<&ArtEntry> {
         folded_entry_name(&self.entry_names, image_id).and_then(|name| self.entries.get(name))
+    }
+
+    /// Round 49: ART-section `Scripts=` lists (Anim catalog source).
+    pub fn anim_scripts(&self) -> &HashMap<String, Vec<String>> {
+        &self.anim_scripts
     }
 
     /// VERA-only, experimental (`docs/en/picture-model-art.md`, "Interface

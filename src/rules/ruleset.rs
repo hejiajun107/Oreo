@@ -813,6 +813,11 @@ pub struct RuleSet {
     /// the extension-layer object script list (DP `CommonTypeExtension`), kept
     /// separate from the AI `[ScriptTypes]` mission VM registry.
     object_scripts: HashMap<TypeHandle, Vec<String>>,
+    /// Round 49: `Scripts=` catalogs for non-Techno object families, keyed by
+    /// (kind, FNV-1a 64-bit type-name hash): kind 1 = Anim, 2 = Projectile
+    /// (Bullet), 3 = SuperWeapon. Object/Techno scripts remain in
+    /// `object_scripts` (kind 0).
+    other_scripts: HashMap<(u8, u64), Vec<String>>,
     /// Distinct for every `RuleSet` the process builds, so a cache of this
     /// set's handles can tell it from another set ([`Self::serial`]).
     serial: u64,

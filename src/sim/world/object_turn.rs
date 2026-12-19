@@ -1903,7 +1903,7 @@ impl Simulation {
         // Only per-object (Techno/Anim/Bullet update) hooks need the serial
         // walk; a runtime bound only to FrameEnd/Logic/etc. keeps the
         // parallel turn stream.
-        let native_extensions_active = crate::sim::ext_native::serial_object_hooks_active();
+        let native_extensions_active = crate::sim::ext_native::serial_object_hooks_active(rules);
         if !self.turn_streams || self.idle_sleep.check || native_extensions_active {
             let mut walk = super::sim_object_admission::LiveObjectWalk::default();
             // Match the movement pass's order even if some vehicles have

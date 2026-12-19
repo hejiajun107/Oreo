@@ -971,22 +971,36 @@ impl Simulation {
         ctx: &mut ObjectAiCtx<'_>,
     ) -> ObjectAiOutcome {
         // Keep the stock path free of extra entity/projectile lookups when no
-        // runtime binds the per-object Techno/Bullet update hooks.
-        if !crate::sim::ext_native::runtime_binds_any_hook(&[6, 7, 10, 11]) {
+        // runtime binds the per-object Techno/Bullet update hooks. Round 49:
+        // auto-script-only Bullet hooks count only when rules author Bullet
+        // Scripts= entries; Techno hooks are only called when actually bound.
+        let techno_hooks = crate::sim::ext_native::runtime_binds_any_hook(&[6, 7]);
+        let bullet_hooks = crate::sim::ext_native::runtime_binds_any_hook(&[10, 11])
+            || (crate::sim::ext_native::runtime_binds_auto_any(&[10, 11])
+                && rules.any_scripts_of_kind(2));
+        if !techno_hooks && !bullet_hooks {
             return self.object_ai_visit_one_with_effects_inner(id, rules, ctx);
         }
         let is_techno_entity = self.substrate.entities.get(id).is_some();
         let is_projectile = self.projectiles.get(id).is_some();
         if is_techno_entity {
-            crate::sim::ext_native::techno_update(self, rules, id);
+            if techno_hooks {
+                crate::sim::ext_native::techno_update(self, rules, id);
+            }
         } else if is_projectile {
-            crate::sim::ext_native::bullet_update(self, rules, id);
+            if bullet_hooks {
+                crate::sim::ext_native::bullet_update(self, rules, id);
+            }
         }
         let outcome = self.object_ai_visit_one_with_effects_inner(id, rules, ctx);
         if is_techno_entity {
-            crate::sim::ext_native::techno_late_update(self, rules, id);
+            if techno_hooks {
+                crate::sim::ext_native::techno_late_update(self, rules, id);
+            }
         } else if is_projectile {
-            crate::sim::ext_native::bullet_late_update(self, rules, id);
+            if bullet_hooks {
+                crate::sim::ext_native::bullet_late_update(self, rules, id);
+            }
         }
         outcome
     }

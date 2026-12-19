@@ -133,7 +133,9 @@ type ScenarioSeedFn = Option<unsafe extern "C" fn(*mut c_void, *mut u64) -> i32>
 /// Round 47: read an object type's INI `Scripts=` list by type-name FNV hash.
 /// Returns required UTF-8 bytes (newline-separated ids in authored order), or
 /// negative on error.
-type TypeScriptsFn = Option<unsafe extern "C" fn(*mut c_void, u64, *mut u8, u32) -> i32>;
+type TypeScriptsFn =
+    Option<unsafe extern "C" fn(*mut c_void, u32, u64, *mut u8, u32) -> i32>;
+type SubjectExistsFn = Option<unsafe extern "C" fn(*mut c_void, u32, u64) -> i32>;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -151,6 +153,7 @@ struct OreoHostApi {
     modify: ModifyFn,
     scenario_seed: ScenarioSeedFn,
     type_scripts: TypeScriptsFn,
+    subject_exists: SubjectExistsFn,
 }
 
 type DescribeFn = unsafe extern "C" fn() -> *const OreoRuntimeDescriptor;
@@ -1515,6 +1518,7 @@ unsafe extern "C" fn host_scenario_seed(_ctx: *mut c_void, out: *mut u64) -> i32
 /// -2 no rules, -7 refused outside/over-deep hook access.
 unsafe extern "C" fn host_type_scripts(
     _ctx: *mut c_void,
+    kind: u32,
     type_name_hash: u64,
     out: *mut u8,
     out_cap: u32,
@@ -1528,7 +1532,7 @@ unsafe extern "C" fn host_type_scripts(
     }
     // SAFETY: WorldGuard owns the rules reference for the synchronous callback.
     let rules = unsafe { &*rules_pointer };
-    let Some(scripts) = rules.type_scripts_by_hash(type_name_hash) else {
+    let Some(scripts) = rules.scripts_by_kind(kind as u8, type_name_hash) else {
         return -1;
     };
     if scripts.is_empty() {
@@ -1545,6 +1549,28 @@ unsafe extern "C" fn host_type_scripts(
         }
     }
     required
+}
+
+/// Round 49: existence probe for the auto script host's periodic cleanup.
+/// kind 0=Techno entity, 1=Anim, 2=Projectile/Bullet. Returns 1 alive, 0 gone,
+/// 2 without a world, 7 over-deep/refused.
+unsafe extern "C" fn host_subject_exists(_ctx: *mut c_void, kind: u32, subject: u64) -> i32 {
+    let world_pointer = CURRENT_WORLD.with(Cell::get);
+    if world_pointer.is_null() {
+        return 2;
+    }
+    if !host_world_access_permitted() {
+        return HOST_WORLD_REFUSED;
+    }
+    // SAFETY: WorldGuard keeps the simulation alive for this synchronous call.
+    let world = unsafe { &*world_pointer };
+    let alive = match kind {
+        0 => world.substrate.entities.get(subject).is_some(),
+        1 => world.substrate.anims.get(subject).is_some(),
+        2 => world.projectiles.get(subject).is_some(),
+        _ => false,
+    };
+    i32::from(alive)
 }
 
 unsafe extern "C" fn host_log(_ctx: *mut c_void, _level: i32, utf8: *const u8, len: u32) {
@@ -3044,6 +3070,17 @@ pub fn runtime_binds_any_hook(hooks: &[u32]) -> bool {
     hooks.iter().any(|&hook| runtime_binds_hook(hook))
 }
 
+/// Round 49: high capability bits `32+h` mark auto-script-only participation
+/// (Anim/Bullet hooks with no component binding). Such hooks are dispatched
+/// only when the rules catalog gives the subject type a non-empty Scripts= list.
+pub fn runtime_binds_auto_hook(hook_id: u32) -> bool {
+    hook_id < 32 && (hook_capability_mask() & (1u64 << (32 + hook_id))) != 0
+}
+
+pub fn runtime_binds_auto_any(hooks: &[u32]) -> bool {
+    hooks.iter().any(|&hook| runtime_binds_auto_hook(hook))
+}
+
 #[cfg(test)]
 pub(crate) fn reset_subject_runtime_dispatches_for_test() {
     SUBJECT_RUNTIME_DISPATCHES.store(0, Ordering::Relaxed);
@@ -3056,8 +3093,10 @@ pub(crate) fn subject_runtime_dispatches_for_test() -> usize {
 
 /// Hooks that need the serial per-object walk: TechnoUpdate/LateUpdate(6/7),
 /// AnimUpdate/AnimLateUpdate(8/9), BulletUpdate/BulletLateUpdate(10/11).
-pub fn serial_object_hooks_active() -> bool {
+pub fn serial_object_hooks_active(rules: &RuleSet) -> bool {
     runtime_binds_any_hook(&[6, 7, 8, 9, 10, 11])
+        || (runtime_binds_auto_any(&[8, 9, 10, 11])
+            && (rules.any_scripts_of_kind(1) || rules.any_scripts_of_kind(2)))
 }
 
 /// Deterministic state bytes for the engine state hash. `None` when no native
@@ -3136,6 +3175,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
     modify: Some(host_modify_api),
     scenario_seed: Some(host_scenario_seed),
     type_scripts: Some(host_type_scripts),
+    subject_exists: Some(host_subject_exists),
 });
     let host_ptr: *mut OreoHostApi = &mut *host;
     let mut runtimes = Vec::new();
@@ -3593,9 +3633,29 @@ fn dispatch_subject_hook(
     name: &str,
 ) {
     let subject_type_hash = subject_type_name_hash(sim, hook_id, subject);
+    let auto_kind = match hook_id {
+        8 | 9 => Some(1u8),
+        10 | 11 => Some(2u8),
+        _ => None,
+    };
+    let subject_has_scripts = auto_kind.is_some_and(|kind| {
+        rules
+            .scripts_by_kind(kind, subject_type_hash)
+            .is_some_and(|scripts| !scripts.is_empty())
+    });
     dispatch_with_world(sim, rules, |state| {
         let mut payload = SubjectHookPayload { subject };
         for runtime in &state.runtimes {
+            // Round 49 high-bit gating: an auto-script-only runtime is skipped
+            // before accepts_subject/dispatch when this subject type has no
+            // Scripts= catalog entry (legacy capabilities==0 means all low bits).
+            let caps = runtime.capabilities;
+            let low_bound = caps == 0
+                || (hook_id < 64 && (caps & (1u64 << hook_id)) != 0);
+            let auto_bound = hook_id < 32 && (caps & (1u64 << (32 + hook_id))) != 0;
+            if !low_bound && !(auto_bound && subject_has_scripts) {
+                continue;
+            }
             if matches!(hook_id, 6..=11)
                 && !runtime.accepts_subject(hook_id, subject_type_hash)
             {
@@ -3630,20 +3690,47 @@ pub fn techno_late_update(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
     dispatch_subject_hook(sim, rules, 7, subject, "TechnoLateUpdate");
 }
 
+/// Round 49: auto-only Anim/Bullet hooks short-circuit before WorldGuard /
+/// dispatch when this subject type has no Scripts= entry and no component
+/// binds the hook. Component-bound low bits keep the original behavior.
+fn dispatch_auto_subject_hook(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    hook_id: u32,
+    kind: u8,
+    subject: u64,
+    name: &str,
+) {
+    if !runtime_binds_hook(hook_id) {
+        if !runtime_binds_auto_hook(hook_id) {
+            return;
+        }
+        let type_hash = subject_type_name_hash(sim, hook_id, subject);
+        if type_hash == 0
+            || !rules
+                .scripts_by_kind(kind, type_hash)
+                .is_some_and(|scripts| !scripts.is_empty())
+        {
+            return;
+        }
+    }
+    dispatch_subject_hook(sim, rules, hook_id, subject, name);
+}
+
 pub fn anim_update(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
-    dispatch_subject_hook(sim, rules, 8, subject, "AnimUpdate");
+    dispatch_auto_subject_hook(sim, rules, 8, 1, subject, "AnimUpdate");
 }
 
 pub fn anim_late_update(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
-    dispatch_subject_hook(sim, rules, 9, subject, "AnimLateUpdate");
+    dispatch_auto_subject_hook(sim, rules, 9, 1, subject, "AnimLateUpdate");
 }
 
 pub fn bullet_update(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
-    dispatch_subject_hook(sim, rules, 10, subject, "BulletUpdate");
+    dispatch_auto_subject_hook(sim, rules, 10, 2, subject, "BulletUpdate");
 }
 
 pub fn bullet_late_update(sim: &mut Simulation, rules: &RuleSet, subject: u64) {
-    dispatch_subject_hook(sim, rules, 11, subject, "BulletLateUpdate");
+    dispatch_auto_subject_hook(sim, rules, 11, 2, subject, "BulletLateUpdate");
 }
 
 pub fn house_update(sim: &mut Simulation, rules: &RuleSet, house: u64) {
@@ -3794,6 +3881,17 @@ pub fn super_weapon_launch(
     cell: u64,
     generation: u64,
 ) {
+    // Round 49: SuperWeapon `Scripts=` catalog lookup uses the same
+    // type-name FNV hash as Techno/Anim/Bullet hooks; `super_type` is the
+    // interned type id index. Resolve before dispatch_with_world borrows sim.
+    let super_type_hash = if (super_type as usize) < sim.interner.len() {
+        type_name_hash(
+            sim.interner
+                .resolve(crate::sim::intern::InternedId::from_index(super_type as u32)),
+        )
+    } else {
+        0
+    };
     dispatch_with_world(sim, rules, |state| {
         let mut payload = SuperWeaponLaunchPayload {
             house,
@@ -3804,9 +3902,10 @@ pub fn super_weapon_launch(
         for runtime in &state.runtimes {
             let mut call = OreoHookCall {
                 hook_id: 13,
-                payload_size: std::mem::size_of::<SuperWeaponLaunchPayload>() as u32,
-                payload: (&mut payload as *mut SuperWeaponLaunchPayload).cast::<c_void>(),
-                ..OreoHookCall::default()
+            payload_size: std::mem::size_of::<SuperWeaponLaunchPayload>() as u32,
+            payload: (&mut payload as *mut SuperWeaponLaunchPayload).cast::<c_void>(),
+            reserved0: super_type_hash,
+            ..OreoHookCall::default()
             };
             let status = runtime.dispatch_call(&mut call);
             if status != 0 {
@@ -4342,7 +4441,7 @@ mod tests {
         assert!(!super::runtime_binds_hook(6), "TechnoUpdate not declared");
         assert!(!super::runtime_binds_hook(22), "ProjectileFrame not declared");
         assert!(
-            !super::serial_object_hooks_active(),
+        !super::serial_object_hooks_active(&rules),
             "FrameEnd-only pack keeps the parallel object turn"
         );
         assert!(
@@ -5361,7 +5460,7 @@ mod tests {
             ticks,
             best,
             super::has_loaded_runtime(),
-            super::serial_object_hooks_active(),
+        super::serial_object_hooks_active(&rules),
             super::runtime_binds_hook(6),
             super::runtime_binds_hook(1),
         );
@@ -5425,7 +5524,7 @@ mod tests {
         }
         let loaded = super::has_loaded_runtime();
         let binds_frame_end = super::runtime_binds_hook(1);
-        let serial = super::serial_object_hooks_active();
+    let serial = super::serial_object_hooks_active(&rules);
         std::env::set_current_dir(&previous).expect("restore cwd");
         let _ = std::fs::remove_dir_all(&root);
         assert!(loaded, "Mods/ manifest auto-discovered and loaded");
@@ -6710,6 +6809,108 @@ mod tests {
         assert!(landed, "typed Teleport(MapCell.At(10,10)) landed the tank at (10,10) after the chrono warp delay");
         let state = super::state_bytes().expect("typed matrix state exported");
         assert!(!state.is_empty(), "typed matrix state is non-empty");
+    }
+
+    /// Round 49: automatic script host for Anim / Bullet / SuperWeapon
+    /// `Scripts=` catalogs. The driver queues typed FireWeapon (Shell bullet
+    /// with Scripts=BulletTracker), PlayAnimation(FIRE with Scripts=AnimTracker)
+    /// + PlayAnimation(GLOW with no Scripts), and LaunchSuperWeapon (TestSW
+    /// with Scripts=SwTracker). No component calls SyncFromRules and no
+    /// BindScript/BindType exists: the generated runtime auto-host must mount
+    /// and sweep them. Russian credits encode the lifecycle:
+    ///   SwTracker attach 4 + OnLaunch 4000;
+    ///   AnimTracker attach 1 + 10/update + remove 100;
+    ///   BulletTracker attach 2 + 20/update + remove 200;
+    ///   GLOW (no Scripts) must contribute 0.
+    #[test]
+    fn script_categories_auto_host() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_SCRIPT_CATEGORIES") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        use crate::rules::ruleset::RuleSet;
+        let rules_ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[CombatDamage]\nC4Warhead=Super\n\
+             [Warheads]\n0=Super\n1=AP\n\
+             [Super]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [Animations]\n0=FIRE\n1=GLOW\n\
+             [Projectiles]\n0=Shell\n\
+             [Shell]\nInviso=no\nScripts=BulletTracker\n\
+             [Weapons]\n0=Gun\n\
+             [Gun]\nDamage=25\nROF=30\nRange=4\nProjectile=Shell\nSpeed=1\nWarhead=AP\n\
+             [SuperWeaponTypes]\n0=TestSW\n\
+             [TestSW]\nType=MultiMissile\nAction=Nuke\nRechargeTime=10\nIsPowered=no\nScripts=SwTracker\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Armor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Gun\nAmmo=20\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        );
+        // Anim types live in art (artmd.ini); Scripts= for Anim is authored on
+        // the ART section and merged into the kind-1 catalog by install_art_data.
+        let art_ini = crate::rules::ini_parser::IniFile::from_str(
+            "[FIRE]\nEnd=20\nScripts=AnimTracker\n[GLOW]\nEnd=20\n",
+        );
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini)
+            .expect("category script rules");
+        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art_ini));
+        rules.bind_anim_frame_count_for_test("FIRE", 20);
+        rules.bind_anim_frame_count_for_test("GLOW", 20);
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0049);
+        let russian = sim.houses.order().get(0).copied().expect("Russians house");
+        let american = sim.houses.order().get(1).copied().expect("Americans house");
+        sim.houses_mut_for_test()
+            .get_mut(&russian)
+            .expect("Russians house state")
+            .set_base_center_for_test(Some((20, 20)));
+        let sw_type = sim.intern("TestSW");
+        let mut sw_instance = crate::sim::superweapon::SuperWeaponInstance::new(sw_type, russian, 0);
+        sw_instance.set_is_active_for_test(true);
+        sw_instance.set_is_ready_for_test(true);
+        sim.super_weapons_mut_for_test()
+            .entry(russian)
+            .or_default()
+            .insert(sw_type, sw_instance);
+        let main = sim.spawn_object("MTNK", "Americans", 8, 16, 0, &rules).expect("main tank");
+        let target = sim.spawn_object("MTNK", "Russians", 9, 16, 0, &rules).expect("target tank");
+        assert!(
+            crate::sim::combat::install_entity_attack_target_for_test(&mut sim.substrate.entities, main, target),
+            "driver tank targets the enemy MTNK"
+        );
+        let before_ru = r47_credits(&sim, 0);
+        let before_anims = sim.substrate.anims.len();
+        // Enough frames for FIRE/GLOW (20-frame art) and the speed-1 Shell
+        // projectile to finish, be swept by the auto-host FrameEnd cleanup.
+        for _ in 0..70 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        assert!(super::has_loaded_runtime(), "ScriptsCategories pack loaded");
+        assert!(sim.substrate.entities.get(main).is_some(), "driver tank stays alive");
+        assert!(sim.substrate.anims.len() >= before_anims, "animations were exercised");
+        let credits_ru = r47_credits(&sim, 0) - before_ru;
+        // SwTracker = 4+4000 = 4004. The MultiMissile/Nuke launch deterministically
+        // spawns 4 Shell-type missiles; each BulletTracker attaches (+2), updates
+        // 5 times (+20*5) and is swept (+200): 4*(2+20*5+200)=1208. AnimTracker
+        // attaches (+1), updates once per visible FIRE frame (+10*Na) and is
+        // swept (+100). Base = 4004+1208+101 = 5313; GLOW (no Scripts=) must
+        // add nothing. Both scripted Anim and Bullet lifecycles must complete.
+        assert!(
+            credits_ru >= 5313 + 10,
+            "auto-host lifecycle markers missing: russian credits {credits_ru} (expected >=5323 = Sw4004 + Bullet1208 + Anim attach/remove101 + at least one Anim update 10)"
+        );
+        assert_eq!(
+            (credits_ru - 5313) % 10,
+            0,
+            "credits must be 5313 + 10*AnimUpdates (GLOW none, 4 BulletTracker cycles); got {credits_ru}"
+        );
+        let state = super::state_bytes().expect("category scripts state exported");
+        assert!(!state.is_empty(), "auto-host state trailer is present");
     }
 
     /// D19: Hooks 16/17 now carry a world context, so a decision component can

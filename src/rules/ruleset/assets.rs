@@ -16,6 +16,16 @@ impl RuleSet {
     /// Building Foundation already came from the ordered native rules processor;
     /// binding assets cannot execute a ReadINI for a constructor-only type.
     pub fn install_art_data(&mut self, art: crate::rules::art_data::ArtRegistry) {
+        // Round 49: Anim types live in art INI; merge their Scripts= lists into
+        // the kind-1 catalog (hash by section name, matching anim.type_id()).
+        for (section, scripts) in art.anim_scripts() {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for byte in section.as_bytes() {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            self.other_scripts.insert((1u8, hash), scripts.clone());
+        }
         self.art_registry = art;
         self.art_registry
             .apply_anim_type_read_states(&self.anim_type_art_read_states);

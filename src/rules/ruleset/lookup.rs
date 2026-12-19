@@ -1464,7 +1464,38 @@ impl RuleSet {
                 return self.object_scripts.get(handle).map(Vec::as_slice);
             }
         }
-        None
+        // Known object type without Scripts=: Some(empty) lets the SDK detach
+        // previously mounted scripts on conversion to an unscripted type.
+        let known = self.object_list.iter().any(|object| {
+            let mut hash = 14695981039346656037u64;
+            for byte in object.id.as_bytes() {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(1099511628211);
+            }
+            hash == type_name_hash
+        });
+        known.then_some(&[][..])
+    }
+
+    /// Round 49: `Scripts=` list for a non-Techno family by kind
+    /// (1 = Anim, 2 = Projectile/Bullet, 3 = SuperWeapon) and FNV type-name
+    /// hash. Kind 0 resolves through the object/Techno catalog.
+    pub fn scripts_by_kind(&self, kind: u8, type_name_hash: u64) -> Option<&[String]> {
+        match kind {
+            0 => self.type_scripts_by_hash(type_name_hash),
+            _ => self.other_scripts.get(&(kind, type_name_hash)).map(Vec::as_slice),
+        }
+    }
+
+    /// Round 49: whether any type in this catalog kind authors a Scripts= list.
+    pub fn any_scripts_of_kind(&self, kind: u8) -> bool {
+        match kind {
+            0 => !self.object_scripts.is_empty(),
+            _ => self
+                .other_scripts
+                .iter()
+                .any(|((entry_kind, _), scripts)| *entry_kind == kind && !scripts.is_empty()),
+        }
     }
 
     /// Visit AlphaImage names only for typed families whose native

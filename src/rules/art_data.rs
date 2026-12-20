@@ -1890,8 +1890,9 @@ impl ArtRegistry {
                 // raw lookup the `Scripts=` walk above uses; it returns the
                 // entry a native reader selects (for a fresh ART file, the
                 // native CRC choice among exact duplicate keys). Keys stay in
-                // first-insertion order so the first spelling of a key wins
-                // once the RuleSet lowercases keys for case-insensitive reads.
+                // first-insertion order; the extension INI store folds keys
+                // ASCII case-insensitively with the last stored occurrence
+                // winning (Round 58, QA m2), matching the processed RuleSet.
                 let mut raw = Vec::with_capacity(section.entry_count());
                 for key in section.keys() {
                     if let Some(value) = section.peek_value(key) {

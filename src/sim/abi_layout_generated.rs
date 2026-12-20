@@ -12,6 +12,7 @@ type ModifyFn = Option<unsafe extern "C" fn(*mut c_void, u64, i32, i32, i64, i32
 type ScenarioSeedFn = Option<unsafe extern "C" fn(*mut c_void, *mut u64) -> i32>;
 type TypeScriptsFn = Option<unsafe extern "C" fn(*mut c_void, u32, u64, *mut u8, u32) -> i32>;
 type SubjectExistsFn = Option<unsafe extern "C" fn(*mut c_void, u32, u64) -> i32>;
+type IniValueFn = Option<unsafe extern "C" fn(*mut c_void, u32, u64, *const u8, u32, *mut u8, u32) -> i32>;
 
 #[repr(C)]
 struct TechnoReceiveDamagePayload {
@@ -212,6 +213,7 @@ struct OreoHostApi {
     scenario_seed: ScenarioSeedFn,
     type_scripts: TypeScriptsFn,
     subject_exists: SubjectExistsFn,
+    ini_value: IniValueFn,
 }
 
 // ---- Generated compile-time ABI layout assertions ----
@@ -339,7 +341,7 @@ const _: () = {
     assert!(core::mem::offset_of!(OreoStateWriter, ctx) == 0, "ABI offset mismatch for OreoStateWriter.Ctx");
     assert!(core::mem::offset_of!(OreoStateWriter, write) == 8, "ABI offset mismatch for OreoStateWriter.Write");
     assert!(core::mem::offset_of!(OreoStateWriter, max_size) == 16, "ABI offset mismatch for OreoStateWriter.MaxSize");
-    assert!(core::mem::size_of::<OreoHostApi>() == 104, "ABI size mismatch for OreoHostApi");
+    assert!(core::mem::size_of::<OreoHostApi>() == 112, "ABI size mismatch for OreoHostApi");
     assert!(core::mem::offset_of!(OreoHostApi, abi_version) == 0, "ABI offset mismatch for OreoHostApi.AbiVersion");
     assert!(core::mem::offset_of!(OreoHostApi, struct_size) == 4, "ABI offset mismatch for OreoHostApi.StructSize");
     assert!(core::mem::offset_of!(OreoHostApi, capabilities) == 8, "ABI offset mismatch for OreoHostApi.Capabilities");
@@ -354,5 +356,6 @@ const _: () = {
     assert!(core::mem::offset_of!(OreoHostApi, scenario_seed) == 80, "ABI offset mismatch for OreoHostApi.ScenarioSeed");
     assert!(core::mem::offset_of!(OreoHostApi, type_scripts) == 88, "ABI offset mismatch for OreoHostApi.TypeScripts");
     assert!(core::mem::offset_of!(OreoHostApi, subject_exists) == 96, "ABI offset mismatch for OreoHostApi.SubjectExists");
+    assert!(core::mem::offset_of!(OreoHostApi, ini_value) == 104, "ABI offset mismatch for OreoHostApi.IniValue");
 };
 // structs checked: 19

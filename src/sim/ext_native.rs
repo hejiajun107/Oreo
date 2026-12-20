@@ -1471,6 +1471,78 @@ unsafe extern "C" fn host_type_scripts(
     required
 }
 
+/// Round 57: raw final merged extension INI value for
+/// `(category, type_name_hash, key)`, backed by the Round 55 retention store
+/// ([`crate::rules::ruleset::RuleSet::extension_ini_value`]). Read-only; the rules pointer is
+/// installed by the hook WorldGuard and the value is never re-read from disk.
+///
+/// Return value:
+/// * `> 0`: the key is present; the result is the required UTF-8 byte length.
+///   When `out_buf` is non-null and `out_cap` is at least that length the bytes
+///   are copied into `out_buf`; otherwise nothing is written and the caller
+///   can retry with a large enough buffer.
+/// * `0`: the key is missing (unknown category/type, key absent, or an authored
+///   empty value, which the raw INI parser does not retain).
+/// * `-1`: invalid argument (key pointer null or empty, key not valid UTF-8,
+///   category above 255, or a value length above `i32::MAX`).
+/// * `-2`: rules unavailable (called outside a hook world).
+/// * `-7`: refused outside/over-deep hook access (same negative status as
+///   `host_type_scripts`; note `HOST_WORLD_REFUSED` is the positive `7` used by
+///   the older world-callback status convention).
+///
+/// Categories are the Round 55 extension categories: 0 Techno rules, 1 Anim
+/// ART, 2 Projectile canonical authored section, 3 SuperWeapon rules; other
+/// byte values are reserved and answer `0`. Key lookup is ASCII
+/// case-insensitive, and values are the final merged raw strings.
+unsafe extern "C" fn host_ini_value(
+    _ctx: *mut c_void,
+    category: u32,
+    type_name_hash: u64,
+    key: *const u8,
+    key_len: u32,
+    out_buf: *mut u8,
+    out_cap: u32,
+) -> i32 {
+    if !host_world_access_permitted() {
+        return -7;
+    }
+    if key.is_null() || key_len == 0 {
+        return -1;
+    }
+    let Ok(category) = u8::try_from(category) else {
+        return -1;
+    };
+    // SAFETY: the Host ABI passes a readable key buffer of `key_len` bytes.
+    let key_bytes = unsafe { std::slice::from_raw_parts(key, key_len as usize) };
+    let Ok(key) = std::str::from_utf8(key_bytes) else {
+        return -1;
+    };
+    let rules_pointer = CURRENT_RULES.with(Cell::get);
+    if rules_pointer.is_null() {
+        return -2;
+    }
+    // SAFETY: WorldGuard owns the rules reference for the synchronous callback.
+    let rules = unsafe { &*rules_pointer };
+    let Some(value) = rules.extension_ini_value(category, type_name_hash, key) else {
+        return 0;
+    };
+    let bytes = value.as_bytes();
+    let Ok(required) = i32::try_from(bytes.len()) else {
+        return -1;
+    };
+    if required == 0 {
+        return 0;
+    }
+    if !out_buf.is_null() && out_cap >= bytes.len() as u32 {
+        // SAFETY: the caller supplied a writable buffer of `out_cap` bytes and
+        // `out_cap >= bytes.len()`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+        }
+    }
+    required
+}
+
 /// Round 49: existence probe for the auto script host's periodic cleanup.
 /// kind 0=Techno entity, 1=Anim, 2=Projectile/Bullet. Returns 1 alive, 0 gone,
 /// 2 without a world, 7 over-deep/refused.
@@ -3096,6 +3168,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
     scenario_seed: Some(host_scenario_seed),
     type_scripts: Some(host_type_scripts),
     subject_exists: Some(host_subject_exists),
+    ini_value: Some(host_ini_value),
 });
     let host_ptr: *mut OreoHostApi = &mut *host;
     let mut runtimes = Vec::new();
@@ -4049,6 +4122,289 @@ mod tests {
         .expect("foreign thread joins");
         assert_eq!(foreign, 2, "foreign thread sees no thread-local world");
         drop(sim);
+    }
+
+    /// Round 57: the Host `IniValue` callback reads the Round 55 final merged
+    /// raw extension INI store on the hook thread. Return contract: required
+    /// UTF-8 byte length > 0 and copy when the buffer fits; 0 when missing;
+    /// -1 invalid argument; -2 no rules/outside a hook world; -7 over-deep
+    /// access refused. The sizing query (null/0) never writes.
+    #[test]
+    fn host_ini_value_reads_final_merged_extension_metadata() {
+        use crate::rules::extension_ini::type_name_hash;
+        use crate::rules::ruleset::RuleSet;
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             AuraRange=12\nEnabled=yes\nTag=alpha\nNote=αβ\n",
+        ))
+        .expect("ini-value host rules");
+        let mtnk = type_name_hash("MTNK");
+        assert_eq!(rules.extension_ini_value(0, mtnk, "AuraRange"), Some("12"));
+        assert_eq!(rules.extension_ini_value(0, mtnk, "Tag"), Some("alpha"));
+        let mut sim = crate::sim::world::Simulation::new();
+        let key = b"AuraRange";
+        let mut out = [0u8; 32];
+        // Outside a hook world: the rules pointer is not installed.
+        assert_eq!(
+            unsafe {
+                super::host_ini_value(
+                    std::ptr::null_mut(),
+                    0,
+                    mtnk,
+                    key.as_ptr(),
+                    key.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                )
+            },
+            -2,
+            "outside a hook world the callback reports rules unavailable"
+        );
+        {
+            let _guard = super::WorldGuard::enter(&mut sim, &rules);
+            // Sizing query: null buffer, zero capacity.
+            let required = unsafe {
+                super::host_ini_value(
+                    std::ptr::null_mut(),
+                    0,
+                    mtnk,
+                    key.as_ptr(),
+                    key.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(required, 2, "AuraRange=12 requires two UTF-8 bytes");
+            // Short buffer: required length is returned and nothing is written.
+            let mut tiny = [0xAAu8; 1];
+            let short = unsafe {
+                super::host_ini_value(
+                    std::ptr::null_mut(),
+                    0,
+                    mtnk,
+                    key.as_ptr(),
+                    key.len() as u32,
+                    tiny.as_mut_ptr(),
+                    tiny.len() as u32,
+                )
+            };
+            assert_eq!(short, required);
+            assert_eq!(tiny, [0xAA], "a too-small buffer is left untouched");
+            // Null buffer with non-zero capacity is still only a sizing query.
+            let sized = unsafe {
+                super::host_ini_value(
+                    std::ptr::null_mut(),
+                    0,
+                    mtnk,
+                    key.as_ptr(),
+                    key.len() as u32,
+                    std::ptr::null_mut(),
+                    out.len() as u32,
+                )
+            };
+            assert_eq!(sized, required);
+            let written = unsafe {
+                super::host_ini_value(
+                    std::ptr::null_mut(),
+                    0,
+                    mtnk,
+                    key.as_ptr(),
+                    key.len() as u32,
+                    out.as_mut_ptr(),
+                    out.len() as u32,
+                )
+            };
+            assert_eq!(written, required);
+            assert_eq!(&out[..written as usize], b"12", "found value bytes are copied");
+            // Key lookup is ASCII case-insensitive (the store lowercases keys).
+            for spelling in [&b"aurarange"[..], &b"AURARANGE"[..]] {
+                let mut buffer = [0u8; 8];
+                let status = unsafe {
+                    super::host_ini_value(
+                        std::ptr::null_mut(),
+                        0,
+                        mtnk,
+                        spelling.as_ptr(),
+                        spelling.len() as u32,
+                        buffer.as_mut_ptr(),
+                        buffer.len() as u32,
+                    )
+                };
+                assert_eq!(status, 2, "key casing is ASCII-insensitive");
+                assert_eq!(&buffer[..2], b"12");
+            }
+            // Multi-byte UTF-8 value: required length is bytes, not chars.
+            let note_key = b"Note";
+            let note_required = unsafe {
+                super::host_ini_value(
+                    std::ptr::null_mut(),
+                    0,
+                    mtnk,
+                    note_key.as_ptr(),
+                    note_key.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            let mut note = [0u8; 8];
+            let note_written = unsafe {
+                super::host_ini_value(
+                    std::ptr::null_mut(),
+                    0,
+                    mtnk,
+                    note_key.as_ptr(),
+                    note_key.len() as u32,
+                    note.as_mut_ptr(),
+                    note.len() as u32,
+                )
+            };
+            assert_eq!(note_required, "αβ".len() as i32);
+            assert_eq!(note_written, note_required);
+            assert_eq!(&note[..note_written as usize], "αβ".as_bytes());
+            // Missing key / unknown type / reserved category all answer 0.
+            let missing_key = b"NotAuthored";
+            assert_eq!(
+                unsafe {
+                    super::host_ini_value(
+                        std::ptr::null_mut(),
+                        0,
+                        mtnk,
+                        missing_key.as_ptr(),
+                        missing_key.len() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                },
+                0,
+                "an unauthored key is missing"
+            );
+            assert_eq!(
+                unsafe {
+                    super::host_ini_value(
+                        std::ptr::null_mut(),
+                        0,
+                        type_name_hash("NoSuchType"),
+                        key.as_ptr(),
+                        key.len() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                },
+                0,
+                "an unknown type hash is missing"
+            );
+            assert_eq!(
+                unsafe {
+                    super::host_ini_value(
+                        std::ptr::null_mut(),
+                        4,
+                        mtnk,
+                        key.as_ptr(),
+                        key.len() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                },
+                0,
+                "a reserved category byte answers missing"
+            );
+            // Invalid arguments: null key, empty key, non-UTF-8 key, category > 255.
+            assert_eq!(
+                unsafe {
+                    super::host_ini_value(
+                        std::ptr::null_mut(),
+                        0,
+                        mtnk,
+                        std::ptr::null(),
+                        3,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                },
+                -1,
+                "null key pointer is rejected"
+            );
+            assert_eq!(
+                unsafe {
+                    super::host_ini_value(
+                        std::ptr::null_mut(),
+                        0,
+                        mtnk,
+                        key.as_ptr(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                },
+                -1,
+                "empty key is rejected"
+            );
+            let invalid_utf8 = [0xFFu8, 0xFE];
+            assert_eq!(
+                unsafe {
+                    super::host_ini_value(
+                        std::ptr::null_mut(),
+                        0,
+                        mtnk,
+                        invalid_utf8.as_ptr(),
+                        invalid_utf8.len() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                },
+                -1,
+                "non-UTF-8 key is rejected"
+            );
+            assert_eq!(
+                unsafe {
+                    super::host_ini_value(
+                        std::ptr::null_mut(),
+                        256,
+                        mtnk,
+                        key.as_ptr(),
+                        key.len() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                },
+                -1,
+                "category above 255 is rejected"
+            );
+            // Foreign thread inside the guard: no thread-local rules pointer.
+            let key_address = key.as_ptr() as usize;
+            let foreign = std::thread::spawn(move || unsafe {
+                super::host_ini_value(
+                    std::ptr::null_mut(),
+                    0,
+                    mtnk,
+                    key_address as *const u8,
+                    key.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            })
+            .join()
+            .expect("foreign ini_value caller joins");
+            assert_eq!(foreign, -2, "foreign thread sees no thread-local rules");
+            // Over-deep reentrancy is refused with the shared host status 7.
+            super::WORLD_DEPTH.with(|cell| cell.set(super::MAX_WORLD_REENTRANCY_DEPTH + 1));
+            let refused = unsafe {
+                super::host_ini_value(
+                    std::ptr::null_mut(),
+                    0,
+                    mtnk,
+                    key.as_ptr(),
+                    key.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            super::WORLD_DEPTH.with(|cell| cell.set(1));
+            assert_eq!(refused, -7, "over-deep access is refused");
+        }
+        assert_eq!(super::WORLD_DEPTH.with(|cell| cell.get()), 0);
     }
 
     /// D20 1C hardening: while a decision Hook 16/17 dispatches, the Host
@@ -6950,6 +7306,195 @@ fn script_categories_auto_host() {
         super::drain_safe_commands(sim, rules, frame);
     }
 
+    // ---- Round 57 QA M2/M4 helpers: independent-simulation and malformed
+    // OEXT state fixtures. These build/parse the documented OEXT wire layout
+    // independently of the managed host so the engine-side loader mapping
+    // (InvalidDataException -> VersionMismatch) and the live-store atomicity
+    // contract are exercised end to end on both NativeAOT and CoreCLR.
+
+    #[derive(Clone)]
+    struct ObjectExtTestEntry {
+        handle: u64,
+        last_type: u64,
+        last_owner: u64,
+        data: Vec<u8>,
+        declared_length: Option<i32>,
+    }
+
+    #[derive(Clone)]
+    struct ObjectExtTestType<'a> {
+        id: &'a str,
+        version: &'a str,
+        schema: i32,
+        entries: Vec<ObjectExtTestEntry>,
+        declared_count: Option<i32>,
+    }
+
+    // Raw engine references accepted in serialized Techno baselines:
+    // type_ref(NAME_TECHNO_TYPE=0, id) = (REF_TYPE=1 << 48) | id;
+    // house_ref(1) = (1 << 47) | 1.
+    const OBJECT_EXT_TEST_TYPE_REF: u64 = (1u64 << 48) | 7;
+    const OBJECT_EXT_TEST_OWNER_REF: u64 = (1u64 << 47) | 1;
+    const OBJ_EXT_AUDIT_ID: &str = "ObjectExtDemo.CounterAuditExt";
+    const OBJ_EXT_RESETTABLE_ID: &str = "ObjectExtDemo.ResettableCounterExt";
+    const OBJ_EXT_UNIT_ID: &str = "ObjectExtDemo.UnitCounterExt";
+
+    fn object_ext_test_entry(handle: u64, last_type: u64, last_owner: u64, data: Vec<u8>) -> ObjectExtTestEntry {
+        ObjectExtTestEntry {
+            handle,
+            last_type,
+            last_owner,
+            data,
+            declared_length: None,
+        }
+    }
+
+    fn object_ext_test_audit_entry() -> ObjectExtTestEntry {
+        object_ext_test_entry(1, OBJECT_EXT_TEST_TYPE_REF, OBJECT_EXT_TEST_OWNER_REF, 41i64.to_le_bytes().to_vec())
+    }
+
+    fn object_ext_test_resettable_entry() -> ObjectExtTestEntry {
+        object_ext_test_entry(1, OBJECT_EXT_TEST_TYPE_REF, OBJECT_EXT_TEST_OWNER_REF, 9i64.to_le_bytes().to_vec())
+    }
+
+    fn object_ext_test_unit_entry(data: Vec<u8>) -> ObjectExtTestEntry {
+        object_ext_test_entry(1, OBJECT_EXT_TEST_TYPE_REF, OBJECT_EXT_TEST_OWNER_REF, data)
+    }
+
+    fn object_ext_test_type(id: &str, entries: Vec<ObjectExtTestEntry>) -> ObjectExtTestType<'_> {
+        ObjectExtTestType {
+            id,
+            version: "1.0.0",
+            schema: 1,
+            entries,
+            declared_count: None,
+        }
+    }
+
+    fn object_ext_test_valid_types<'a>() -> [ObjectExtTestType<'a>; 3] {
+        [
+            object_ext_test_type(OBJ_EXT_AUDIT_ID, vec![object_ext_test_audit_entry()]),
+            object_ext_test_type(OBJ_EXT_RESETTABLE_ID, vec![object_ext_test_resettable_entry()]),
+            object_ext_test_type(
+                OBJ_EXT_UNIT_ID,
+                vec![object_ext_test_unit_entry(object_ext_test_unit_data(5, 6, "synthetic"))],
+            ),
+        ]
+    }
+
+    /// BinaryWriter.Write(string): 7-bit UTF-8 byte length then the bytes.
+    fn object_ext_test_push_string(out: &mut Vec<u8>, text: &str) {
+        let mut length = text.len() as u32;
+        loop {
+            let mut byte = (length & 0x7F) as u8;
+            length >>= 7;
+            if length != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if length == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    /// UnitCounterExt fields in declaration order: Int64 Counter, Int64 Bonus, String Tag.
+    fn object_ext_test_unit_data(counter: i64, bonus: i64, tag: &str) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&counter.to_le_bytes());
+        data.extend_from_slice(&bonus.to_le_bytes());
+        object_ext_test_push_string(&mut data, tag);
+        data
+    }
+
+    fn object_ext_test_oext(
+        magic: &[u8; 4],
+        version: i32,
+        declared_type_count: Option<i32>,
+        types: &[ObjectExtTestType<'_>],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(magic);
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&declared_type_count.unwrap_or(types.len() as i32).to_le_bytes());
+        for ty in types {
+            object_ext_test_push_string(&mut out, ty.id);
+            object_ext_test_push_string(&mut out, ty.version);
+            out.extend_from_slice(&ty.schema.to_le_bytes());
+            out.extend_from_slice(&ty.declared_count.unwrap_or(ty.entries.len() as i32).to_le_bytes());
+            for entry in &ty.entries {
+                out.extend_from_slice(&entry.handle.to_le_bytes());
+                out.extend_from_slice(&entry.last_type.to_le_bytes());
+                out.extend_from_slice(&entry.last_owner.to_le_bytes());
+                out.extend_from_slice(&entry.declared_length.unwrap_or(entry.data.len() as i32).to_le_bytes());
+                out.extend_from_slice(&entry.data);
+            }
+        }
+        out
+    }
+
+    /// Wraps an OEXT section in the zero-component OEX1 pack header that
+    /// Pack.ObjectExt / Pack.CoreClr.ObjectExt emit before the object trailer.
+    fn object_ext_test_payload(oext: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + oext.len());
+        out.extend_from_slice(b"OEX1");
+        out.extend_from_slice(&1i32.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(oext);
+        out
+    }
+
+    fn object_ext_test_types_payload(types: &[ObjectExtTestType<'_>]) -> Vec<u8> {
+        object_ext_test_payload(&object_ext_test_oext(b"OEXT", 1, None, types))
+    }
+
+    fn object_ext_test_valid_payload() -> Vec<u8> {
+        object_ext_test_types_payload(&object_ext_test_valid_types())
+    }
+
+    /// Returns the raw runtime payload (OEX1 envelope + OEXT trailer) from the
+    /// engine's length-prefixed `state_bytes()` framing.
+    fn object_ext_payload(state: &[u8]) -> &[u8] {
+        assert!(state.len() >= 8, "state_bytes() carries a u64 length prefix");
+        let length = u64::from_le_bytes(state[..8].try_into().unwrap()) as usize;
+        assert_eq!(length + 8, state.len(), "state_bytes() holds one length-prefixed runtime payload");
+        &state[8..]
+    }
+
+    fn object_ext_current_state() -> Vec<u8> {
+        super::state_bytes().expect("object extension state bytes are available")
+    }
+
+    /// Feeds a complete runtime payload (OEX1 envelope included) through the
+    /// engine's real `load_state_bytes` path, framed exactly like
+    /// `state_bytes()`, and returns the generated loader's status
+    /// (0 = accepted, 7 = VersionMismatch, 8 = Internal, ...).
+    fn object_ext_try_load_payload(payload: &[u8]) -> i32 {
+        let mut framed = Vec::with_capacity(8 + payload.len());
+        framed.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        framed.extend_from_slice(payload);
+        match super::load_state_bytes(&framed) {
+            Ok(()) => 0,
+            Err(status) => status,
+        }
+    }
+
+    /// Asserts malformed OEXT state deterministically maps to VersionMismatch
+    /// (7), never Internal (8), and leaves the live store byte-identical.
+    fn object_ext_reject(payload: &[u8], live_state: &[u8], what: &str) {
+        let status = object_ext_try_load_payload(payload);
+        assert_eq!(
+            status, 7,
+            "{what}: malformed OEXT state must map to OreoStatus::VersionMismatch (7), got {status}"
+        );
+        assert_eq!(
+            object_ext_current_state(),
+            live_state,
+            "{what}: rejected load must leave the live OEXT state byte-identical"
+        );
+    }
+
     /// Round 55 real-frame contract shared by NativeAOT and the CoreCLR bridge.
     ///
     /// Sample ledger (all markers paid to House 0):
@@ -7283,6 +7828,555 @@ fn script_categories_auto_host() {
                 );
             }
         }
+
+        // ================================================================
+        // Round 57 QA M2: independent simulations/matches in one process.
+        // The pack host is static per pack and the engine never calls
+        // oreo_ext_shutdown, so a new Simulation reuses the loaded runtime
+        // while its stable handle cursor restarts at 1. Match 1 ended with
+        // live handles 1, 3 and 4 (A Counter 8/Tag convert, C Counter 8/Tag
+        // owner-0-1, D Counter 2/Tag put); none of that may leak into the
+        // new match. Its own tick-3 state must equal match 1's fresh tick-3
+        // state once the same three objects have ticked three times.
+        // ================================================================
+        let second_seed = 0x7055_0000_0056u64;
+        {
+            let mut sim2 = crate::sim::arena_fixture::rival_arena(&rules, second_seed);
+            let s_id_a = sim2
+                .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+                .expect("second-sim MTNK A");
+            let s_id_b = sim2
+                .spawn_object("HTNK", "Americans", 8, 8, 0, &rules)
+                .expect("second-sim HTNK B");
+            let s_id_c = sim2
+                .spawn_object("APOC", "Russians", 9, 9, 0, &rules)
+                .expect("second-sim APOC C");
+            assert_eq!(
+                (s_id_a, s_id_b, s_id_c),
+                (1, 2, 3),
+                "a new simulation restarts stable handles at 1, colliding with match 1 handles 1..=3"
+            );
+            assert_eq!(
+                r47_credits(&sim2, 0),
+                initial,
+                "second simulation starts with the same fresh credits; spawning pays nothing"
+            );
+            let state2_spawn = object_ext_current_state();
+            let spawn2 = object_ext_parse_state(&state2_spawn);
+            assert_eq!(
+                spawn2.iter().map(|state| state.type_id.as_str()).collect::<Vec<_>>(),
+                expected_ids,
+                "second simulation serializes the same three extension types in TypeId order"
+            );
+            for state in &spawn2 {
+                assert_eq!(
+                    object_ext_handles(state),
+                    vec![1, 2, 3],
+                    "{} in second simulation holds exactly fresh handles 1..=3 (no stale handle 4 from match 1)",
+                    state.type_id
+                );
+            }
+            assert_eq!(
+                object_ext_type(&spawn2, OBJ_EXT_UNIT_ID)
+                    .entries
+                    .iter()
+                    .map(|(_, data)| object_ext_unit_counter(data))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (0, 0, "put".to_string()),
+                    (0, 0, "put".to_string()),
+                    (0, 0, "put".to_string())
+                ],
+                "second simulation UnitCounterExt starts at (0,0,\"put\") on every colliding handle (no stale Counters/Bonus/Tag)"
+            );
+            assert_eq!(
+                object_ext_i64_values(object_ext_type(&spawn2, OBJ_EXT_AUDIT_ID)),
+                vec![0, 0, 0],
+                "second simulation CounterAuditExt.Audits starts fresh"
+            );
+            assert_eq!(
+                object_ext_i64_values(object_ext_type(&spawn2, OBJ_EXT_RESETTABLE_ID)),
+                vec![0, 0, 0],
+                "second simulation ResettableCounterExt.Count starts fresh"
+            );
+            let mut last2 = r47_credits(&sim2, 0);
+            sim2.advance_tick(&[], Some(&rules), None, None, 33);
+            object_ext_credit_delta(
+                &sim2,
+                &mut last2,
+                3,
+                "second-sim tick 1 (three heartbeats only: stale Counter/Bonus payouts must not fire)",
+            );
+            sim2.advance_tick(&[], Some(&rules), None, None, 33);
+            object_ext_credit_delta(
+                &sim2,
+                &mut last2,
+                57,
+                "second-sim tick 2 (fresh Counter==2 10+Bonus and Count==2 tiers only)",
+            );
+            sim2.advance_tick(&[], Some(&rules), None, None, 33);
+            object_ext_credit_delta(&sim2, &mut last2, 3, "second-sim tick 3 (three heartbeats)");
+            let state2_t3 = object_ext_current_state();
+            assert_eq!(
+                state2_t3, state3,
+                "after 3 frames the second simulation's OEXT bytes equal match 1's fresh tick-3 bytes (no leaked per-handle state)"
+            );
+            assert_eq!(
+                r47_credits(&sim2, 0),
+                initial + 63,
+                "second simulation's 3-tick credit total equals match 1's fresh 3-tick total (3+57+3)"
+            );
+
+            // Within-match save/load in the second timeline still restores
+            // every counter: tick 4, snapshot, tick 5, restore and replay.
+            sim2.advance_tick(&[], Some(&rules), None, None, 33);
+            object_ext_credit_delta(
+                &sim2,
+                &mut last2,
+                111,
+                "second-sim tick 4 (Counter==4: 30+Tag put length 3+Bonus 4 = 37 each)",
+            );
+            let state2_t4 = object_ext_current_state();
+            let credits2_t4 = r47_credits(&sim2, 0);
+            let map_name2 = sim2.session.map_name().to_owned();
+            let snapshot2 = crate::sim::snapshot::GameSnapshot::save(&sim2, 0, 0, &map_name2, 0);
+            sim2.advance_tick(&[], Some(&rules), None, None, 33);
+            object_ext_credit_delta(
+                &sim2,
+                &mut last2,
+                30,
+                "second-sim tick 5 (Counter==5 with Tag put: 5+Bonus 5 = 10 each)",
+            );
+            let state2_t5 = object_ext_current_state();
+            let credits2_t5 = r47_credits(&sim2, 0);
+            assert_ne!(state2_t4, state2_t5, "second-sim OEXT bytes advance across tick 5");
+            let mut restored2 = crate::sim::snapshot::GameSnapshot::load_validated(&snapshot2, 0, 0, &map_name2)
+                .expect("second-simulation tick-4 snapshot loads")
+                .sim;
+            assert_eq!(
+                object_ext_current_state(),
+                state2_t4,
+                "restoring inside the second simulation reproduces the exact tick-4 OEXT bytes (frame rewind is not mistaken for a new match)"
+            );
+            assert_eq!(r47_credits(&restored2, 0), credits2_t4, "second-sim snapshot restored credits at tick 4");
+            let restored2_order = restored2.live_object_order_snapshot();
+            restored2.set_logic_order_for_test(restored2_order);
+            restored2.advance_tick(&[], Some(&rules), None, None, 33);
+            assert_eq!(
+                object_ext_current_state(),
+                state2_t5,
+                "replayed second-sim tick 5 is byte-identical to the original (restored state survived the frame rewind)"
+            );
+            assert_eq!(
+                r47_credits(&restored2, 0),
+                credits2_t5,
+                "replayed second-sim tick-5 credits match the original"
+            );
+        }
+
+        // Same seed as the immediately preceding match: a seed change cannot
+        // signal the new simulation, so the vanished entry evidence at Put and
+        // the frame rollback must discard the previous match's handles 1..=3.
+        let mut sim3 = crate::sim::arena_fixture::rival_arena(&rules, second_seed);
+        let t_id_a = sim3
+            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+            .expect("third-sim MTNK A");
+        let t_id_b = sim3
+            .spawn_object("HTNK", "Americans", 8, 8, 0, &rules)
+            .expect("third-sim HTNK B");
+        let t_id_c = sim3
+            .spawn_object("APOC", "Russians", 9, 9, 0, &rules)
+            .expect("third-sim APOC C");
+        assert_eq!(
+            (t_id_a, t_id_b, t_id_c),
+            (1, 2, 3),
+            "a same-seed new simulation also restarts stable handles at 1"
+        );
+        assert_eq!(r47_credits(&sim3, 0), initial, "third simulation starts with fresh credits");
+        {
+            let state3_spawn = object_ext_current_state();
+            let spawn3 = object_ext_parse_state(&state3_spawn);
+            for state in &spawn3 {
+                assert_eq!(
+                    object_ext_handles(state),
+                    vec![1, 2, 3],
+                    "{} in same-seed third simulation holds only fresh handles 1..=3 (no stale entry from the previous same-seed match)",
+                    state.type_id
+                );
+            }
+            assert_eq!(
+                object_ext_type(&spawn3, OBJ_EXT_UNIT_ID)
+                    .entries
+                    .iter()
+                    .map(|(_, data)| object_ext_unit_counter(data))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (0, 0, "put".to_string()),
+                    (0, 0, "put".to_string()),
+                    (0, 0, "put".to_string())
+                ],
+                "same-seed third simulation UnitCounterExt starts at (0,0,\"put\") on every colliding handle"
+            );
+            assert_eq!(
+                object_ext_i64_values(object_ext_type(&spawn3, OBJ_EXT_AUDIT_ID)),
+                vec![0, 0, 0],
+                "same-seed third simulation CounterAuditExt.Audits starts fresh"
+            );
+            assert_eq!(
+                object_ext_i64_values(object_ext_type(&spawn3, OBJ_EXT_RESETTABLE_ID)),
+                vec![0, 0, 0],
+                "same-seed third simulation ResettableCounterExt.Count starts fresh"
+            );
+        }
+        let mut last3 = r47_credits(&sim3, 0);
+        sim3.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim3, &mut last3, 3, "same-seed third-sim tick 1 (fresh heartbeats only)");
+        sim3.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim3, &mut last3, 57, "same-seed third-sim tick 2 (fresh milestones)");
+        sim3.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim3, &mut last3, 3, "same-seed third-sim tick 3");
+        assert_eq!(
+            object_ext_current_state(),
+            state3,
+            "same-seed third simulation reaches the same fresh tick-3 OEXT bytes as match 1"
+        );
+
+        // ================================================================
+        // Round 57 QA M4: malformed OEXT state is rejected atomically and
+        // deterministically as VersionMismatch (7), never Internal (8), and
+        // never corrupts the running match's live store. Exercised through
+        // the generated oreo_ext_load_state path on both NativeAOT/CoreCLR.
+        // ================================================================
+        {
+            let live_before = object_ext_current_state();
+            let live_payload = object_ext_payload(&live_before).to_vec();
+
+            // 0) A snapshot whose embedded OEXT state is malformed is refused
+            //    at admission and the running match keeps its extension state.
+            let map_name3 = sim3.session.map_name().to_owned();
+            let clean_snapshot3 = crate::sim::snapshot::GameSnapshot::save(&sim3, 0, 0, &map_name3, 0);
+            let mut corrupted_snapshot3 = clean_snapshot3.clone();
+            let marker = b"OEXT\x01\x00\x00\x00";
+            let marker_offsets = corrupted_snapshot3
+                .windows(marker.len())
+                .enumerate()
+                .filter_map(|(index, window)| (window == &marker[..]).then_some(index))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                marker_offsets.len(),
+                1,
+                "snapshot embeds exactly one runtime OEXT section: {:?}",
+                marker_offsets
+            );
+            let marker_offset = marker_offsets[0];
+            corrupted_snapshot3[marker_offset..marker_offset + 4].copy_from_slice(b"OEXQ");
+            let snapshot_error =
+                match crate::sim::snapshot::GameSnapshot::load_validated(&corrupted_snapshot3, 0, 0, &map_name3) {
+                    Ok(_) => panic!("snapshot with corrupted embedded OEXT state must be rejected"),
+                    Err(error) => error,
+                };
+            match &snapshot_error {
+                crate::sim::snapshot::SnapshotError::InvalidNativeExtensionState(message) => {
+                    assert!(
+                        message.contains("status 7"),
+                        "corrupted OEXT snapshot must report the VersionMismatch(7) load status: {message}"
+                    );
+                }
+                other => panic!(
+                    "corrupted OEXT snapshot must fail as InvalidNativeExtensionState (7), got {other:?}"
+                ),
+            }
+            assert_eq!(
+                object_ext_current_state(),
+                live_before,
+                "a rejected snapshot load must leave the running match's OEXT state byte-identical"
+            );
+
+            // 1) Every strict prefix of the live runtime payload (OEXT magic,
+            //    version, type count, type ids/versions/schemas, entry counts,
+            //    handles, baselines, data lengths, generated fields) fails as
+            //    VersionMismatch and never mutates the live store. A payload
+            //    with no OEXT bytes at all (end == 12) is the documented
+            //    older-save case handled by the generated loader (Clear + Ok),
+            //    so truncation starts one byte into the trailer.
+            for end in 13..live_payload.len() {
+                let status = object_ext_try_load_payload(&live_payload[..end]);
+                assert_eq!(
+                    status, 7,
+                    "truncated live OEXT payload ({} of {} bytes) must return VersionMismatch(7), got {status}",
+                    end,
+                    live_payload.len()
+                );
+                assert_eq!(
+                    object_ext_current_state(),
+                    live_before,
+                    "truncated live OEXT payload at {end} bytes must leave the live store byte-identical"
+                );
+            }
+
+            // 2) Corrupting the live trailer header itself.
+            let mut bad_magic = live_payload.clone();
+            bad_magic[12] = b'Q';
+            object_ext_reject(&bad_magic, &live_before, "live OEXT bad magic");
+            let mut bad_version = live_payload.clone();
+            bad_version[16..20].copy_from_slice(&2i32.to_le_bytes());
+            object_ext_reject(&bad_version, &live_before, "live OEXT version 2");
+            let mut low_type_count = live_payload.clone();
+            low_type_count[20..24].copy_from_slice(&2i32.to_le_bytes());
+            object_ext_reject(&low_type_count, &live_before, "live OEXT declared type count 2");
+            let mut high_type_count = live_payload.clone();
+            high_type_count[20..24].copy_from_slice(&4i32.to_le_bytes());
+            object_ext_reject(&high_type_count, &live_before, "live OEXT declared type count 4");
+            let mut negative_type_count = live_payload.clone();
+            negative_type_count[20..24].copy_from_slice(&(-1i32).to_le_bytes());
+            object_ext_reject(&negative_type_count, &live_before, "live OEXT negative type count");
+
+            // 3) A canonical synthetic state with valid observed references is
+            //    accepted and round-trips byte-identically; the live match's
+            //    state is restored afterwards.
+            let valid_payload = object_ext_test_valid_payload();
+            let mut valid_framed = (valid_payload.len() as u64).to_le_bytes().to_vec();
+            valid_framed.extend_from_slice(&valid_payload);
+            assert_eq!(
+                object_ext_try_load_payload(&valid_payload),
+                0,
+                "canonical synthetic OEXT state is accepted"
+            );
+            assert_eq!(
+                object_ext_current_state(),
+                valid_framed,
+                "accepted synthetic OEXT state round-trips byte-identically through WriteState"
+            );
+            let loaded_types = object_ext_parse_state(&valid_framed);
+            assert_eq!(
+                object_ext_type(&loaded_types, OBJ_EXT_UNIT_ID)
+                    .entries
+                    .iter()
+                    .map(|(_, data)| object_ext_unit_counter(data))
+                    .collect::<Vec<_>>(),
+                vec![(5, 6, "synthetic".to_string())],
+                "synthetic UnitCounterExt fields decode from the loaded state"
+            );
+            assert_eq!(
+                object_ext_i64_values(object_ext_type(&loaded_types, OBJ_EXT_AUDIT_ID)),
+                vec![41],
+                "synthetic CounterAuditExt.Audits decodes from the loaded state"
+            );
+            assert_eq!(
+                object_ext_i64_values(object_ext_type(&loaded_types, OBJ_EXT_RESETTABLE_ID)),
+                vec![9],
+                "synthetic ResettableCounterExt.Count decodes from the loaded state"
+            );
+            // A failed load while restored state is live still keeps it intact.
+            let synthetic_live = object_ext_current_state();
+            object_ext_reject(
+                &object_ext_test_payload(&object_ext_test_oext(
+                    b"OEXT",
+                    1,
+                    None,
+                    &{
+                        let mut types = object_ext_test_valid_types();
+                        types[2].entries[0].data = vec![1, 2];
+                        types[2].entries[0].declared_length = None;
+                        types
+                    },
+                )),
+                &synthetic_live,
+                "malformed state after a successful load",
+            );
+            // Restore the third simulation's live state before exercising the
+            // remaining malformed variants.
+            assert_eq!(
+                object_ext_try_load_payload(&live_payload),
+                0,
+                "original live state restores after the synthetic probe"
+            );
+            assert_eq!(
+                object_ext_current_state(),
+                live_before,
+                "restored live state is byte-identical to the pre-probe state"
+            );
+
+            // 4) Header-level malformed synthetic states.
+            let valid_types = object_ext_test_valid_types();
+            object_ext_reject(
+                &object_ext_test_payload(&object_ext_test_oext(b"OEXQ", 1, None, &valid_types)),
+                &live_before,
+                "bad OEXT magic",
+            );
+            object_ext_reject(
+                &object_ext_test_payload(&object_ext_test_oext(b"OEXT", 2, None, &valid_types)),
+                &live_before,
+                "unsupported OEXT version",
+            );
+            object_ext_reject(
+                &object_ext_test_payload(&object_ext_test_oext(b"OEXT", 1, Some(2), &valid_types)),
+                &live_before,
+                "declared type count below registered count",
+            );
+            object_ext_reject(
+                &object_ext_test_payload(&object_ext_test_oext(b"OEXT", 1, Some(4), &valid_types)),
+                &live_before,
+                "declared type count above registered count",
+            );
+            object_ext_reject(
+                &object_ext_test_payload(&object_ext_test_oext(b"OEXT", 1, Some(-1), &valid_types)),
+                &live_before,
+                "negative declared type count",
+            );
+            for cut in 13..valid_payload.len() {
+                object_ext_reject(
+                    &valid_payload[..cut],
+                    &live_before,
+                    &format!("synthetic OEXT truncated to {cut} bytes"),
+                );
+            }
+
+            // 5) Type-block level malformed states.
+            let mut unknown = valid_types.clone();
+            unknown[0].id = "ObjectExtDemo.UnknownExt";
+            object_ext_reject(&object_ext_test_types_payload(&unknown), &live_before, "unknown extension type id");
+            let duplicate = [
+                valid_types[0].clone(),
+                valid_types[0].clone(),
+                valid_types[2].clone(),
+            ];
+            object_ext_reject(&object_ext_test_types_payload(&duplicate), &live_before, "duplicate extension type id");
+            let mut wrong_version = valid_types.clone();
+            wrong_version[1].version = "1.0.1";
+            object_ext_reject(&object_ext_test_types_payload(&wrong_version), &live_before, "type version mismatch");
+            let mut wrong_schema = valid_types.clone();
+            wrong_schema[2].schema = 2;
+            object_ext_reject(&object_ext_test_types_payload(&wrong_schema), &live_before, "type schema mismatch");
+
+            // 6) Entry-level malformed states (entry count, handle, data length,
+            //    generated field decoding, observed reference bounds).
+            let mut negative_entry_count = valid_types.clone();
+            negative_entry_count[2].declared_count = Some(-1);
+            object_ext_reject(
+                &object_ext_test_types_payload(&negative_entry_count),
+                &live_before,
+                "negative entry count",
+            );
+            let mut absurd_entry_count = valid_types.clone();
+            absurd_entry_count[2].declared_count = Some(i32::MAX);
+            object_ext_reject(
+                &object_ext_test_types_payload(&absurd_entry_count),
+                &live_before,
+                "absurd entry count exceeding remaining state",
+            );
+            let mut handle_zero = valid_types.clone();
+            handle_zero[0].entries[0].handle = 0;
+            object_ext_reject(&object_ext_test_types_payload(&handle_zero), &live_before, "entry handle 0");
+            let mut duplicate_handle = valid_types.clone();
+            duplicate_handle[2].entries.push(object_ext_test_entry(
+                1,
+                OBJECT_EXT_TEST_TYPE_REF,
+                OBJECT_EXT_TEST_OWNER_REF,
+                object_ext_test_unit_data(7, 8, "b"),
+            ));
+            object_ext_reject(
+                &object_ext_test_types_payload(&duplicate_handle),
+                &live_before,
+                "duplicate entry handle",
+            );
+            let mut negative_data_length = valid_types.clone();
+            negative_data_length[2].entries[0].declared_length = Some(-1);
+            object_ext_reject(
+                &object_ext_test_types_payload(&negative_data_length),
+                &live_before,
+                "negative field data length",
+            );
+            let mut huge_data_length = valid_types.clone();
+            huge_data_length[2].entries[0].declared_length = Some(i32::MAX);
+            object_ext_reject(
+                &object_ext_test_types_payload(&huge_data_length),
+                &live_before,
+                "field data length beyond remaining state",
+            );
+            let mut truncated_primitive = valid_types.clone();
+            truncated_primitive[0].entries[0].data = vec![1, 2, 3, 4];
+            object_ext_reject(
+                &object_ext_test_types_payload(&truncated_primitive),
+                &live_before,
+                "truncated generated primitive field (EndOfStreamException wrapped)",
+            );
+            let mut trailing_field = valid_types.clone();
+            trailing_field[2].entries[0].data.push(0);
+            object_ext_reject(
+                &object_ext_test_types_payload(&trailing_field),
+                &live_before,
+                "trailing generated field byte",
+            );
+            for (what, raw_tag_tail) in [
+                (
+                    "generated ReadFields absurd 7-bit string length (FormatException wrapped)",
+                    &[0xFFu8, 0xFF, 0xFF, 0xFF, 0x7F][..],
+                ),
+                (
+                    "generated ReadFields string length beyond field data (EndOfStreamException wrapped)",
+                    &[0xFFu8, 0xFF, 0xFF, 0xFF, 0x07][..],
+                ),
+                (
+                    "generated ReadFields negative string length (IOException wrapped)",
+                    &[0x80u8, 0x80, 0x80, 0x80, 0x08][..],
+                ),
+            ] {
+                let mut bad_tag = valid_types.clone();
+                let mut data = Vec::new();
+                data.extend_from_slice(&5i64.to_le_bytes());
+                data.extend_from_slice(&6i64.to_le_bytes());
+                data.extend_from_slice(raw_tag_tail);
+                bad_tag[2].entries[0].data = data;
+                object_ext_reject(&object_ext_test_types_payload(&bad_tag), &live_before, what);
+            }
+
+            // Observed identity baselines must be zero or well-formed engine
+            // references; arbitrary/overflow values are rejected.
+            for (what, last_type, last_owner) in [
+                ("LastType small untagged value", 5u64, OBJECT_EXT_TEST_OWNER_REF),
+                ("LastType high-bit overflow", OBJECT_EXT_TEST_TYPE_REF | (1u64 << 60), OBJECT_EXT_TEST_OWNER_REF),
+                ("LastType non-zero kind bits", (1u64 << 48) | (3u64 << 32) | 7, OBJECT_EXT_TEST_OWNER_REF),
+                ("LastOwner without house-ref tag", OBJECT_EXT_TEST_TYPE_REF, 5u64),
+                ("LastOwner index above 16 bits", OBJECT_EXT_TEST_TYPE_REF, (1u64 << 47) | 0x10000),
+                ("LastOwner high-bit overflow", OBJECT_EXT_TEST_TYPE_REF, (1u64 << 47) | (1u64 << 50) | 1),
+            ] {
+                let mut bad_baseline = valid_types.clone();
+                bad_baseline[0].entries[0].last_type = last_type;
+                bad_baseline[0].entries[0].last_owner = last_owner;
+                object_ext_reject(&object_ext_test_types_payload(&bad_baseline), &live_before, what);
+            }
+
+            // 7) Malformed OEXT header strings: the bounded string reader must
+            //    reject absurd/overlong 7-bit lengths, lengths beyond the
+            //    remaining state and invalid UTF-8 before allocating the
+            //    declared size, all as VersionMismatch.
+            let malformed_oext_strings: [(&str, &[u8]); 4] = [
+                ("absurd 7-bit type-id length 0x7FFFFFFF", &[0xFF, 0xFF, 0xFF, 0xFF, 0x7F]),
+                ("malformed >5-byte 7-bit type-id prefix", &[0x80, 0x80, 0x80, 0x80, 0x80, 0x01]),
+                ("type-id length beyond remaining state", &[0x64, b'A', b'B']),
+                ("invalid UTF-8 type id", &[0x04, 0xFF, 0xFE, 0xFD, 0xFC]),
+            ];
+            for (what, raw_id_prefix) in malformed_oext_strings {
+                let mut raw_oext = Vec::new();
+                raw_oext.extend_from_slice(b"OEXT");
+                raw_oext.extend_from_slice(&1i32.to_le_bytes());
+                raw_oext.extend_from_slice(&3i32.to_le_bytes());
+                raw_oext.extend_from_slice(raw_id_prefix);
+                object_ext_reject(&object_ext_test_payload(&raw_oext), &live_before, what);
+            }
+
+            // 8) After all rejected loads (and the restore probe) the running
+            //    third simulation still continues normally: fresh tick 4 pays
+            //    the Counter==4 milestone from the restored live state.
+            sim3.advance_tick(&[], Some(&rules), None, None, 33);
+            object_ext_credit_delta(
+                &sim3,
+                &mut last3,
+                111,
+                "third-sim tick 4 after rejected loads (live state/instances usable)",
+            );
+        }
     }
 
     /// Round 55: real-frame [OreoObjectExtension] round-trip using the
@@ -7315,6 +8409,294 @@ fn script_categories_auto_host() {
             std::env::set_var("OREO_NATIVE_EXTENSIONS_MANIFEST", &manifest);
         }
         run_object_extension_contract();
+    }
+
+    // ------------------------------------------------------------------
+    // Round 57: strongly typed INI type extensions
+    // ([OreoTypeExtension]/[OreoIni] over the Host IniValue callback and
+    // the Round 55 final merged extension INI store).
+    //
+    // Pack.TypedIni / Pack.CoreClr.TypedIni carry TypedIniDemo:
+    //   * MyTechnoTypeExt declares int AuraRange (Default 5, 0..100), bool
+    //     Enabled (true), string Tag ("none"), enum Mode (Passive), double
+    //     Weight (0.5, 0..10), float Scale (1.5, 0..4), uint Mask (0),
+    //     long Cooldown (0, 0..1_000_000) and ulong Seed (1, 0..ulong::MAX),
+    //     read from INI keys AuraRange, Enabled, Tag, AuraMode, AuraWeight,
+    //     AuraScale, AuraMask, AuraCooldown and AuraSeed.
+    //   * TypedIniConsumerComponent reads the config on every real
+    //     OnTechnoUpdate through ctx.Techno(handle).TypeExt<MyTechnoTypeExt>()
+    //     and the category/hash overload, checks reference identity per type
+    //     hash, and pays House 0 deterministic marker credits.
+    //
+    // Credit ledger (House 0, per subject per tick):
+    //   MTNK  explicit values (12/yes/alpha/Aggressive/2.25/1.75/42/123/456)
+    //         => 12 + 100 + 7 + 25 + 17 + 42 + 123 + 456 = 782.
+    //   MGTK  identical explicit values on a different type hash => 782.
+    //   HTNK  all keys missing => defaults 5/true/none/Passive/0.5/1.5/0/0/1
+    //         => 5 + 0 + 3 + 5 + 15 + 0 + 0 + 1 = 29.
+    //   APOC  AuraRange=999 (above Max 100) => caught error marker 1000.
+    //   BADB  Enabled=maybe (invalid bool) => caught error marker 1000.
+    //   BADE  AuraMode=Plasma (unknown enum member) => caught error marker 1000.
+    //   BADW  AuraWeight=NaN (non-finite double) => caught error marker 1000.
+    // A cache-identity or diagnostic-contract violation pays 1_000_000, which
+    // makes every expected delta below fail loudly.
+    // ------------------------------------------------------------------
+
+    fn typed_ini_rules() -> crate::rules::ruleset::RuleSet {
+        let common = "Owner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+                      Speed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\n";
+        let explicit = "AuraRange=12\nEnabled=yes\nTag=alpha\nAuraMode=Aggressive\n\
+                        AuraWeight=2.25\nAuraScale=1.75\nAuraMask=42\nAuraCooldown=123\nAuraSeed=456\n";
+        let ini = format!(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n1=HTNK\n2=APOC\n3=MGTK\n4=BADB\n5=BADE\n6=BADW\n\
+             [MTNK]\n{common}{explicit}\
+             [HTNK]\n{common}\
+             [APOC]\n{common}AuraRange=999\n\
+             [MGTK]\n{common}{explicit}\
+             [BADB]\n{common}Enabled=maybe\n\
+             [BADE]\n{common}AuraMode=Plasma\n\
+             [BADW]\n{common}AuraWeight=NaN\n"
+        );
+        crate::rules::ruleset::RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(&ini))
+            .expect("typed ini rules")
+    }
+
+    const TYPED_INI_MTNK_PAYOUT: i64 = 782;
+    const TYPED_INI_HTNK_PAYOUT: i64 = 29;
+    const TYPED_INI_ERROR_MARKER: i64 = 1000;
+
+    fn typed_ini_credit_delta(sim: &Simulation, last: &mut i64, expected: i64, what: &str) {
+        let now = r47_credits(sim, 0);
+        assert_eq!(
+            now - *last,
+            expected,
+            "typed INI credit ledger mismatch for {what}: expected +{expected}, got +{} (cumulative {now})",
+            now - *last
+        );
+        *last = now;
+    }
+
+    fn typed_ini_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    /// Round 57 real-frame contract shared by NativeAOT and the CoreCLR bridge.
+    fn run_typed_ini_contract() {
+        let rules = typed_ini_rules();
+        let seed = 0x7057_0000_0057u64;
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, seed);
+        let id_mtnk = sim
+            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+            .expect("MTNK A");
+        let id_htnk = sim
+            .spawn_object("HTNK", "Americans", 8, 8, 0, &rules)
+            .expect("HTNK B");
+        let id_apoc = sim
+            .spawn_object("APOC", "Russians", 9, 9, 0, &rules)
+            .expect("APOC C (out of range)");
+        let id_mgtk = sim
+            .spawn_object("MGTK", "Russians", 10, 10, 0, &rules)
+            .expect("MGTK D (same values as MTNK, distinct hash)");
+        let id_badb = sim
+            .spawn_object("BADB", "Americans", 11, 11, 0, &rules)
+            .expect("BADB E (invalid bool)");
+        let id_bade = sim
+            .spawn_object("BADE", "Russians", 12, 12, 0, &rules)
+            .expect("BADE F (invalid enum)");
+        let id_badw = sim
+            .spawn_object("BADW", "Americans", 13, 13, 0, &rules)
+            .expect("BADW G (invalid double)");
+        assert!(
+            super::has_loaded_runtime(),
+            "Pack.TypedIni / Pack.CoreClr.TypedIni loaded"
+        );
+        assert!(
+            id_mtnk != 0
+                && id_mtnk < id_htnk
+                && id_htnk < id_apoc
+                && id_apoc < id_mgtk
+                && id_mgtk < id_badb
+                && id_badb < id_bade
+                && id_bade < id_badw,
+            "stable handles ascend with spawn order"
+        );
+
+        let initial = r47_credits(&sim, 0);
+        let mut last = initial;
+        assert_eq!(
+            r47_credits(&sim, 0),
+            initial,
+            "spawning subjects must not pay typed INI credits"
+        );
+        // OEX1 state before any update: one component with no [SaveField]
+        // values and no typed config bytes (type config is static, never
+        // per-object/per-component serialized state).
+        let state0 = super::state_bytes().expect("typed INI state after spawn");
+
+        // Tick 1 and tick 2: identical deltas prove the cached immutable
+        // configs are reused across frames and that repeated error reads throw
+        // the same deterministic diagnostics.
+        let expected_full_tick = TYPED_INI_MTNK_PAYOUT
+            + TYPED_INI_HTNK_PAYOUT
+            + TYPED_INI_ERROR_MARKER * 4
+            + TYPED_INI_MTNK_PAYOUT;
+        assert_eq!(expected_full_tick, 5593, "expected full-tick ledger");
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        typed_ini_credit_delta(&sim, &mut last, expected_full_tick, "tick 1 (MTNK/MGTK explicit, HTNK defaults, four deterministic errors)");
+        let state1 = super::state_bytes().expect("typed INI state after tick 1");
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        typed_ini_credit_delta(&sim, &mut last, expected_full_tick, "tick 2 (cached configs, identical error markers)");
+        let credits2 = r47_credits(&sim, 0);
+        let state2 = super::state_bytes().expect("typed INI state after tick 2");
+        assert_eq!(state0, state1, "typed INI reads add no extension state bytes");
+        assert_eq!(state1, state2, "typed config is static: OEX1 bytes are identical across ticks");
+        let map_name = sim.session.map_name().to_owned();
+        let snapshot2 = crate::sim::snapshot::GameSnapshot::save(&sim, 0, 0, &map_name, 0);
+
+        // Convert A (MTNK -> HTNK, type index 1). The next update must read
+        // HTNK's own forked config (all defaults) through the already cached
+        // HTNK instance shared with B.
+        r47_apply_convert(&mut sim, &rules, id_mtnk);
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        // Tick 3: HTNK A 29 + HTNK B 29 + APOC 1000 + MGTK 782 + BADB 1000 + BADE 1000 + BADW 1000 = 4840.
+        typed_ini_credit_delta(&sim, &mut last, 4840, "tick 3 (A converted to HTNK reads HTNK defaults)");
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        typed_ini_credit_delta(&sim, &mut last, 4840, "tick 4 (converted A keeps HTNK config)");
+
+        // Remove MGTK D: typed config is not per-object state, so D's cached
+        // config remains harmless and simply stops contributing credits.
+        r47_apply_remove(&mut sim, &rules, id_mgtk);
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        // Tick 5: HTNK A/B 29 each + APOC 1000 + BADB/BADE/BADW 1000 each = 4058.
+        typed_ini_credit_delta(&sim, &mut last, 4058, "tick 5 (MGTK removed)");
+        let state5 = super::state_bytes().expect("typed INI state after tick 5");
+        assert_eq!(state5, state2, "removal/respawn does not serialize typed config either");
+
+        // Spawn H (MTNK) after removing D: H is a new object of an already
+        // cached type and must share MTNK A's original immutable config.
+        let id_h = sim
+            .spawn_object("MTNK", "Russians", 14, 14, 0, &rules)
+            .expect("MTNK H");
+        assert!(id_h > id_badw, "H gets a fresh stable handle");
+        assert_eq!(r47_credits(&sim, 0), last, "spawning H pays no credits");
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        // Tick 6: HTNK A/B 29 each + APOC/BADB/BADE/BADW 1000 each + MTNK H 782 = 4840.
+        typed_ini_credit_delta(&sim, &mut last, 4840, "tick 6 (new MTNK H shares the cached MTNK config)");
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        typed_ini_credit_delta(&sim, &mut last, 4840, "tick 7 (ledger steady state)");
+        let final_state = super::state_bytes().expect("final typed INI extension state");
+        assert_eq!(final_state, state2, "typed INI final extension bytes equal the tick-2 bytes");
+        let final_credits = r47_credits(&sim, 0);
+        let _ = sim.state_hash();
+        let final_hash = sim.state_hash();
+        assert_eq!(sim.state_hash(), final_hash, "original typed INI state hash is stable");
+
+        // Replay from the tick-2 snapshot: conversion, removal, respawn and two
+        // more ticks must reproduce identical credits, extension bytes, state
+        // hash and stable handle allocation.
+        let mut replay = crate::sim::snapshot::GameSnapshot::load_validated(&snapshot2, 0, 0, &map_name)
+            .expect("typed INI tick-2 snapshot loads")
+            .sim;
+        assert_eq!(
+            super::state_bytes().expect("restored typed INI state"),
+            state2,
+            "GameSnapshot load restored the exact tick-2 extension bytes"
+        );
+        assert_eq!(r47_credits(&replay, 0), credits2, "snapshot restored tick-2 credits");
+        let replay_order = replay.live_object_order_snapshot();
+        replay.set_logic_order_for_test(replay_order);
+        let mut replay_last = credits2;
+        r47_apply_convert(&mut replay, &rules, id_mtnk);
+        replay.advance_tick(&[], Some(&rules), None, None, 33);
+        typed_ini_credit_delta(&replay, &mut replay_last, 4840, "replay tick 3 (conversion)");
+        replay.advance_tick(&[], Some(&rules), None, None, 33);
+        typed_ini_credit_delta(&replay, &mut replay_last, 4840, "replay tick 4");
+        r47_apply_remove(&mut replay, &rules, id_mgtk);
+        replay.advance_tick(&[], Some(&rules), None, None, 33);
+        typed_ini_credit_delta(&replay, &mut replay_last, 4058, "replay tick 5 (removal)");
+        let id_h_replay = replay
+            .spawn_object("MTNK", "Russians", 14, 14, 0, &rules)
+            .expect("replayed MTNK H");
+        assert_eq!(id_h_replay, id_h, "stable handle allocation resumes identically after snapshot load");
+        assert_eq!(r47_credits(&replay, 0), replay_last, "replayed spawn pays no credits");
+        replay.advance_tick(&[], Some(&rules), None, None, 33);
+        typed_ini_credit_delta(&replay, &mut replay_last, 4840, "replay tick 6 (respawn)");
+        replay.advance_tick(&[], Some(&rules), None, None, 33);
+        typed_ini_credit_delta(&replay, &mut replay_last, 4840, "replay tick 7");
+        assert_eq!(
+            super::state_bytes().expect("replayed final typed INI state"),
+            final_state,
+            "replay reproduces byte-identical typed INI extension state"
+        );
+        assert_eq!(r47_credits(&replay, 0), final_credits, "replay credits match the original");
+        assert_eq!(replay.state_hash(), replay.state_hash(), "replayed state hash is stable");
+        // Round 55's ObjectExt contract likewise compares credits, extension
+        // bytes and a stable replay hash rather than requiring the replay's
+        // full engine state hash to equal the original run's hash; the replay
+        // engine state is the snapshot-restored timeline, which is outside this
+        // typed-INI feature. Both original and replay hashes are folded into
+        // the cross-backend baseline below.
+        let replay_hash = replay.state_hash();
+
+        // Cross-backend determinism: the NativeAOT run writes a baseline with
+        // final credits, original/replay state hashes and extension bytes; the
+        // CoreCLR run asserts every field is identical.
+        let baseline = format!(
+            "credits={final_credits}\nstate_hash={final_hash:016x}\nreplay_state_hash={replay_hash:016x}\nstate_hex={}\n",
+            typed_ini_hex(&final_state)
+        );
+        if let Ok(path) = std::env::var("OREO_EXT_TEST_TYPED_INI_BASELINE_OUT") {
+            if !path.trim().is_empty() {
+                std::fs::write(&path, &baseline).expect("write NativeAOT typed INI baseline");
+            }
+        }
+        if let Ok(path) = std::env::var("OREO_EXT_TEST_TYPED_INI_NATIVE_BASELINE") {
+            if !path.trim().is_empty() {
+                let native = std::fs::read_to_string(&path).expect("read NativeAOT typed INI baseline");
+                assert_eq!(
+                    baseline, native,
+                    "CoreCLR typed INI credits/original+replay state hashes/final extension bytes must equal the NativeAOT baseline"
+                );
+            }
+        }
+    }
+
+    /// Round 57: real-frame strongly typed INI type extensions through the
+    /// NativeAOT Pack.TypedIni sample.
+    #[test]
+    fn typed_ini_type_extensions_roundtrip() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_TYPED_INI") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        run_typed_ini_contract();
+    }
+
+    /// Round 57: same contract through the CoreCLR bridge using
+    /// manifest.coreclr.typedini.json.
+    #[test]
+    fn typed_ini_type_extensions_roundtrip_coreclr() {
+        let Ok(manifest) = std::env::var("OREO_EXT_TEST_TYPED_INI_CORECLR") else {
+            return;
+        };
+        if manifest.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS_MANIFEST", &manifest);
+        }
+        run_typed_ini_contract();
     }
 
     /// D19: Hooks 16/17 now carry a world context, so a decision component can

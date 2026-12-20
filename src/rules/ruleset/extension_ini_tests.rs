@@ -455,8 +455,14 @@ fn extension_metadata_enters_rules_and_save_identity() {
         IniFile::from_str("[MTNK]\nAuraRange=6\n").multiplayer_digest(),
     );
 
-    // ART-authored Anim metadata is not part of the rules source hash, so
-    // simulation_config_hash folds the sorted category-1 entries itself.
+    // ART-authored Anim metadata is NOT folded into simulation_config_hash:
+    // stock ART sections are full of engine raw keys (Image=/Rate=/End=...),
+    // so folding all retained raw entries would change the stock config hash
+    // and reject pre-existing saves/replays with RulesMismatch. Raw ART source
+    // text is already covered by the multiplayer rules digest; the
+    // single-player save/replay identity stays compatible with pre-Round-55
+    // stock data. Custom ART extension keys therefore change the multiplayer
+    // digest (below) but not simulation_config_hash.
     let rules_ini = IniFile::from_str(
         "[Animations]\n0=FIRE\n[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=400\n",
     );
@@ -476,13 +482,12 @@ fn extension_metadata_enters_rules_and_save_identity() {
         changed.source_ini_hash(),
         "ART text is not part of the rules source hash"
     );
-    assert_ne!(
+    assert_eq!(
         base.simulation_config_hash(),
         changed.simulation_config_hash(),
-        "ART Anim extension metadata must change save/replay identity"
+        "ART raw keys must not perturb the stock simulation_config_hash"
     );
-    // Sorted storage makes the fold independent of ART key/section order and
-    // unrelated (non-Anim) ART sections do not change the hash.
+    // Neither key order nor unrelated (non-Anim) ART sections change it.
     let reordered = anim_rules("[FIRE]\nAuraRange=7\nEnd=20\n");
     assert_eq!(
         base.simulation_config_hash(),
@@ -498,7 +503,7 @@ fn extension_metadata_enters_rules_and_save_identity() {
         unused_a.simulation_config_hash(),
         unused_b.simulation_config_hash()
     );
-    // The multiplayer digest already covers the raw ART source.
+    // The raw multiplayer digest covers the ART source and custom keys.
     assert_ne!(
         IniFile::from_str("[FIRE]\nEnd=20\nAuraRange=7\n").multiplayer_digest(),
         IniFile::from_str("[FIRE]\nEnd=20\nAuraRange=8\n").multiplayer_digest(),

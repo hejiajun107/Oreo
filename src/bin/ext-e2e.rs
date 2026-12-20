@@ -17,11 +17,13 @@
 //!   ext-e2e --ra2-dir <...\Oreo\Game\Data> [--map 2peaks.map]
 //!           [--seed 0x5EED0001] [--ticks 20]
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use vera20k_core::assets::asset_manager::{AssetManager, MediaArchiveMode};
 use vera20k_core::headless_scenario::{self, SIM_TICK_MS};
+use vera20k_core::map::entities::EntityCategory;
 use vera20k_core::skirmish_launch::{AiDifficulty, LaunchCountry};
 use vera20k_core::sim::ext_native;
 
@@ -116,6 +118,169 @@ fn house_credits(scenario: &headless_scenario::HeadlessScenario) -> Vec<(String,
     rows
 }
 
+/// Diagnostic read-out (public state only): per-house live SuperWeapon
+/// instances that have been granted, are charging, or are ready.
+fn superweapon_states_json(scenario: &headless_scenario::HeadlessScenario) -> String {
+    let sim = scenario.sim();
+    let frame = i32::try_from(sim.session().binary_frame()).unwrap_or(i32::MAX);
+    let mut rows = Vec::new();
+    for (owner, supers) in sim.super_weapons() {
+        let house = sim.interner().resolve(*owner);
+        for (type_id, instance) in supers {
+            // Inactive constructors hold charge_start=0/charge_duration=0 and
+            // ready_tick=-100; omit those untouched slots from the report.
+            if !instance.is_active()
+                && !instance.is_ready()
+                && instance.charge_start_tick() == 0
+                && instance.charge_duration() == 0
+            {
+                continue;
+            }
+            rows.push(format!(
+                "{{\"house\":\"{}\",\"type\":\"{}\",\"active\":{},\"ready\":{},\"suspended\":{},\"charge_start\":{},\"charge_duration\":{},\"ready_tick\":{},\"remaining\":{}}}",
+                json_escape(house),
+                json_escape(sim.interner().resolve(*type_id)),
+                instance.is_active(),
+                instance.is_ready(),
+                instance.is_suspended(),
+                instance.charge_start_tick(),
+                instance.charge_duration(),
+                instance.ready_tick(),
+                instance.charge_remaining(frame),
+            ));
+        }
+    }
+    format!("[{}]", rows.join(","))
+}
+
+/// Diagnostic read-out (public state only): live structures by owner/type.
+fn structure_counts_json(scenario: &headless_scenario::HeadlessScenario) -> String {
+    let sim = scenario.sim();
+    let mut counts: BTreeMap<(String, String), u32> = BTreeMap::new();
+    for entity in sim.entities().values_sorted() {
+        if !matches!(entity.category(), EntityCategory::Structure) {
+            continue;
+        }
+        let key = (
+            sim.interner().resolve(entity.owner()).to_owned(),
+            sim.interner().resolve(entity.type_ref()).to_owned(),
+        );
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    let rows: Vec<String> = counts
+        .into_iter()
+        .map(|((house, ty), count)| {
+            format!(
+                "\"{}:{}\":{}",
+                json_escape(&house),
+                json_escape(&ty),
+                count
+            )
+        })
+        .collect();
+    format!("{{{}}}", rows.join(","))
+}
+
+#[derive(Clone)]
+struct SuperSnapshot {
+    active: bool,
+    ready: bool,
+    charge_start: i32,
+    ready_tick: i32,
+    charge_duration: i32,
+}
+
+/// Diagnostic read-out (public state only): the active/charging/ready Super
+/// instances snapshot after one tick. `SimFrameOutput` consumes the frame's
+/// sound events inside `advance_frame_for_tooling`, so launches are observed
+/// from the native Super state instead: `SuperClass::Launch` restarts the
+/// recharge timer in the launch tick (`finish_click_fire` sets charge_start
+/// to that frame), which is visible here without touching engine code.
+fn superweapon_snapshot(
+    sim: &vera20k_core::sim::world::Simulation,
+) -> BTreeMap<(String, String), SuperSnapshot> {
+    let mut snapshots = BTreeMap::new();
+    for (owner, supers) in sim.super_weapons() {
+        let house = sim.interner().resolve(*owner).to_owned();
+        for (type_id, instance) in supers {
+            if !instance.is_active() && instance.charge_start_tick() == 0 {
+                continue;
+            }
+            snapshots.insert(
+                (house.clone(), sim.interner().resolve(*type_id).to_owned()),
+                SuperSnapshot {
+                    active: instance.is_active(),
+                    ready: instance.is_ready(),
+                    charge_start: instance.charge_start_tick(),
+                    ready_tick: instance.ready_tick(),
+                    charge_duration: instance.charge_duration(),
+                },
+            );
+        }
+    }
+    snapshots
+}
+
+fn observe_superweapon_transitions(
+    previous: &mut BTreeMap<(String, String), SuperSnapshot>,
+    current: &BTreeMap<(String, String), SuperSnapshot>,
+    tick: u32,
+    counts: &mut BTreeMap<&'static str, u32>,
+    launches: &mut Vec<String>,
+) {
+    for ((house, ty), now) in current {
+        let Some(before) = previous.get(&(house.clone(), ty.clone())) else {
+            if now.active {
+                *counts.entry("Activated").or_insert(0) += 1;
+            }
+            continue;
+        };
+        if !before.active && now.active {
+            *counts.entry("Activated").or_insert(0) += 1;
+        }
+        if !before.ready && now.ready {
+            *counts.entry("BecameReady").or_insert(0) += 1;
+        }
+        if before.ready && !now.ready {
+            *counts.entry("LeftReady").or_insert(0) += 1;
+        }
+        if before.active
+            && now.active
+            && now.charge_start != before.charge_start
+            && now.charge_start != 0
+        {
+            *counts.entry("LaunchObserved").or_insert(0) += 1;
+            launches.push(format!(
+                "{{\"observed_after_tick\":{},\"house\":\"{}\",\"type\":\"{}\",\"was_ready\":{},\"ready_tick\":{},\"previous_charge_start\":{},\"new_charge_start\":{},\"charge_duration\":{}}}",
+                tick,
+                json_escape(house),
+                json_escape(ty),
+                before.ready,
+                now.ready_tick,
+                before.charge_start,
+                now.charge_start,
+                now.charge_duration,
+            ));
+        }
+    }
+    *previous = current.clone();
+}
+
+fn superweapon_probe_json(
+    counts: &BTreeMap<&'static str, u32>,
+    launches: &[String],
+) -> String {
+    let count_rows: Vec<String> = counts
+        .iter()
+        .map(|(name, count)| format!("\"{name}\":{count}"))
+        .collect();
+    format!(
+        "{{\"counts\":{{{}}},\"launches\":[{}]}}",
+        count_rows.join(","),
+        launches.join(",")
+    )
+}
+
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     if let Some(dir) = &args.extract_inis {
@@ -171,13 +336,26 @@ fn run() -> Result<(), String> {
         || ext_native::runtime_binds_auto_hook(10);
     let entities_at_load = scenario.sim().entities().len();
     let credits_at_load = house_credits(&scenario);
+    let structures_at_load = structure_counts_json(&scenario);
+    let supers_at_load = superweapon_states_json(&scenario);
 
     let tick_started = Instant::now();
-    for _ in 0..args.ticks {
+    let mut sw_probe_counts: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut sw_launch_log: Vec<String> = Vec::new();
+    let mut sw_previous = superweapon_snapshot(scenario.sim());
+    for tick_index in 0..args.ticks {
         scenario
             .runtime
             .advance_frame_for_tooling(&[], SIM_TICK_MS)
             .map_err(|error| error.to_string())?;
+        let sw_current = superweapon_snapshot(scenario.sim());
+        observe_superweapon_transitions(
+            &mut sw_previous,
+            &sw_current,
+            tick_index + 1,
+            &mut sw_probe_counts,
+            &mut sw_launch_log,
+        );
     }
     let tick_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
 
@@ -188,6 +366,9 @@ fn run() -> Result<(), String> {
     let entities = sim.entities().len();
     let credits_after = house_credits(&scenario);
     let ext_state = ext_native::state_bytes();
+    let structures_end = structure_counts_json(&scenario);
+    let supers_end = superweapon_states_json(&scenario);
+    let sw_probe = superweapon_probe_json(&sw_probe_counts, &sw_launch_log);
     let (ext_state_len, ext_state_fnv) = match &ext_state {
         Some(bytes) => (bytes.len(), Some(fnv1a64(bytes))),
         None => (0, None),
@@ -214,7 +395,7 @@ fn run() -> Result<(), String> {
         .map(|value| format!("\"{value:016x}\""))
         .unwrap_or_else(|| "null".to_string());
     println!(
-        "{{\"tool\":\"ext-e2e\",\"map\":\"{}\",\"seed\":{},\"ticks\":{},\"tick\":{},\"binary_frame\":{},\"loaded_runtime\":{},\"capabilities\":\"{:016x}\",\"binds_techno_update\":{},\"binds_frame_end\":{},\"binds_anim_update\":{},\"binds_bullet_update\":{},\"entities_at_load\":{},\"entities\":{},\"house_credits\":{{{}}},\"house_credit_deltas\":{{{}}},\"final_hash\":\"{:016x}\",\"ext_state_len\":{},\"ext_state_fnv\":{},\"load_ms\":{:.1},\"tick_ms\":{:.1}}}",
+        "{{\"tool\":\"ext-e2e\",\"map\":\"{}\",\"seed\":{},\"ticks\":{},\"tick\":{},\"binary_frame\":{},\"loaded_runtime\":{},\"capabilities\":\"{:016x}\",\"binds_techno_update\":{},\"binds_frame_end\":{},\"binds_anim_update\":{},\"binds_bullet_update\":{},\"entities_at_load\":{},\"entities\":{},\"house_credits\":{{{}}},\"house_credit_deltas\":{{{}}},\"final_hash\":\"{:016x}\",\"ext_state_len\":{},\"ext_state_fnv\":{},\"load_ms\":{:.1},\"tick_ms\":{:.1},\"structures_at_load\":{},\"structures_end\":{},\"supers_at_load\":{},\"supers_end\":{},\"sw_probe\":{}}}",
         json_escape(&args.map),
         args.seed,
         args.ticks,
@@ -235,6 +416,11 @@ fn run() -> Result<(), String> {
         ext_fnv_json,
         load_ms,
         tick_ms,
+        structures_at_load,
+        structures_end,
+        supers_at_load,
+        supers_end,
+        sw_probe,
     );
     Ok(())
 }

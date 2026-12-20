@@ -109,7 +109,7 @@ fn techno_extension_values_are_retained_generically_for_all_four_registries() {
 }
 
 #[test]
-fn extension_key_lookup_is_ascii_case_insensitive_with_first_spelling_winning() {
+fn extension_key_lookup_is_ascii_case_insensitive_with_last_spelling_winning() {
     let ini = IniFile::from_str(
         "[VehicleTypes]\n\
          0=MTNK\n\
@@ -121,18 +121,303 @@ fn extension_key_lookup_is_ascii_case_insensitive_with_first_spelling_winning() 
     );
     let rules = RuleSet::from_ini(&ini).expect("rules load");
 
-    // The first authored spelling of the case-insensitive key wins for every
-    // spelling of the lookup.
+    // Round 58 (QA m2): the final section keeps both exact-case native keys;
+    // the case-insensitive store folds them onto one lowercase key and keeps
+    // the last stored occurrence (`AURARANGE=9`), for every lookup spelling.
     for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
         assert_eq!(
             value(&rules, TECHNO, "MTNK", key),
-            Some("5"),
+            Some("9"),
             "lookup {key}"
         );
         assert!(rules.has_extension_ini(TECHNO, hash("MTNK"), key));
     }
     assert_eq!(value(&rules, TECHNO, "MTNK", "ENABLED"), Some("yes"));
     assert_eq!(value(&rules, TECHNO, "MTNK", "enabled"), Some("yes"));
+    // Exactly one lowercased entry, with the effective last value.
+    let aurarange: Vec<_> = rules
+        .extension_ini_entries()
+        .filter(|(category, type_hash, key, _)| {
+            *category == TECHNO && *type_hash == hash("MTNK") && *key == "aurarange"
+        })
+        .collect();
+    assert_eq!(aurarange, vec![(TECHNO, hash("MTNK"), "aurarange", "9")]);
+
+    // Reversing the authored order deterministically reverses the winner.
+    let reversed = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=400\nAURARANGE=9\nAuraRange=5\n",
+    ))
+    .expect("rules load");
+    for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
+        assert_eq!(
+            value(&reversed, TECHNO, "MTNK", key),
+            Some("5"),
+            "reversed lookup {key}"
+        );
+    }
+}
+
+#[test]
+fn case_variant_layer_overrides_follow_final_merged_value() {
+    // Round 58 (QA m2): a later rules/mode/map layer spelled with different
+    // casing from the base rules must override for every lookup spelling.
+    let root = IniFile::from_str(
+        "[VehicleTypes]\n\
+         0=MTNK\n\
+         [MTNK]\n\
+         Strength=400\n\
+         AuraRange=5\n\
+         Enabled=yes\n\
+         Tags=base, list\n",
+    );
+    let mut layers = RulesLayerStack::new(root);
+
+    // Base only: the base spelling supplies the value.
+    let base = RuleSet::from_rules_layers(&layers).expect("base rules load");
+    for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
+        assert_eq!(value(&base, TECHNO, "MTNK", key), Some("5"), "base {key}");
+    }
+
+    // Lang layer overrides with lowercase `aurarange`.
+    layers.push(
+        RulesLayerKind::LangRule,
+        IniFile::from_str("[MTNK]\naurarange=7\nFromLang=yes\n"),
+    );
+    let lang = RuleSet::from_rules_layers(&layers).expect("lang-layer rules load");
+    for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
+        assert_eq!(value(&lang, TECHNO, "MTNK", key), Some("7"), "lang {key}");
+    }
+    assert_eq!(value(&lang, TECHNO, "MTNK", "Enabled"), Some("yes"));
+    assert_eq!(value(&lang, TECHNO, "MTNK", "FromLang"), Some("yes"));
+    assert_eq!(value(&lang, TECHNO, "MTNK", "Strength"), Some("400"));
+
+    // Game mode overrides with uppercase `AURARANGE`.
+    layers.push(
+        RulesLayerKind::GameMode,
+        IniFile::from_str("[MTNK]\nAURARANGE=8\nEnabled=no\n"),
+    );
+    let mode = RuleSet::from_rules_layers(&layers).expect("mode-layer rules load");
+    for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
+        assert_eq!(value(&mode, TECHNO, "MTNK", key), Some("8"), "mode {key}");
+    }
+
+    // Scenario/map layer overrides with mixed case `AuRaRaNgE`.
+    layers.push(
+        RulesLayerKind::Scenario,
+        IniFile::from_str("[MTNK]\nAuRaRaNgE=9\nMapOnly=list\n"),
+    );
+    let rules = RuleSet::from_rules_layers(&layers).expect("scenario-layer rules load");
+    for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
+        assert_eq!(value(&rules, TECHNO, "MTNK", key), Some("9"), "map {key}");
+    }
+    assert_eq!(value(&rules, TECHNO, "MTNK", "Enabled"), Some("no"));
+    assert_eq!(value(&rules, TECHNO, "MTNK", "FromLang"), Some("yes"));
+    assert_eq!(value(&rules, TECHNO, "MTNK", "MapOnly"), Some("list"));
+    assert_eq!(value(&rules, TECHNO, "MTNK", "Strength"), Some("400"));
+    assert_eq!(value(&rules, TECHNO, "MTNK", "Tags"), Some("base, list"));
+    // Exactly one final value per lowercased key is retained, carrying the
+    // last layer's value.
+    let aurarange: Vec<_> = rules
+        .extension_ini_entries()
+        .filter(|(category, type_hash, key, _)| {
+            *category == TECHNO && *type_hash == hash("MTNK") && *key == "aurarange"
+        })
+        .collect();
+    assert_eq!(aurarange, vec![(TECHNO, hash("MTNK"), "aurarange", "9")]);
+
+    // A layer that omits the key keeps the earlier layer's value; the final
+    // merged value still follows the last layer that authored it.
+    let mut omitted = RulesLayerStack::new(IniFile::from_str(
+        "[VehicleTypes]\n0=MTNK\n[MTNK]\nAuraRange=5\n",
+    ));
+    omitted.push(
+        RulesLayerKind::LangRule,
+        IniFile::from_str("[MTNK]\naurarange=7\n"),
+    );
+    omitted.push(
+        RulesLayerKind::GameMode,
+        IniFile::from_str("[MTNK]\nUnrelated=no\n"),
+    );
+    let kept = RuleSet::from_rules_layers(&omitted).expect("omitted-key rules load");
+    assert_eq!(value(&kept, TECHNO, "MTNK", "AuraRange"), Some("7"));
+    assert_eq!(value(&kept, TECHNO, "MTNK", "aurarange"), Some("7"));
+    assert_eq!(value(&kept, TECHNO, "MTNK", "Unrelated"), Some("no"));
+}
+
+#[test]
+fn case_variant_overrides_across_inherits_include_and_final_processed_ini() {
+    // $Inherits: a parent-only key is replicated and visible under every
+    // lookup casing.
+    let inherited_only = process_directives(
+        IniFile::from_str(
+            "[VehicleTypes]\n\
+             0=MTNK\n\
+             [MTNK]\n\
+             $Inherits=BaseTank\n\
+             Strength=400\n\
+             [BaseTank]\n\
+             AuraRange=5\n\
+             Enabled=yes\n",
+        ),
+        "rulesmd.ini",
+        |_| Ok(None),
+        DirectiveOptions::default(),
+    )
+    .expect("$Inherits expands");
+    assert!(inherited_only.diagnostics.is_empty());
+    let rules = RuleSet::from_ini(&inherited_only.ini).expect("inherited rules load");
+    for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
+        assert_eq!(
+            value(&rules, TECHNO, "MTNK", key),
+            Some("5"),
+            "inherited-only {key}"
+        );
+    }
+    assert_eq!(value(&rules, TECHNO, "MTNK", "Enabled"), Some("yes"));
+
+    // $Inherits child override using the parent's exact spelling: the parent
+    // copy is suppressed, so the child's value is the only/last occurrence.
+    let child_same_case = process_directives(
+        IniFile::from_str(
+            "[VehicleTypes]\n\
+             0=MTNK\n\
+             [MTNK]\n\
+             $Inherits=BaseTank\n\
+             AuraRange=9\n\
+             [BaseTank]\n\
+             AuraRange=5\n\
+             InheritedOnly=from-parent\n",
+        ),
+        "rulesmd.ini",
+        |_| Ok(None),
+        DirectiveOptions::default(),
+    )
+    .expect("$Inherits expands");
+    assert!(child_same_case.diagnostics.is_empty());
+    let rules = RuleSet::from_ini(&child_same_case.ini).expect("inherited rules load");
+    for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
+        assert_eq!(
+            value(&rules, TECHNO, "MTNK", key),
+            Some("9"),
+            "same-spelling child override {key}"
+        );
+    }
+    assert_eq!(
+        value(&rules, TECHNO, "MTNK", "InheritedOnly"),
+        Some("from-parent")
+    );
+
+    // $Inherits with a case-variant child key: native keys are exact-case, so
+    // the parent's `AuraRange` is still copied and appended after the child's
+    // `aurarange`. Under the Round 58 final-section last-occurrence policy
+    // the appended inherited spelling is the last stored occurrence and
+    // supplies the case-insensitive value; a child that needs to override an
+    // inherited key must spell it as the parent does (asserted above).
+    let child_case_variant = process_directives(
+        IniFile::from_str(
+            "[VehicleTypes]\n\
+             0=MTNK\n\
+             [MTNK]\n\
+             $Inherits=BaseTank\n\
+             Strength=400\n\
+             aurarange=9\n\
+             [BaseTank]\n\
+             AuraRange=5\n",
+        ),
+        "rulesmd.ini",
+        |_| Ok(None),
+        DirectiveOptions::default(),
+    )
+    .expect("$Inherits expands");
+    assert!(child_case_variant.diagnostics.is_empty());
+    let expanded_mtnk = child_case_variant
+        .ini
+        .section("MTNK")
+        .expect("expanded MTNK section exists");
+    let expanded_keys: Vec<&str> = expanded_mtnk.keys().collect();
+    let child_at = expanded_keys
+        .iter()
+        .position(|key| *key == "aurarange")
+        .expect("child-authored casing is stored");
+    let parent_at = expanded_keys
+        .iter()
+        .position(|key| *key == "AuraRange")
+        .expect("parent exact-case key is appended");
+    assert!(
+        child_at < parent_at,
+        "inherited parent keys are appended after child keys: {expanded_keys:?}"
+    );
+    let rules = RuleSet::from_ini(&child_case_variant.ini).expect("inherited rules load");
+    for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
+        assert_eq!(
+            value(&rules, TECHNO, "MTNK", key),
+            Some("5"),
+            "case-variant child vs inherited parent {key}"
+        );
+    }
+
+    // $Include: the included document is read after the root; a differently
+    // cased key in the include is the final value for every lookup casing.
+    let include_root = "[$Include]\n\
+                        0=extra.ini\n\
+                        [VehicleTypes]\n\
+                        0=MTNK\n\
+                        [MTNK]\n\
+                        Strength=400\n\
+                        AuraRange=5\n\
+                        FromRoot=yes\n";
+    let include_file = b"[MTNK]\naurarange=3\nFromInclude=yes\n";
+    let expanded = process_directives(
+        IniFile::from_str(include_root),
+        "rulesmd.ini",
+        |name| Ok((name == "extra.ini").then(|| include_file.to_vec())),
+        DirectiveOptions::default(),
+    )
+    .expect("$Include expands");
+    assert!(expanded.diagnostics.is_empty());
+    let rules = RuleSet::from_ini(&expanded.ini).expect("included rules load");
+    for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
+        assert_eq!(
+            value(&rules, TECHNO, "MTNK", key),
+            Some("3"),
+            "include case-variant override {key}"
+        );
+    }
+    assert_eq!(value(&rules, TECHNO, "MTNK", "FromRoot"), Some("yes"));
+    assert_eq!(value(&rules, TECHNO, "MTNK", "FromInclude"), Some("yes"));
+
+    // ART Anim metadata: raw ART entries are retained in stored key order,
+    // so the later case-variant spelling wins for every lookup casing, and
+    // reversing the authored order reverses the winner.
+    let rules_ini = IniFile::from_str(
+        "[Animations]\n\
+         0=FIRE\n\
+         [VehicleTypes]\n\
+         0=MTNK\n\
+         [MTNK]\n\
+         Strength=400\n",
+    );
+    let art = IniFile::from_str("[FIRE]\nEnd=20\nAuraRange=7\naurarange=9\n");
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art).expect("rules load");
+    rules.install_art_data(ArtRegistry::from_ini(&art));
+    for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
+        assert_eq!(
+            value(&rules, ANIM, "FIRE", key),
+            Some("9"),
+            "ART later casing {key}"
+        );
+    }
+    let art_reversed = IniFile::from_str("[FIRE]\nEnd=20\naurarange=9\nAuraRange=7\n");
+    let mut rules =
+        RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_reversed).expect("rules load");
+    rules.install_art_data(ArtRegistry::from_ini(&art_reversed));
+    for key in ["AuraRange", "aurarange", "AURARANGE", "AuRaRaNgE"] {
+        assert_eq!(
+            value(&rules, ANIM, "FIRE", key),
+            Some("7"),
+            "ART reversed casing {key}"
+        );
+    }
 }
 
 #[test]

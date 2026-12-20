@@ -55,12 +55,31 @@
 //!   (`a, b ,c` keeps its spacing), and empty values are not stored by the
 //!   INI parser, so an authored `Key=` is indistinguishable from a missing
 //!   key (`None`). Every other value is kept verbatim, case included.
-//! * Lookup is ASCII case-insensitive on the key. If one section authors the
-//!   same key in several casings (`AuraRange=` and `AURARANGE=`), the first
-//!   authored spelling in section key order supplies the value for all
-//!   casings. Native INI keys are exact-case, so the rules processor may keep
-//!   both spellings; the single lowercased store entry is what prevents two
-//!   casings from returning different values.
+//! * Lookup is ASCII case-insensitive on the key. The value retained for a
+//!   lowercase key is the value of the **last** exact spelling encountered
+//!   when walking the final section in its stored key order (Round 58, QA
+//!   m2; earlier rounds kept the first spelling, which silently dropped a
+//!   later layer's override when it was spelled with different casing).
+//!   Native INI keys are exact-case, so one merged section can hold both
+//!   `AuraRange=` and `AURARANGE=` as separate native entries; the store
+//!   folds them onto one lowercase key and keeps the last stored occurrence,
+//!   so every lookup casing returns the same final value.
+//!   - Rules/mode/map layers: a later layer's key that uses a new casing is
+//!     appended after the base layer's keys by the processed projection, so
+//!     it is the last occurrence and wins for all casings (`AuraRange=5` in
+//!     the base rules + `aurarange=9` in a map layer => `9`). A layer that
+//!     reuses an existing exact spelling replaces that entry's value in
+//!     place, which is likewise its final value.
+//!   - Within one section, a later occurrence of a different casing wins
+//!     (`AuraRange=5` then `AURARANGE=9` => `9`); the retained text is the
+//!     one the final section lists last.
+//!   - `$Inherits` copies only parent keys the child does not author under
+//!     the same exact spelling, and appends those copies after the child's
+//!     own keys. A child that spells the key exactly like its parent
+//!     suppresses the parent copy and wins. If the child authors only a
+//!     different casing, both exact keys survive and the appended inherited
+//!     spelling is the last occurrence, so it supplies the case-insensitive
+//!     value; use the parent's spelling for a child override that must win.
 //! * Exact duplicate keys (same casing twice) are not special-cased: the
 //!   value is whatever the underlying `IniFile` lookup selects for that
 //!   section (on a fresh raw file, the native CRC index choice; in the
@@ -131,8 +150,12 @@ pub fn type_name_hash(name: &str) -> u64 {
 
 /// Retain one raw key/value pair under `(category, type_name_hash, key)`.
 ///
-/// The key is folded to ASCII lowercase; the first spelling seen for a
-/// lowercase key wins (`or_insert`), and the value is stored verbatim.
+/// The key is folded to ASCII lowercase and the value is stored verbatim.
+/// The last spelling seen for a lowercase key wins (Round 58, QA m2): later
+/// entries replace the stored value, so walking the final merged section in
+/// its stored key order keeps the effective last occurrence. Within one
+/// section that is the later spelling; across rules layers it is the later
+/// layer's override even when its casing differs from the base layer's.
 pub(crate) fn retain_entry(
     store: &mut BTreeMap<ExtensionIniKey, String>,
     category: u8,
@@ -141,17 +164,18 @@ pub(crate) fn retain_entry(
     value: &str,
 ) {
     let key = key.to_ascii_lowercase();
-    store
-        .entry((category, type_name_hash, key))
-        .or_insert_with(|| value.to_owned());
+    store.insert((category, type_name_hash, key), value.to_owned());
 }
 
 /// Copy every stored raw entry of `section` into `store` for the given type.
 ///
-/// Keys are visited in the section's first-insertion order; each value is
-/// read with [`IniSection::peek_value`], the same non-recording raw lookup
-/// the extension-layer `Scripts=` readers use, so extension keys never count
-/// as native reads for the per-game Ares/Kratos/NPatch switches.
+/// Keys are visited in the section's stored key order (first-insertion order
+/// in the final merged section); each value is read with
+/// [`IniSection::peek_value`], the same non-recording raw lookup the
+/// extension-layer `Scripts=` readers use, so extension keys never count as
+/// native reads for the per-game Ares/Kratos/NPatch switches. Because
+/// [`retain_entry`] lets the last occurrence win, a case-variant key appended
+/// by a later rules/mode/map layer overrides the earlier base value.
 pub(crate) fn retain_section_entries(
     store: &mut BTreeMap<ExtensionIniKey, String>,
     category: u8,
@@ -167,7 +191,9 @@ pub(crate) fn retain_section_entries(
 }
 
 /// Copy pre-collected raw entries (for example an ART section's retained
-/// `(key, value)` list) into `store` for the given type.
+/// `(key, value)` list) into `store` for the given type. The list is in the
+/// ART section's stored key order, so the last case-insensitive occurrence
+/// wins exactly as in [`retain_section_entries`].
 pub(crate) fn retain_raw_entries(
     store: &mut BTreeMap<ExtensionIniKey, String>,
     category: u8,

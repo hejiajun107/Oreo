@@ -26,6 +26,14 @@ path = "bin/parity-digest.rs"
 name = "sim-bench"
 path = "bin/sim-bench.rs"
 
+# Round 58: standalone release Anim/Bullet `Scripts=` performance probe. It
+# links the core library with `perf-probe` instead of compiling the whole
+# release `--lib` test harness; see `bench-anim-scripts.ps1`.
+[[bin]]
+name = "ext-perf"
+path = "bin/ext-perf.rs"
+required-features = ["perf-probe"]
+
 # Round 50: headless real-retail E2E harness for the C# extension loader
 # (vera20k-core + real Full-Win64 Game\Data + NativeAOT/CoreCLR packs).
 [[bin]]
@@ -102,6 +110,11 @@ debug-tools = ["telemetry"]
 # Test fixtures and helpers that client tests share; the client enables it
 # through its dev-dependency.
 test-support = []
+# Round 58: opt-in benchmark module for the `ext-perf` binary. Off by default,
+# so normal builds and the `--lib` test harness do not compile the probe. The
+# probe reuses the existing `test-support` fixture APIs (synthetic arena, ART
+# test bindings), not `cfg(test)` code; it still does not compile `mod tests`.
+perf-probe = ["test-support"]
 # A focused test build (tools/README.md, "Test groups"): with `test-focus` only
 # the test groups whose `tests-*` feature is on compile. Without it every test
 # compiles, so a plain `cargo test` is always the full suite.

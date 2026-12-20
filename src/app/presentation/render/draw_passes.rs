@@ -2134,6 +2134,44 @@ fn draw_ext_ui<'a>(
     let Some((buffer, count)) = pool.get("ext_ui") else {
         return;
     };
+    // Opt-in diagnostic for the real-client pixel probe: one line for the
+    // first draw with the UI camera and the first instances' frame-space
+    // positions, so an off-screen projection is visible in the log. Never
+    // active unless the operator sets `VERA20K_UI_DRAW_AUDIT`; the regular
+    // `ui overlay drawn` trace is unchanged.
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    if std::env::var_os("VERA20K_UI_DRAW_AUDIT").is_some() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static AUDITED: AtomicBool = AtomicBool::new(false);
+        if !AUDITED.swap(true, Ordering::Relaxed) {
+            let camera = renderer.batch_renderer.ui_camera_uniform();
+            let instances = host.hud().instances();
+            log::info!(
+                target: "oreo_ui_draw_audit",
+                "ext_ui first draw solid={} buffer_count={} runs={} instances={} ui_camera_pos={:?} ui_screen={:?} ui_zoom={}",
+                solid.is_some(),
+                count,
+                painted.len(),
+                instances.len(),
+                camera.camera_pos,
+                camera.screen_size,
+                camera.zoom
+            );
+            for (index, instance) in instances.iter().take(4).enumerate() {
+                log::info!(
+                    target: "oreo_ui_draw_audit",
+                    "ext_ui instance[{index}] pos={:?} size={:?} uv_origin={:?} uv_size={:?} depth={} tint={:?} alpha={}",
+                    instance.position,
+                    instance.size,
+                    instance.uv_origin,
+                    instance.uv_size,
+                    instance.depth,
+                    instance.tint,
+                    instance.alpha
+                );
+            }
+        }
+    }
     let batch = &renderer.batch_renderer;
     let mut drawn_runs = 0usize;
     for (material, run) in painted {

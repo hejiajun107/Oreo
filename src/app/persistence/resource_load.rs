@@ -47,6 +47,10 @@ struct PreparedSavedResources {
     resources: SimResources,
     processed_rules: ProcessedRulesLayers,
     map: SavedMapMetadata,
+    /// Round 62: decoded extension runtime bytes held back from the live
+    /// runtimes until every app-level prepare step has succeeded. Committed
+    /// by `PreparedSavedGame::prepare` as its last fallible operation.
+    extension_state: Vec<u8>,
     local_view: PreparedSavedLocalView,
     power_bar_anim: PowerBarAnimState,
     radar_events: crate::render::radar::ClientRadarEvents,
@@ -95,7 +99,13 @@ impl PreparedSavedGame {
         view: &SavedGamePreparationView<'_>,
         assets: &mut AssetManager,
     ) -> Result<PreparedSavedResources, PreparedLoadError> {
-        let mut snapshot = GameSnapshot::load_with_resources(bytes)?;
+        // Round 62 app-level transaction: decode and validate the engine
+        // snapshot without installing extension state yet. `prepare_resources`
+        // and the GPU presentation staging in `prepare` are still fallible;
+        // installing here would let any later app-level rejection leave live
+        // OEXT/components/AutoScriptHost state replaced by the rejected save.
+        let mut snapshot = GameSnapshot::prepare_with_resources(bytes)?;
+        let extension_state = snapshot.take_extension_state();
         let mut saved = snapshot
             .take_scenario_resources()
             .ok_or(SnapshotError::MissingScenarioResources)?;
@@ -298,6 +308,7 @@ impl PreparedSavedGame {
             resources,
             processed_rules,
             map,
+            extension_state,
             local_view,
             power_bar_anim,
             radar_events,
@@ -400,6 +411,15 @@ impl PreparedSavedGame {
         presentation
             .lighting_grid
             .stage_saved_local_lighting(lighting, *scheme_normal_rgb);
+        // Round 62: the candidate world, resources, rules, GPU presentation
+        // and lighting are all prepared; installing the candidate extension
+        // state is now the last fallible step of prepare. Every earlier
+        // rejection returned before any extension loader ran, so live OEXT,
+        // components and AutoScriptHost state are untouched. If the loader
+        // itself rejects, its generated transaction (and the multi-runtime
+        // engine fallback) restores the prior extension state and
+        // `assets.prepare_saved_load` discards the staged assets.
+        GameSnapshot::commit_extension_state_bytes(&candidate.extension_state)?;
         Ok(Self {
             candidate,
             presentation,

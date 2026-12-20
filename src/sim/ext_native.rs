@@ -94,6 +94,14 @@ type LoadStateFn = unsafe extern "C" fn(*const u8, usize) -> i32;
 /// CoreCLR bridge, in which case the engine dispatches and generated
 /// `FilterComponents` retains the per-component behavior.
 type AcceptsSubjectFn = unsafe extern "C" fn(u32, u64) -> i32;
+/// Optional additive runtime export (Round 62, QA F6 / Round 55 M2 residual):
+/// `oreo_ext_on_scenario_epoch(u64) -> i32`. The engine calls it with a new
+/// monotonic scenario epoch before a real match/scenario starts or a restored
+/// snapshot is installed, so the runtime can clear per-scenario state
+/// deterministically instead of relying on the generated Round 57 heuristic.
+/// Absent in older NativeAOT packs and old CoreCLR bridges; such runtimes keep
+/// the heuristic fallback and are never rejected for lacking the symbol.
+type ScenarioEpochFn = unsafe extern "C" fn(u64) -> i32;
 
 
 struct DynamicLibrary {
@@ -187,6 +195,9 @@ struct LoadedRuntime {
     save_state: SaveStateFn,
     load_state: LoadStateFn,
     accepts_subject: Option<AcceptsSubjectFn>,
+    /// Optional `oreo_ext_on_scenario_epoch` export (Round 62). `None` for
+    /// legacy packs/bridges: they keep the observed-heuristic fallback.
+    scenario_epoch: Option<ScenarioEpochFn>,
     runtime_id: String,
     components: Vec<(String, String, u32)>,
     /// `OreoRuntimeDescriptor.capabilities`: bit `hook_id` (1..=23) set when
@@ -295,6 +306,11 @@ impl LoadedRuntime {
             .symbol("oreo_ext_accepts_subject")
             .ok()
             .map(|ptr| std::mem::transmute::<*mut c_void, AcceptsSubjectFn>(ptr));
+        // Round 62: optional additive scenario-epoch notification export.
+        let scenario_epoch = lib
+            .symbol("oreo_ext_on_scenario_epoch")
+            .ok()
+            .map(|ptr| std::mem::transmute::<*mut c_void, ScenarioEpochFn>(ptr));
         let last_error = lib
             .symbol("oreo_ext_last_error")
             .ok()
@@ -337,6 +353,7 @@ impl LoadedRuntime {
             save_state,
             load_state,
             accepts_subject,
+            scenario_epoch,
             runtime_id,
             components,
             capabilities: d.capabilities,
@@ -361,6 +378,14 @@ impl LoadedRuntime {
             Some(accepts) => unsafe { accepts(hook_id, type_hash) != 0 },
             None => true,
         }
+    }
+
+    /// Round 62: forward a new scenario epoch to the runtime when it exports
+    /// `oreo_ext_on_scenario_epoch`. `None` means the legacy runtime has no
+    /// epoch export and keeps the Round 57 heuristic.
+    fn set_scenario_epoch(&self, epoch: u64) -> Option<i32> {
+        let notify = self.scenario_epoch?;
+        Some(unsafe { notify(epoch) })
     }
 
     fn save_state_bytes(&self) -> Result<Vec<u8>, i32> {
@@ -402,7 +427,53 @@ struct NativeState {
 
 unsafe impl Send for NativeState {}
 
+/// Round 62 (QA F6): dropping the loaded runtime table forgets every host
+/// table's opaque UI token in the mailbox. Today `STATE` is only populated
+/// once and lives until process exit, so this is a latent-safety fix rather
+/// than a live leak: if a future reload/unload clears or replaces `STATE`,
+/// freed `OreoHostApi` addresses must not stay registered as allowed tokens
+/// (or as the overlay owner) for a reused heap address. Unregistering also
+/// drops that owner's pending work and quarantine so a fresh runtime can
+/// claim the overlay; when the dropped state owned loaded runtimes, the
+/// capability mask also returns to "no runtime" until a replacement state is
+/// loaded. No ABI or schema changes.
+impl Drop for NativeState {
+    fn drop(&mut self) {
+        for host in &self._hosts {
+            let token = host_ui_token(host.ctx);
+            if token != 0 {
+                crate::util::ext_ui_mailbox::mailbox().unregister_runtime(token);
+            }
+        }
+        // Only a state that actually owned loaded runtimes owns the
+        // process-wide capability mask. Test-local synthetic states (for
+        // example the F5/F6 drop test, which holds only host tables and no
+        // runtimes) must not clear the mask of the real global `STATE` while
+        // other tests in the same process are dispatching Pack.All hooks.
+        if !self.runtimes.is_empty() {
+            RUNTIME_HOOK_MASK.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 static CURRENT_FRAME: AtomicI64 = AtomicI64::new(0);
+/// Round 62 (QA F6 / Round 55 M2 residual): process-wide monotonic scenario
+/// epoch. 0 means "no real scenario announced yet"; the first announcement is
+/// 1. One value is consumed per real match/scenario start (fresh start,
+/// restart, next mission) and per admitted snapshot restore/adoption. Pause,
+/// menu, dialog and engine-rejected loads never consume a value.
+static SCENARIO_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Round 62 F7: bit 63 of the epoch argument forwarded to the optional
+/// `oreo_ext_on_scenario_epoch` export marks a **state restore/adoption**
+/// (`restore_scenario_state`) rather than a fresh scenario start
+/// (`begin_scenario_epoch`/`notify_scenario_epoch`). Restores still clear
+/// OEXT stores/timeline and auto-script managers before installing restored
+/// bytes, but generated runtimes keep typed-INI configuration caches: R57
+/// requires the cached `[OreoTypeExtension]` instance identity to stay stable
+/// across same-match save/load/respawn. Fresh scenario epochs (flag clear) may
+/// invalidate those caches because the new scenario's rules can differ.
+/// Announced epoch values are strictly below this bit for any practical run.
+pub const SCENARIO_EPOCH_RESTORE_FLAG: u64 = 1 << 63;
 static STATE: OnceLock<Mutex<Option<NativeState>>> = OnceLock::new();
 /// Union of loaded runtimes' hook-capability bits (legacy 0 -> all hooks).
 static RUNTIME_HOOK_MASK: AtomicU64 = AtomicU64::new(0);
@@ -1585,11 +1656,42 @@ fn host_ui_token(ctx: *mut c_void) -> u64 {
     ctx as usize as u64
 }
 
+/// Round 62 (QA F5): authorization half of `UiSubmit`, separated from the
+/// frame length cap. A zero token is refused by the caller; this probe asks
+/// the mailbox whether the non-zero token is still registered, whether it is
+/// the claimed owner (or may still claim a free overlay), and whether the
+/// mailbox is quarantined. `ui_screen_info` is the mailbox's read-only
+/// allowed-token query; unknown/forgotten tokens yield `Refused`. The
+/// returned status is the callback's documented status when it is not `0`.
+fn host_ui_submit_authorization(token: u64) -> i32 {
+    use crate::util::ext_ui_mailbox::{
+        UI_STATUS_DISABLED, UI_STATUS_OK, UI_STATUS_REFUSED, mailbox,
+    };
+    let mailbox = mailbox();
+    if matches!(mailbox.ui_screen_info(token), Err(UI_STATUS_REFUSED)) {
+        return UI_STATUS_REFUSED;
+    }
+    if mailbox.is_quarantined() {
+        return UI_STATUS_DISABLED;
+    }
+    if mailbox.owner().is_some_and(|owner| owner != token) {
+        return UI_STATUS_REFUSED;
+    }
+    UI_STATUS_OK
+}
+
 /// Round 60: `UiSubmit(ctx, frame, len)`. Validates one VUI1 Submit frame and
 /// queues a copy in the bounded mailbox. Never touches app/Gui/renderer state
 /// and never retains the managed buffer. Status: 0 accepted, 1 invalid wire,
 /// 4 refused (not owner/unknown token), 6 limit/overflow (may quarantine),
 /// 7 version mismatch, 9 disabled (quarantined).
+///
+/// Round 62 (QA F5): guards run authorization first, then argument shape,
+/// then the length cap. Null or empty frames from an authorized runtime get
+/// `InvalidArgument`; a zero/unknown token or a non-owner token gets
+/// `Refused` (quarantined tokens get `Disabled`) even when the declared
+/// length is huge, and no pointer is formed before the cap. Only an
+/// authorized runtime's oversized frame reaches `Limit`.
 unsafe extern "C" fn host_ui_submit(ctx: *mut c_void, frame: *const u8, len: u32) -> i32 {
     use crate::util::ext_ui_mailbox::{UI_STATUS_INVALID_ARGUMENT, UI_STATUS_LIMIT, UI_STATUS_REFUSED};
     use crate::util::ext_ui_wire::UI_MAX_SUBMIT_FRAME_BYTES;
@@ -1597,16 +1699,22 @@ unsafe extern "C" fn host_ui_submit(ctx: *mut c_void, frame: *const u8, len: u32
     if token == 0 {
         return UI_STATUS_REFUSED;
     }
+    let authorization = host_ui_submit_authorization(token);
+    if authorization != crate::util::ext_ui_mailbox::UI_STATUS_OK {
+        return authorization;
+    }
+    // Null and empty frames are invalid arguments, checked before the cap.
+    if frame.is_null() || len == 0 {
+        return UI_STATUS_INVALID_ARGUMENT;
+    }
     // Reject an oversized declared length before forming a slice from `frame`.
     if len as usize > UI_MAX_SUBMIT_FRAME_BYTES {
         return UI_STATUS_LIMIT;
     }
-    if frame.is_null() {
-        return UI_STATUS_INVALID_ARGUMENT;
-    }
     // SAFETY: `frame` is non-null and the caller passes one complete frame of
-    // `len` readable bytes for this synchronous call; `len` is capped at
-    // 64 KiB above. The mailbox copies the bytes and never stores `frame`.
+    // `len` readable bytes for this synchronous call; `len` is non-zero and
+    // capped at 64 KiB above. The mailbox copies the bytes and never stores
+    // `frame`.
     let bytes = unsafe { std::slice::from_raw_parts(frame, len as usize) };
     crate::util::ext_ui_mailbox::mailbox().ui_submit(token, bytes)
 }
@@ -3123,7 +3231,31 @@ fn with_state<R>(f: impl FnOnce(&NativeState) -> R) -> Option<R> {
     let state_lock = STATE.get_or_init(|| Mutex::new(None));
     let mut guard = state_lock.lock().ok()?;
     if guard.is_none() {
-        *guard = Some(load_state(plan));
+        let loaded = load_state(plan);
+        // Round 62: a runtime loaded lazily after a scenario epoch was already
+        // announced (for example the first hook of a new match that follows a
+        // match which ran with no runtime loaded yet) adopts the current epoch
+        // immediately. Its freshly initialized state is what the notification
+        // keeps; `_lastScenarioEpoch` is then in sync so a later real start
+        // (a strictly newer epoch) resets it. Epoch 0 means no scenario has
+        // been announced yet and nothing is sent.
+        let epoch = SCENARIO_EPOCH.load(Ordering::SeqCst);
+        if epoch != 0 {
+            for runtime in &loaded.runtimes {
+                if let Some(status) = runtime.set_scenario_epoch(epoch)
+                    && status != 0
+                {
+                    log::warn!(
+                        target: "oreo_ext",
+                        "scenario epoch {} notification failed for lazily loaded {}: {}",
+                        epoch,
+                        runtime.runtime_id,
+                        status
+                    );
+                }
+            }
+        }
+        *guard = Some(loaded);
     }
     let pointer: *const NativeState = guard.as_ref()? as *const NativeState;
     STATE_PTR.with(|cell| cell.set(pointer));
@@ -3240,38 +3372,202 @@ pub fn state_bytes() -> Option<Vec<u8>> {
 /// engine; that failure is logged and the original load status is returned.
 pub fn load_state_bytes(bytes: &[u8]) -> Result<(), i32> {
     let result = with_state(|state| {
-        // Phase 1: validate all frames before touching any live runtime.
-        let mut slices: Vec<&[u8]> = Vec::with_capacity(state.runtimes.len());
-        let mut offset = 0usize;
-        for _ in &state.runtimes {
-            if offset + 8 > bytes.len() {
-                return Err(1);
-            }
-            let len = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap()) as usize;
-            offset += 8;
-            let Some(end) = offset.checked_add(len) else {
-                return Err(1);
-            };
-            if len == usize::MAX || end > bytes.len() {
-                return Err(1);
-            }
-            slices.push(&bytes[offset..end]);
-            offset = end;
-        }
-        if offset != bytes.len() {
+        let slices = parse_state_frames(bytes, state.runtimes.len())?;
+        load_frames_locked(state, &slices)
+    });
+    match result {
+        Some(result) => result,
+        None if bytes.is_empty() => Ok(()),
+        None => Err(1),
+    }
+}
+
+/// Phase 1 shared by [`load_state_bytes`] and [`restore_scenario_state`]:
+/// validate every `[u64 length][bytes]` frame for `runtime_count` runtimes
+/// (checked addition, exact consumption of the blob) before any live runtime
+/// state is touched.
+fn parse_state_frames<'a>(bytes: &'a [u8], runtime_count: usize) -> Result<Vec<&'a [u8]>, i32> {
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(runtime_count);
+    let mut offset = 0usize;
+    for _ in 0..runtime_count {
+        if offset + 8 > bytes.len() {
             return Err(1);
         }
-        // Phase 2: load in order, capturing each runtime's prior bytes first
-        // so an earlier committed runtime can be rolled back if a later one
-        // rejects its frame.
+        let len = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap()) as usize;
+        offset += 8;
+        let Some(end) = offset.checked_add(len) else {
+            return Err(1);
+        };
+        if len == usize::MAX || end > bytes.len() {
+            return Err(1);
+        }
+        slices.push(&bytes[offset..end]);
+        offset = end;
+    }
+    if offset != bytes.len() {
+        return Err(1);
+    }
+    Ok(slices)
+}
+
+/// Phase 2 of the Round 61 transactional load: load each runtime's frame in
+/// order, capturing its prior bytes first so an earlier committed runtime can
+/// be rolled back if a later runtime rejects its frame. The failing runtime is
+/// not called a second time (its generated loader rolls itself back).
+fn load_frames_locked(state: &NativeState, slices: &[&[u8]]) -> Result<(), i32> {
+    if slices.len() != state.runtimes.len() {
+        return Err(1);
+    }
+    let mut previous: Vec<Option<Vec<u8>>> = Vec::with_capacity(state.runtimes.len());
+    for (index, runtime) in state.runtimes.iter().enumerate() {
+        let saved = match runtime.save_state_bytes() {
+            Ok(saved) => Some(saved),
+            Err(status) => {
+                log::error!(
+                    target: "oreo_ext",
+                    "pre-load state capture {} failed: {}; this runtime cannot be rolled back by the engine",
+                    runtime.runtime_id,
+                    status
+                );
+                None
+            }
+        };
+        previous.push(saved);
+        let status = runtime.load_state_bytes(slices[index]);
+        if status == 0 {
+            continue;
+        }
+        for (earlier, saved) in previous[..index].iter().enumerate().rev() {
+            let Some(saved) = saved else {
+                log::error!(
+                    target: "oreo_ext",
+                    "cannot roll back runtime {} after later load failure {}: no pre-load capture",
+                    state.runtimes[earlier].runtime_id,
+                    status
+                );
+                continue;
+            };
+            let restore = state.runtimes[earlier].load_state_bytes(saved);
+            if restore != 0 {
+                log::error!(
+                    target: "oreo_ext",
+                    "rollback of runtime {} after later load failure {} failed: {}",
+                    state.runtimes[earlier].runtime_id,
+                    status,
+                    restore
+                );
+            }
+        }
+        return Err(status);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Round 62 (P1-2 / QA F6 / Round 55 M2 residual): engine scenario epoch.
+//
+// The engine owns a process-wide monotonic u64 epoch and forwards it through
+// the optional additive runtime export `oreo_ext_on_scenario_epoch(u64) -> i32`
+// (generated packs export it; the CoreCLR bridge forwards it when the managed
+// pack exports `OreoExtOnScenarioEpoch`). No HostApi table slot, hook payload
+// or descriptor field changes. Legacy runtimes without the export are skipped
+// and keep the Round 57 observed-heuristic behavior.
+// ---------------------------------------------------------------------------
+
+/// Current scenario epoch (0 before the first real scenario announcement).
+pub fn current_scenario_epoch() -> u64 {
+    SCENARIO_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Forward `epoch` to every loaded runtime. `epoch == 0` is never a valid
+/// scenario epoch and is ignored. Runtimes without the optional export are
+/// skipped. A non-zero runtime status is logged and does not fail the caller.
+pub fn notify_scenario_epoch(epoch: u64) {
+    if epoch == 0 {
+        return;
+    }
+    let _ = with_state(|state| {
+        for runtime in &state.runtimes {
+            if let Some(status) = runtime.set_scenario_epoch(epoch)
+                && status != 0
+            {
+                log::warn!(
+                    target: "oreo_ext",
+                    "scenario epoch {} notification failed for {}: {}",
+                    epoch,
+                    runtime.runtime_id,
+                    status
+                );
+            }
+        }
+    });
+}
+
+/// Announce that a new real match/scenario begins (fresh scenario start,
+/// campaign/skirmish restart, next mission) and return the new monotonic
+/// epoch. Every loaded runtime clears its per-scenario extension state before
+/// any hook of the new match can run: OEXT stores/timeline/seed/restore-pending
+/// flags, auto-script managers/active sets/pending state/plan caches and typed
+/// INI instance caches. The Round 57 heuristic is untouched as the fallback
+/// for legacy runtimes. Stock runs with no loaded runtime only increment the
+/// atomic counter.
+pub fn begin_scenario_epoch() -> u64 {
+    let epoch = SCENARIO_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    notify_scenario_epoch(epoch);
+    epoch
+}
+
+/// Round 62: adopt a successfully admitted snapshot as a fresh scenario
+/// epoch (load adoption / restore), installing its extension state afterwards.
+///
+/// [`GameSnapshot`](crate::sim::snapshot::GameSnapshot) calls this
+/// unconditionally for every successful prepare/load, including snapshots
+/// whose `ext_native_state` is empty (a stock/no-extension save still starts a
+/// new scenario and must not leave the previous match's extension entries
+/// behind). Steps, under the extension state lock:
+///
+/// 1. Validate every runtime frame first (same strict rules as
+///    [`load_state_bytes`]); a malformed engine blob touches nothing.
+/// 2. Capture each runtime's live bytes through its own `save_state`.
+/// 3. Consume the next monotonic epoch and notify every loaded runtime, which
+///    clears per-scenario state deterministically.
+/// 4. Load the snapshot frames through the Round 61 transactional load. The
+///    restored OEXT entries/auto-script managers/components are installed
+///    after the clear, so same-match save/load adoption keeps its restored
+///    state; `ReadState` re-arms the restore-pending timeline flag for lagging
+///    restored frames.
+/// 5. If any runtime rejects its frame, restore every runtime that has a
+///    pre-call capture from those bytes (reverse load order) and return the
+///    original error status, leaving the live extension state as it was
+///    before the call.
+///
+/// Empty `bytes` is valid: the epoch is consumed, runtimes are cleared and
+/// `Ok(())` is returned. With no loaded runtime the epoch still advances;
+/// empty bytes succeed and a non-empty blob returns `Err(1)`.
+///
+/// Boundaries: a runtime whose `save_state` fails cannot be rolled back
+/// (logged, as in Round 61); a rollback re-enters the runtime's loader, which
+/// for OEXT re-arms the restore-pending timeline flag while restoring the
+/// pre-call bytes. A failed runtime load has already consumed its epoch value
+/// (the counter is never reused; `_lastScenarioEpoch` stays at that value), so
+/// the next successful start/restore is always a strictly newer epoch.
+pub fn restore_scenario_state(bytes: &[u8]) -> Result<(), i32> {
+    let epoch = SCENARIO_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let result = with_state(|state| {
+        let slices = parse_state_frames(bytes, state.runtimes.len())?;
+        if state.runtimes.is_empty() {
+            return if bytes.is_empty() { Ok(()) } else { Err(1) };
+        }
+        // Prior live bytes must be captured BEFORE the epoch notification
+        // clears anything, so a failed restore can put the live match back.
         let mut previous: Vec<Option<Vec<u8>>> = Vec::with_capacity(state.runtimes.len());
-        for (index, runtime) in state.runtimes.iter().enumerate() {
+        for runtime in &state.runtimes {
             let saved = match runtime.save_state_bytes() {
                 Ok(saved) => Some(saved),
                 Err(status) => {
                     log::error!(
                         target: "oreo_ext",
-                        "pre-load state capture {} failed: {}; this runtime cannot be rolled back by the engine",
+                        "pre-restore state capture {} failed: {}; this runtime cannot be rolled back if the restore fails",
                         runtime.runtime_id,
                         status
                     );
@@ -3279,26 +3575,43 @@ pub fn load_state_bytes(bytes: &[u8]) -> Result<(), i32> {
                 }
             };
             previous.push(saved);
-            let status = runtime.load_state_bytes(slices[index]);
-            if status == 0 {
-                continue;
+        }
+        // Round 62 F7: flag this notification as a state restore so runtimes
+        // reset OEXT/auto state but keep typed-INI instance caches.
+        let restore_notification = epoch | SCENARIO_EPOCH_RESTORE_FLAG;
+        for runtime in &state.runtimes {
+            if let Some(status) = runtime.set_scenario_epoch(restore_notification)
+                && status != 0
+            {
+                log::error!(
+                    target: "oreo_ext",
+                    "scenario epoch {} restore reset failed for {} during restore: {}",
+                    epoch,
+                    runtime.runtime_id,
+                    status
+                );
             }
-            for (earlier, saved) in previous[..index].iter().enumerate().rev() {
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if let Err(status) = load_frames_locked(state, &slices) {
+            for (index, saved) in previous.iter().enumerate().rev() {
                 let Some(saved) = saved else {
                     log::error!(
                         target: "oreo_ext",
-                        "cannot roll back runtime {} after later load failure {}: no pre-load capture",
-                        state.runtimes[earlier].runtime_id,
+                        "cannot roll back runtime {} after failed restore {}: no pre-restore capture",
+                        state.runtimes[index].runtime_id,
                         status
                     );
                     continue;
                 };
-                let restore = state.runtimes[earlier].load_state_bytes(saved);
+                let restore = state.runtimes[index].load_state_bytes(saved);
                 if restore != 0 {
                     log::error!(
                         target: "oreo_ext",
-                        "rollback of runtime {} after later load failure {} failed: {}",
-                        state.runtimes[earlier].runtime_id,
+                        "rollback of runtime {} after failed restore {} failed: {}",
+                        state.runtimes[index].runtime_id,
                         status,
                         restore
                     );
@@ -8112,6 +8425,140 @@ fn script_categories_auto_host() {
         );
     }
 
+    /// Round 62 (QA F5/F6): raw `UiSubmit` guard order and `NativeState` drop
+    /// token cleanup. One test drives the process-global mailbox sequentially
+    /// so its owner/quarantine state is deterministic.
+    #[test]
+    fn host_ui_submit_guards_precede_limit_and_native_state_drop_unregisters_tokens() {
+        use crate::util::ext_ui_mailbox::{
+            UI_STATUS_DISABLED, UI_STATUS_INVALID_ARGUMENT, UI_STATUS_LIMIT, UI_STATUS_OK,
+            UI_STATUS_REFUSED, mailbox,
+        };
+        use crate::util::ext_ui_wire::{
+            UI_FRAME_KIND_SUBMIT, UI_MAX_SUBMIT_FRAME_BYTES, UI_PROTOCOL_VERSION,
+            decode_submit_frame,
+        };
+
+        // Minimal valid VUI1 Submit frames: an empty synchronization (header
+        // only, never claims the overlay) and one Create of a root Panel
+        // (non-empty ops, claims the overlay for its runtime).
+        let header = |count: u32| {
+            let mut frame = Vec::with_capacity(34);
+            frame.extend_from_slice(b"VUI1");
+            frame.extend_from_slice(&UI_PROTOCOL_VERSION.to_le_bytes());
+            frame.extend_from_slice(&UI_FRAME_KIND_SUBMIT.to_le_bytes());
+            frame.extend_from_slice(&1i64.to_le_bytes());
+            frame.extend_from_slice(&count.to_le_bytes());
+            frame
+        };
+        let empty_frame = header(0);
+        assert_eq!(decode_submit_frame(&empty_frame).expect("empty Submit").ops.len(), 0);
+        let mut claim_frame = header(1);
+        claim_frame.extend_from_slice(&1u16.to_le_bytes()); // Create
+        claim_frame.extend_from_slice(&1u32.to_le_bytes()); // serial
+        claim_frame.extend_from_slice(&0u32.to_le_bytes()); // parent: root
+        claim_frame.extend_from_slice(&0u16.to_le_bytes()); // kind: Panel
+        claim_frame.extend_from_slice(&0u16.to_le_bytes()); // init props: none
+        assert_eq!(
+            decode_submit_frame(&claim_frame).expect("claim Submit").ops.len(),
+            1
+        );
+
+        let mut host = super::new_runtime_host_api();
+        let host_ptr: *mut super::OreoHostApi = &mut *host;
+        host.ctx = host_ptr.cast();
+        let token = super::host_ui_token(host.ctx);
+        assert_ne!(token, 0, "host table address is the non-zero opaque token");
+
+        let submit = |ctx: *mut std::ffi::c_void, frame: *const u8, len: u32| unsafe {
+            super::host_ui_submit(ctx, frame, len)
+        };
+        let null: *const u8 = std::ptr::null();
+        let claim_ptr = claim_frame.as_ptr();
+        let claim_len = claim_frame.len() as u32;
+        let oversized = (UI_MAX_SUBMIT_FRAME_BYTES + 1) as u32;
+
+        // Zero token: Refused regardless of the frame or declared length.
+        assert_eq!(submit(std::ptr::null_mut(), claim_ptr, oversized), UI_STATUS_REFUSED);
+        assert_eq!(submit(std::ptr::null_mut(), null, 0), UI_STATUS_REFUSED);
+        // Unknown non-zero token: Refused before pointer/null/zero-length/cap.
+        assert_eq!(submit(host.ctx, claim_ptr, oversized), UI_STATUS_REFUSED);
+        assert_eq!(submit(host.ctx, null, oversized), UI_STATUS_REFUSED);
+        assert_eq!(submit(host.ctx, claim_ptr, 0), UI_STATUS_REFUSED);
+
+        mailbox().register_runtime(token);
+        // Authorized runtime: null and empty frames are InvalidArgument before
+        // the length cap (even when the declared length is oversized).
+        assert_eq!(submit(host.ctx, null, oversized), UI_STATUS_INVALID_ARGUMENT);
+        assert_eq!(submit(host.ctx, null, 0), UI_STATUS_INVALID_ARGUMENT);
+        assert_eq!(submit(host.ctx, claim_ptr, 0), UI_STATUS_INVALID_ARGUMENT);
+        // Authorized claiming runtime with an oversized frame: Limit. No
+        // slice is formed; `claim_ptr` backs far fewer bytes than declared.
+        assert_eq!(submit(host.ctx, claim_ptr, oversized), UI_STATUS_LIMIT);
+        assert_eq!(submit(host.ctx, claim_ptr, u32::MAX), UI_STATUS_LIMIT);
+        // Small malformed frame still reaches the wire decoder.
+        assert_eq!(submit(host.ctx, claim_ptr, 3), UI_STATUS_INVALID_ARGUMENT);
+        assert_eq!(mailbox().owner(), None, "invalid/empty submits never claim");
+        assert_eq!(
+            submit(host.ctx, empty_frame.as_ptr(), empty_frame.len() as u32),
+            UI_STATUS_OK
+        );
+        assert_eq!(mailbox().owner(), None, "empty Submit is a no-op, no claim");
+        assert_eq!(submit(host.ctx, claim_ptr, claim_len), UI_STATUS_OK);
+        assert_eq!(mailbox().owner(), Some(token), "first valid non-empty Submit claims");
+
+        // A second registered runtime is not the owner: Refused even for an
+        // otherwise valid frame or an oversized declared length.
+        let mut other_host = super::new_runtime_host_api();
+        let other_ptr: *mut super::OreoHostApi = &mut *other_host;
+        other_host.ctx = other_ptr.cast();
+        let other_token = super::host_ui_token(other_host.ctx);
+        assert_ne!(other_token, token);
+        mailbox().register_runtime(other_token);
+        assert_eq!(submit(other_host.ctx, claim_ptr, oversized), UI_STATUS_REFUSED);
+        assert_eq!(submit(other_host.ctx, claim_ptr, claim_len), UI_STATUS_REFUSED);
+        // The owner still gets Limit for oversized frames.
+        assert_eq!(submit(host.ctx, claim_ptr, claim_len), UI_STATUS_OK);
+        assert_eq!(submit(host.ctx, claim_ptr, oversized), UI_STATUS_LIMIT);
+
+        // Quarantined mailbox: authorized tokens get Disabled before the cap.
+        mailbox().quarantine("r62 F5 guard-order test");
+        assert_eq!(submit(host.ctx, claim_ptr, oversized), UI_STATUS_DISABLED);
+        assert_eq!(submit(other_host.ctx, claim_ptr, oversized), UI_STATUS_DISABLED);
+        assert_eq!(mailbox().ui_reset(token), UI_STATUS_OK);
+        assert!(!mailbox().is_quarantined());
+        assert_eq!(submit(other_host.ctx, claim_ptr, claim_len), UI_STATUS_REFUSED);
+
+        // F6: dropping the NativeState unregisters every host table token,
+        // drops the owner's pending work and quarantine, and leaves the old
+        // opaque tokens refused even if the heap address is later reused.
+        let state = super::NativeState {
+            _hosts: vec![host, other_host],
+            runtimes: Vec::new(),
+        };
+        drop(state);
+        assert_eq!(mailbox().owner(), None, "dropping NativeState forgets the owner");
+        assert_eq!(mailbox().pending_requests(), 0, "dropping NativeState clears pending work");
+        assert!(!mailbox().is_quarantined());
+        assert_eq!(mailbox().ui_screen_info(token), Err(UI_STATUS_REFUSED));
+        assert_eq!(mailbox().ui_screen_info(other_token), Err(UI_STATUS_REFUSED));
+        assert_eq!(
+            submit(token as *mut std::ffi::c_void, claim_ptr, claim_len),
+            UI_STATUS_REFUSED
+        );
+        assert_eq!(
+            submit(other_token as *mut std::ffi::c_void, claim_ptr, oversized),
+            UI_STATUS_REFUSED
+        );
+        // A future runtime whose host table reuses the address re-registers
+        // the token explicitly; it must not inherit the stale entry.
+        mailbox().register_runtime(token);
+        assert!(mailbox().ui_screen_info(token).is_ok());
+        assert_eq!(mailbox().owner(), None, "re-registration does not restore ownership");
+        mailbox().unregister_runtime(token);
+        assert_eq!(mailbox().ui_screen_info(token), Err(UI_STATUS_REFUSED));
+    }
+
     // ------------------------------------------------------------------
     // Round 57: strongly typed INI type extensions
     // ([OreoTypeExtension]/[OreoIni] over the Host IniValue callback and
@@ -9683,6 +10130,208 @@ fn script_categories_auto_host() {
         let fast = super::encode_launch_result(&launch_result_for_test(3, 1, 98304, 0, 0))
             .expect("positive speed");
         assert_eq!(i64::from_le_bytes(fast[8..16].try_into().unwrap()), 98304);
+    }
+
+    // ------------------------------------------------------------------
+    // Round 62 (P1-2 / QA F6 / Round 55 M2 residual): engine scenario epoch.
+    // Optional additive export `oreo_ext_on_scenario_epoch`; no HostApi or
+    // hook payload change. Env-gated real-frame engine tests for NativeAOT and
+    // the CoreCLR bridge, using a Pack.ObjectExt rebuilt with the Round 62
+    // generator (the Anim/Bullet auto-script and Anim/Bullet-only scenarios are
+    // covered by the generated-runtime harness in artifacts/epoch-r62).
+    // ------------------------------------------------------------------
+
+    fn scenario_epoch_spawn_three(
+        sim: &mut Simulation,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) -> Vec<u64> {
+        [
+            ("MTNK", "Russians", 7, 7),
+            ("HTNK", "Americans", 8, 8),
+            ("APOC", "Russians", 9, 9),
+        ]
+        .into_iter()
+        .map(|(name, owner, x, y)| {
+            sim.spawn_object(name, owner, x, y, 0, rules)
+                .expect("spawn scenario-epoch fixture tank")
+        })
+        .collect()
+    }
+
+    /// Round 62 epoch contract on a real runtime: a fresh same-seed match B
+    /// (colliding stable handles 1..N) must produce tick-1..3 OEXT bytes and
+    /// credit deltas identical to the fresh first match; same-match restore
+    /// adoption (`restore_scenario_state`, which clears via a new epoch and
+    /// then reloads) must replay byte-identically; a previous match that
+    /// never committed a FrameEnd must not leak entries into the next match.
+    fn run_scenario_epoch_contract() {
+        let rules = object_ext_rules();
+        let seed = 0x7062_0000_0062u64;
+
+        // Fresh match A.
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, seed);
+        assert!(
+            super::has_loaded_runtime(),
+            "Pack.ObjectExt rebuilt with the Round 62 epoch export auto-loaded"
+        );
+        let announced = super::begin_scenario_epoch();
+        assert!(announced >= 1, "engine scenario epochs start at 1");
+        assert_eq!(
+            super::current_scenario_epoch(),
+            announced,
+            "begin_scenario_epoch returns and publishes the new monotonic epoch"
+        );
+        // Real match start announces the epoch before the world's Put hooks
+        // run, so the fresh instances are created in this epoch.
+        let ids_a = scenario_epoch_spawn_three(&mut sim, &rules);
+        let mut last = r47_credits(&sim, 0);
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last, 3, "fresh match A tick 1");
+        let a1 = super::state_bytes().expect("OEXT state a1");
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last, 57, "fresh match A tick 2");
+        let a2 = super::state_bytes().expect("OEXT state a2");
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last, 3, "fresh match A tick 3");
+        let a3 = super::state_bytes().expect("OEXT state a3");
+        assert!(a1 != a2 && a2 != a3, "fresh match OEXT state advances every tick");
+        let types3 = object_ext_parse_state(&a3);
+        assert_eq!(
+            object_ext_handles(object_ext_type(&types3, "ObjectExtDemo.UnitCounterExt")),
+            ids_a,
+            "fresh baseline serializes the colliding handles the next same-seed match will reuse"
+        );
+
+        // Same-match save/load adoption: the engine consumes a new epoch and
+        // notifies (clears) BEFORE the restored OEXT bytes are installed.
+        let before_restore = super::current_scenario_epoch();
+        super::restore_scenario_state(&a1).expect("same-match restore of OEXT state a1");
+        let after_restore = super::current_scenario_epoch();
+        assert!(
+            after_restore > before_restore,
+            "restore adoption consumes a strictly newer monotonic epoch"
+        );
+        assert_eq!(
+            super::state_bytes().as_deref(),
+            Some(a1.as_slice()),
+            "restore_scenario_state reinstalls a1 exactly after the epoch reset"
+        );
+        let mut last_restore = r47_credits(&sim, 0);
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last_restore, 57, "restored a1 replay tick 2");
+        assert_eq!(
+            super::state_bytes().as_deref(),
+            Some(a2.as_slice()),
+            "restored a1 replays tick 2 byte-identically while the host frame still reports the old timeline"
+        );
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim, &mut last_restore, 3, "restored a1 replay tick 3");
+        assert_eq!(
+            super::state_bytes().as_deref(),
+            Some(a3.as_slice()),
+            "restored a1 replays tick 3 byte-identically"
+        );
+
+        // New match B: same seed, same stable handles 1..N (colliding with the
+        // still-committed match A timeline at host frame 3).
+        let before_b = super::current_scenario_epoch();
+        let epoch_b = super::begin_scenario_epoch();
+        assert_eq!(epoch_b, before_b + 1, "new match start consumes the next epoch");
+        let mut sim_b = crate::sim::arena_fixture::rival_arena(&rules, seed);
+        let ids_b = scenario_epoch_spawn_three(&mut sim_b, &rules);
+        assert_eq!(
+            ids_b, ids_a,
+            "same-seed new match reuses the same freshly allocated stable handle ids"
+        );
+        let mut last_b = r47_credits(&sim_b, 0);
+        sim_b.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim_b, &mut last_b, 3, "NEW same-seed match B tick 1");
+        assert_eq!(
+            super::state_bytes().as_deref(),
+            Some(a1.as_slice()),
+            "NEW same-seed match B tick 1 OEXT state is byte-identical to the fresh match A tick 1 baseline (no stale Counter/Bonus/Tag/Audits)"
+        );
+        sim_b.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim_b, &mut last_b, 57, "NEW same-seed match B tick 2");
+        assert_eq!(
+            super::state_bytes().as_deref(),
+            Some(a2.as_slice()),
+            "NEW same-seed match B tick 2 is byte-identical to fresh match A tick 2"
+        );
+        sim_b.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim_b, &mut last_b, 3, "NEW same-seed match B tick 3");
+        assert_eq!(
+            super::state_bytes().as_deref(),
+            Some(a3.as_slice()),
+            "NEW same-seed match B tick 3 is byte-identical to fresh match A tick 3"
+        );
+
+        // No-FrameEnd boundary: match C creates OEXT entries on Put/Created
+        // but never advances a tick, so it committed no FrameEnd at all.
+        super::begin_scenario_epoch();
+        let mut sim_c = crate::sim::arena_fixture::rival_arena(&rules, seed);
+        let ids_c = scenario_epoch_spawn_three(&mut sim_c, &rules);
+        assert_eq!(ids_c, ids_a);
+        let c_spawn = super::state_bytes().expect("OEXT state after match C Put hooks");
+        assert!(
+            object_ext_parse_state(&c_spawn)
+                .iter()
+                .any(|state| !state.entries.is_empty()),
+            "match C produced OEXT entries without ever committing a FrameEnd"
+        );
+        assert_ne!(
+            c_spawn, a1,
+            "an uncommitted match's Put state differs from the tick-1 baseline"
+        );
+
+        // New match D starts immediately after that never-committed match.
+        let before_d = super::current_scenario_epoch();
+        let epoch_d = super::begin_scenario_epoch();
+        assert_eq!(epoch_d, before_d + 1);
+        let mut sim_d = crate::sim::arena_fixture::rival_arena(&rules, seed);
+        let ids_d = scenario_epoch_spawn_three(&mut sim_d, &rules);
+        assert_eq!(ids_d, ids_a);
+        let mut last_d = r47_credits(&sim_d, 0);
+        sim_d.advance_tick(&[], Some(&rules), None, None, 33);
+        object_ext_credit_delta(&sim_d, &mut last_d, 3, "NEW match D after no-FrameEnd boundary tick 1");
+        assert_eq!(
+            super::state_bytes().as_deref(),
+            Some(a1.as_slice()),
+            "NEW match D after a previous simulation with no FrameEnd is byte-identical to the fresh tick-1 baseline"
+        );
+    }
+
+    /// Round 62: real-frame epoch contract with the NativeAOT Pack.ObjectExt
+    /// rebuilt against this tree. `OREO_EXT_TEST_EPOCH_NATIVE` = runtime DLL.
+    #[test]
+    fn scenario_epoch_resets_object_extensions_and_scripts() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_EPOCH_NATIVE") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        run_scenario_epoch_contract();
+    }
+
+    /// Round 62: same contract through the native CoreCLR bridge (rebuilt with
+    /// `oreo_ext_on_scenario_epoch`) and a rebuilt managed pack.
+    /// `OREO_EXT_TEST_EPOCH_CORECLR` = CoreCLR manifest path.
+    #[test]
+    fn scenario_epoch_resets_object_extensions_and_scripts_coreclr() {
+        let Ok(manifest) = std::env::var("OREO_EXT_TEST_EPOCH_CORECLR") else {
+            return;
+        };
+        if manifest.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS_MANIFEST", &manifest);
+        }
+        run_scenario_epoch_contract();
     }
 
 }

@@ -1265,21 +1265,50 @@ impl GameSnapshot {
     /// the saved resource owner and its rebuilt RuleSet, never the outgoing
     /// match or header values passed back as their own expected content.
     ///
-    /// Round 61 (QA residual: rollback after a rejected higher-level snapshot):
-    /// extension runtime state is installed only after every engine admission
-    /// check in this function has accepted the snapshot. A snapshot rejected by
+    /// Round 61/62 (QA residual: rollback after a rejected higher-level
+    /// snapshot): extension runtime state is installed only after every engine
+    /// admission check has accepted the snapshot. A snapshot rejected by
     /// [`Self::require_player_resources`] (missing scenario resources, resource
     /// map mismatch, missing local view) therefore never calls the extension
     /// loaders at all, so OEXT object hosts, generated components and
     /// AutoScriptHost script state stay exactly as they were. A failure of the
     /// extension load itself is rolled back inside the generated loader and,
     /// across multiple runtimes, by `ext_native::load_state_bytes`.
+    ///
+    /// Round 62 app-level transaction: the production persistence path does
+    /// not use this convenience wrapper. It calls
+    /// [`Self::prepare_with_resources`] first, runs every app-level resource,
+    /// terrain, lighting, theater and presentation check, and only then calls
+    /// [`Self::commit_extension_state_bytes`] as the last fallible operation
+    /// of `PreparedSavedGame::prepare`. Any app-level prepare rejection
+    /// therefore happens before any runtime's loader is invoked. This wrapper
+    /// keeps the single-call contract (decode, validate, install) for tests,
+    /// diagnostics and callers that have no further app-level preparation.
     pub fn load_with_resources(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
+        let snapshot = Self::prepare_with_resources(bytes)?;
+        Self::install_extension_state(&snapshot)?;
+        Ok(snapshot)
+    }
+
+    /// Round 62: decode, validate and check the snapshot's player resources
+    /// without touching live extension runtime state. The returned snapshot
+    /// still carries its decoded `ext_native_state`; callers that defer the
+    /// extension commit move it out with [`Self::take_extension_state`] and
+    /// install it later through [`Self::commit_extension_state_bytes`] once
+    /// every fallible higher-level preparation step has succeeded.
+    pub fn prepare_with_resources(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
         Self::read_header(bytes)?;
         let snapshot = Self::decode_admitted(bytes)?;
         snapshot.require_player_resources()?;
-        Self::install_extension_state(&snapshot)?;
         Ok(snapshot)
+    }
+
+    /// Round 62: move the decoded extension state bytes out of a prepared
+    /// snapshot so they survive the snapshot being consumed into an
+    /// unprepared world. Empty when the candidate carries no extension state
+    /// (stock saves, or no native runtime loaded when the save was written).
+    pub fn take_extension_state(&mut self) -> Vec<u8> {
+        std::mem::take(&mut *self.ext_native_state)
     }
 
     fn require_player_resources(&self) -> Result<&SavedScenarioResources, SnapshotError> {
@@ -1331,15 +1360,28 @@ impl GameSnapshot {
     /// admission checks so a rejected player load cannot leave extension
     /// runtimes replaced.
     fn install_extension_state(snapshot: &GameSnapshot) -> Result<(), SnapshotError> {
-        if !snapshot.ext_native_state.is_empty() {
-            crate::sim::ext_native::load_state_bytes(&snapshot.ext_native_state).map_err(
-                |status| {
-                    SnapshotError::InvalidNativeExtensionState(format!(
-                        "load_state_bytes failed with status {status}"
-                    ))
-                },
-            )?;
-        }
+        Self::commit_extension_state_bytes(&snapshot.ext_native_state)
+    }
+
+    /// Round 62: the one fallible operation that mutates live extension
+    /// runtime state during a saved-game load. App persistence calls this
+    /// only after `PreparedSavedGame::prepare` has finished every engine and
+    /// app-level check (resources, terrain, lighting, rules, theater, GPU
+    /// presentation staging). It delegates to
+    /// `ext_native::restore_scenario_state`, which under the state lock
+    /// captures every runtime's prior bytes, starts the new scenario epoch
+    /// (clearing stale per-match runtime state), loads the candidate, and on
+    /// any loader failure restores every captured runtime before returning
+    /// the error. Empty bytes still advance the epoch/clear loaded runtimes so
+    /// a stock save loaded into an extension-enabled process does not inherit
+    /// the previous match's state. Callers must not run further fallible
+    /// preparation steps afterwards.
+    pub fn commit_extension_state_bytes(bytes: &[u8]) -> Result<(), SnapshotError> {
+        crate::sim::ext_native::restore_scenario_state(bytes).map_err(|status| {
+            SnapshotError::InvalidNativeExtensionState(format!(
+                "restore_scenario_state failed with status {status}"
+            ))
+        })?;
         Ok(())
     }
 

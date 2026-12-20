@@ -10,6 +10,11 @@ use thiserror::Error;
 
 const BGRA8_BYTES_PER_PIXEL: u32 = 4;
 
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+use std::path::PathBuf;
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+use std::sync::{Mutex, OnceLock, PoisonError};
+
 #[derive(Debug, Error)]
 pub enum FrameReadbackError {
     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
@@ -33,6 +38,16 @@ pub enum FrameReadbackError {
     PollFailed(#[from] wgpu::PollError),
     #[error("mapped frame length {actual} is smaller than required padded length {required}")]
     ShortMappedBuffer { actual: usize, required: usize },
+    #[error("frame readback returned {actual} bytes, expected {required} for {width}x{height} BGRA8")]
+    PixelBufferSize {
+        width: u32,
+        height: u32,
+        actual: usize,
+        required: usize,
+    },
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    #[error("frame capture I/O failed: {0}")]
+    CaptureIo(#[from] std::io::Error),
 }
 
 /// One encoded texture-to-buffer copy awaiting queue submission and mapping.
@@ -239,6 +254,195 @@ impl PendingTextureReadback {
     }
 }
 
+// ---------------------------------------------------------------- UI pixel capture
+//
+// Test-only, opt-in capture of the real presented swapchain texture. Set
+// `VERA20K_UI_CAPTURE_DIR` to an output directory and
+// `VERA20K_UI_CAPTURE_FRAMES` to one or more comma-separated simulation
+// `binary_frame` numbers (the same counter the `-SPAWN` UI probe uses); the
+// first rendered pass at or after each pending target copies the finished
+// swapchain image, after every draw pass (including the optional colour-vision
+// correction) and before present, into a mapped buffer and writes it as a
+// binary PPM (P6, 8-bit RGB, top-down rows). With both variables unset this
+// adds no GPU work and writes no files.
+//
+// The bytes are whatever the GPU stored in the swapchain: a `Bgra8UnormSrgb`
+// surface yields sRGB-encoded values, which are written unchanged into the PPM
+// (viewers treat P6 as display-referred). Alpha is dropped, as the Windows
+// desktop compositor ignores swapchain alpha for an ordinary window.
+
+/// Parsed opt-in capture request. Unset environment means no plan at all.
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+struct UiCapturePlan {
+    directory: PathBuf,
+    /// Not-yet-captured targets, ascending and unique.
+    pending: Mutex<Vec<u32>>,
+}
+
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+impl UiCapturePlan {
+    fn from_env() -> Option<Self> {
+        let directory = std::env::var_os("VERA20K_UI_CAPTURE_DIR")?;
+        if directory.is_empty() {
+            return None;
+        }
+        let raw = std::env::var("VERA20K_UI_CAPTURE_FRAMES").unwrap_or_default();
+        let mut pending: Vec<u32> = raw
+            .split(',')
+            .filter_map(|token| token.trim().parse::<u32>().ok())
+            .collect();
+        pending.sort_unstable();
+        pending.dedup();
+        if pending.is_empty() {
+            log::warn!(
+                target: "oreo_ui_capture",
+                "VERA20K_UI_CAPTURE_DIR is set but VERA20K_UI_CAPTURE_FRAMES has no frame number; capture disabled"
+            );
+            return None;
+        }
+        Some(Self {
+            directory: PathBuf::from(directory),
+            pending: Mutex::new(pending),
+        })
+    }
+
+    fn plan() -> Option<&'static Self> {
+        static PLAN: OnceLock<Option<UiCapturePlan>> = OnceLock::new();
+        PLAN.get_or_init(UiCapturePlan::from_env).as_ref()
+    }
+
+    /// Claim the earliest pending target at or before `frame`, so at most one
+    /// frame is copied per rendered pass.
+    fn take_due(&self, frame: u32) -> Option<u32> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.first().is_some_and(|&target| target <= frame) {
+            Some(pending.remove(0))
+        } else {
+            None
+        }
+    }
+}
+
+/// A captured frame's copy already encoded into the frame's command encoder.
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) struct PendingUiFrameCapture {
+    readback: PendingTextureReadback,
+    directory: PathBuf,
+    target_frame: u32,
+    observed_frame: u32,
+}
+
+/// Receipt for one PPM written from the real swapchain texture.
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) struct UiCaptureReceipt {
+    pub(crate) path: PathBuf,
+    pub(crate) target_frame: u32,
+    pub(crate) observed_frame: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bytes: u64,
+}
+
+/// Test-only capture hook, called by the frame loop immediately before the
+/// final swapchain image is handed to the driver. Returns `None` without
+/// encoding anything unless `VERA20K_UI_CAPTURE_DIR` names a directory and
+/// `observed_frame` reaches a pending `VERA20K_UI_CAPTURE_FRAMES` target.
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn encode_ui_frame_capture(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    format: wgpu::TextureFormat,
+    observed_frame: Option<u32>,
+) -> Result<Option<PendingUiFrameCapture>, FrameReadbackError> {
+    let Some(plan) = UiCapturePlan::plan() else {
+        return Ok(None);
+    };
+    let Some(observed_frame) = observed_frame else {
+        return Ok(None);
+    };
+    let Some(target_frame) = plan.take_due(observed_frame) else {
+        return Ok(None);
+    };
+    let readback = PendingTextureReadback::encode(
+        device,
+        encoder,
+        texture,
+        format,
+        texture.width(),
+        texture.height(),
+    )?;
+    Ok(Some(PendingUiFrameCapture {
+        readback,
+        directory: plan.directory.clone(),
+        target_frame,
+        observed_frame,
+    }))
+}
+
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+impl PendingUiFrameCapture {
+    /// Wait for the handed-off frame's GPU work, map its readback copy and
+    /// write the binary PPM. Call only after submitting the encoded buffer.
+    pub(crate) fn finish(
+        self,
+        device: &wgpu::Device,
+        submission_index: wgpu::SubmissionIndex,
+        timeout: std::time::Duration,
+    ) -> Result<UiCaptureReceipt, FrameReadbackError> {
+        let Self {
+            readback,
+            directory,
+            target_frame,
+            observed_frame,
+        } = self;
+        let (width, height) = (readback.width, readback.height);
+        let pixels = readback.finish(device, submission_index, timeout)?;
+        let ppm = bgra8_to_ppm(width, height, &pixels)?;
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join(format!("ui_capture_t{target_frame}_f{observed_frame}.ppm"));
+        std::fs::write(&path, &ppm)?;
+        Ok(UiCaptureReceipt {
+            path,
+            target_frame,
+            observed_frame,
+            width,
+            height,
+            bytes: ppm.len() as u64,
+        })
+    }
+}
+
+/// Encode tightly packed top-down BGRA8 texels as a binary PPM (P6, maxval
+/// 255): red and blue are swapped into RGB order and alpha is dropped.
+#[cfg(any(test, not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))))]
+fn bgra8_to_ppm(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, FrameReadbackError> {
+    if width == 0 || height == 0 {
+        return Err(FrameReadbackError::EmptyExtent { width, height });
+    }
+    let required = usize::try_from(
+        u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(u64::from(BGRA8_BYTES_PER_PIXEL)))
+            .ok_or(FrameReadbackError::BufferSizeOverflow { width, height })?,
+    )
+    .map_err(|_| FrameReadbackError::BufferSizeOverflow { width, height })?;
+    if bgra.len() != required {
+        return Err(FrameReadbackError::PixelBufferSize {
+            width,
+            height,
+            actual: bgra.len(),
+            required,
+        });
+    }
+    let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+    ppm.reserve(required / 4 * 3);
+    for texel in bgra.chunks_exact(4) {
+        ppm.extend_from_slice(&[texel[2], texel[1], texel[0]]);
+    }
+    Ok(ppm)
+}
+
 fn align_up(value: u32, alignment: u32) -> Option<u32> {
     debug_assert!(alignment.is_power_of_two());
     value
@@ -303,6 +507,27 @@ mod tests {
             FrameReadbackError::ShortMappedBuffer {
                 actual: 7,
                 required: 8
+            }
+        ));
+    }
+
+    #[test]
+    fn ppm_swaps_bgra_to_rgb_and_drops_alpha() {
+        let ppm = bgra8_to_ppm(2, 1, &[1, 2, 3, 4, 5, 6, 7, 8]).expect("valid BGRA8");
+        assert_eq!(&ppm[..11], b"P6\n2 1\n255\n");
+        assert_eq!(&ppm[11..], &[3, 2, 1, 7, 6, 5]);
+    }
+
+    #[test]
+    fn ppm_rejects_mismatched_buffer_length() {
+        let err = bgra8_to_ppm(2, 2, &[0; 12]).expect_err("short buffer must fail");
+        assert!(matches!(
+            err,
+            FrameReadbackError::PixelBufferSize {
+                width: 2,
+                height: 2,
+                actual: 12,
+                required: 16
             }
         ));
     }

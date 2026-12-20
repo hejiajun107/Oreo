@@ -123,6 +123,15 @@ pub(crate) fn render_frame(state: &mut AppState) {
     let active = overlay_active(state);
     let width = state.renderer.render_width(&state.frontend.screen);
     let height = state.renderer.render_height(&state.frontend.screen);
+    // `HudPaint` instances are built in the UI camera's instance space: the
+    // vertex shader subtracts `camera.camera_pos` (the frame's clamped world
+    // scroll) from every corner, so frame-pixel rects and glyph pens carry
+    // that same offset here, exactly like `ui_modules::paint::build`. Raw
+    // (0,0)-based screen positions would be moved off screen by the scroll.
+    let camera_origin = [
+        state.match_state.input.camera_x.round(),
+        state.match_state.input.camera_y.round(),
+    ];
     let AppState {
         renderer,
         match_state,
@@ -134,12 +143,13 @@ pub(crate) fn render_frame(state: &mut AppState) {
         ..
     } = match_state;
     let gui = match_presentation.dialog_ui.gui_mut();
-    let _ = ext_ui.render_frame(
+    let _ = ext_ui.render_frame_at(
         gui,
         Some(&renderer.bit_font),
         mailbox(),
         width,
         height,
+        camera_origin,
         active,
     );
 }

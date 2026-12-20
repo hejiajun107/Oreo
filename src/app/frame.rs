@@ -2984,8 +2984,47 @@ impl App {
             .renderer
             .gpu
             .encode_color_vision(&mut encoder, &output.texture);
+        // Test-only real-swapchain pixel capture (`VERA20K_UI_CAPTURE_DIR` /
+        // `VERA20K_UI_CAPTURE_FRAMES`): copies the finished presented image
+        // after every draw (including the optional colour-vision pass) and
+        // before hand-off. Unset variables encode nothing and retain no GPU
+        // resources; the target is the same texture that is presented.
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        let pending_ui_frame_capture = crate::render::frame_readback::encode_ui_frame_capture(
+            state.renderer.gpu.device(),
+            &mut encoder,
+            &output.texture,
+            output.texture.format(),
+            if state.frontend.screen == GameScreen::InGame {
+                state
+                    .match_state
+                    .sim_runtime
+                    .runtime()
+                    .map(|runtime| runtime.simulation.session().binary_frame())
+            } else {
+                None
+            },
+        )?;
         let submission = state.renderer.gpu.hand_off_frame(encoder, output);
         let presented_at = Instant::now();
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        if let Some(capture) = pending_ui_frame_capture {
+            let receipt = capture.finish(
+                state.renderer.gpu.device(),
+                submission.index(),
+                crate::render::screenshot::READBACK_TIMEOUT,
+            )?;
+            log::info!(
+                target: "oreo_ui_capture",
+                "ui frame capture written target={} frame={} width={} height={} bytes={} path={}",
+                receipt.target_frame,
+                receipt.observed_frame,
+                receipt.width,
+                receipt.height,
+                receipt.bytes,
+                receipt.path.display()
+            );
+        }
         state
             .external_launch
             .count_cost(crate::app::spawn_frame_cost::Sample::Picture(picture_cost));

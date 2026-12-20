@@ -742,6 +742,17 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
         npatch,
     );
     let incoming = result.scenario.simulation.zip(result.scenario.rules);
+    if incoming.is_some() {
+        // Round 62 (QA F6 / Round 55 M2 residual): a fresh real match/scenario
+        // (skirmish/campaign/multiplayer start, campaign restart, next
+        // mission) begins here. Announce a new monotonic engine scenario
+        // epoch BEFORE the incoming world is installed and before any of its
+        // hooks can run, so loaded extension runtimes clear the previous
+        // match's OEXT instances, auto-script managers and typed-INI caches
+        // deterministically even when the seed and stable handles repeat.
+        // Stock runs with no loaded runtime only advance an atomic counter.
+        crate::sim::ext_native::begin_scenario_epoch();
+    }
     if let Some(sfx) = state.audio.sfx_player.as_mut() {
         // Every committed replacement retires outgoing sources, including a
         // generic fallback with no incoming world. Cancellation precedes both

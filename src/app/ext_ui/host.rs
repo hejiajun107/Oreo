@@ -384,7 +384,8 @@ impl ExtUiHost {
     /// 3. Writes button looks from hover/press/disabled state.
     /// 4. Calls `Gui::layout` for the shared tree only when extension roots
     ///    exist, then builds `HudPaint` from the extension roots alone at
-    ///    frame pixels (`HudSpace { origin: [0,0], scale: 1 }`).
+    ///    frame pixels offset by the UI camera's world-space scroll
+    ///    (`HudSpace { origin, scale: 1 }`).
     ///
     /// The caller supplies the frame-pixel viewport `width`/`height` (from
     /// `RendererState::render_width/height`) and whether the extension
@@ -396,6 +397,29 @@ impl ExtUiHost {
         mailbox: &ExtUiMailbox,
         width: u32,
         height: u32,
+        active: bool,
+    ) -> ExtUiFrameReport {
+        self.render_frame_at(gui, font, mailbox, width, height, [0.0; 2], active)
+    }
+
+    /// [`Self::render_frame`] in the UI pass's instance space.
+    ///
+    /// `origin` is the world-space scroll of the UI camera
+    /// (`BatchRenderer::ui_camera_uniform().camera_pos`, i.e. the frame's
+    /// clamped `camera_x/camera_y`): `HudPaint` adds it to every frame-pixel
+    /// rect and glyph pen, exactly as `ui_modules::paint::build` does, so the
+    /// vertex shader's `corner - camera.camera_pos` lands the overlay at the
+    /// frame pixels (24,72)..(272,180) where the sample authored it. Building
+    /// at raw screen coordinates while drawing through `ui_camera_bind_group`
+    /// subtracts the scroll a second time and sends every quad off screen.
+    pub fn render_frame_at(
+        &mut self,
+        gui: &mut Gui,
+        font: Option<&BitFont>,
+        mailbox: &ExtUiMailbox,
+        width: u32,
+        height: u32,
+        origin: [f32; 2],
         active: bool,
     ) -> ExtUiFrameReport {
         let mut report = ExtUiFrameReport {
@@ -554,7 +578,7 @@ impl ExtUiHost {
             gui,
             Some(&roots),
             HudSpace {
-                origin: [0.0, 0.0],
+                origin,
                 scale: 1.0,
             },
             font,

@@ -2030,3 +2030,169 @@ fn retail_saved_resources_prepare_cross_map_and_roll_back_late_failure_body() {
     );
     assert!(!source_path.exists());
 }
+
+/// Round 62 (P1-1): app-level `prepare_resources` checks run after the engine
+/// snapshot decode. With the real `[OreoObjectExtension]` Pack.ObjectExt
+/// runtime loaded, a candidate whose engine decode is valid but that fails an
+/// app-level check (rules hash, or the late local-view entity binding) must
+/// leave the live extension runtime state byte-identical, and the running
+/// match's extension state must keep advancing. A valid candidate's extension
+/// bytes are only installed by the explicit commit after prepare succeeds.
+///
+/// Needs `RA2_DIR` retail assets and `OREO_EXT_TEST_OBJECT_EXT` pointing at
+/// the built NativeAOT Pack.ObjectExt runtime; skips cleanly when unset.
+#[test]
+fn app_prepare_rejection_leaves_live_extension_state_untouched() {
+    let Ok(pack) = std::env::var("OREO_EXT_TEST_OBJECT_EXT") else {
+        return;
+    };
+    if pack.trim().is_empty() {
+        return;
+    }
+    unsafe {
+        std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+    }
+    let Some(mut save) = incoming_save("SNOW", "") else {
+        return;
+    };
+    let ext_state = || {
+        crate::sim::ext_native::state_bytes()
+            .expect("Pack.ObjectExt runtime loaded for the Round 62 app-prepare transaction test")
+    };
+    assert!(
+        crate::sim::ext_native::has_loaded_runtime(),
+        "Pack.ObjectExt auto-loaded before the candidate snapshot was saved"
+    );
+    // The candidate snapshot saved by `incoming_save` carries the runtime's
+    // extension frame (it was captured through `ext_native::state_bytes`).
+    let mut candidate = crate::sim::snapshot::GameSnapshot::prepare_with_resources(&save.bytes)
+        .expect("valid candidate passes engine admission");
+    assert!(
+        !candidate.take_extension_state().is_empty(),
+        "the saved candidate carries extension runtime bytes"
+    );
+
+    // Drive the still-live extension runtime to a distinct state through a
+    // real match that spawns OEXT-tracked objects.
+    let rules = crate::rules::ruleset::RuleSet::from_ini(
+        &crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n1=HTNK\n2=APOC\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+             Speed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\n\
+             [HTNK]\nOwner=Americans,Russians\nCost=900\nTechLevel=1\nStrength=400\nSight=6\n\
+             Speed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\n\
+             [APOC]\nOwner=Americans,Russians\nCost=1500\nTechLevel=1\nStrength=600\nSight=6\n\
+             Speed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\n",
+        ),
+    )
+    .expect("Round 62 app-prepare rules");
+    let mut live =
+        crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0062u64);
+    for (name, owner, x, y) in [
+        ("MTNK", "Russians", 7, 7),
+        ("HTNK", "Americans", 8, 8),
+        ("APOC", "Russians", 9, 9),
+    ] {
+        live.spawn_object(name, owner, x, y, 0, &rules)
+            .expect("spawn Round 62 app-prepare tank");
+    }
+    for _ in 0..3 {
+        live.advance_tick(&[], Some(&rules), None, None, 33);
+    }
+    let live_state = ext_state();
+
+    let clock = || LOAD_CLOCK_MS;
+    let frontend = frontend_main();
+    let view = SavedGamePreparationView {
+        repository: &save.repository,
+        current_simulation: None,
+        frontend_main: &frontend,
+        rules_owner: &save.owner,
+        tile_cache: &save.warm_cache,
+        lighting: &crate::app::presentation::lighting::MatchLighting::default(),
+        load_clock: &clock,
+    };
+
+    // Failure 1: the candidate passes engine admission and theater/resource
+    // binding, then rejects at the app-level rules-hash comparison.
+    let rejected = save.assets.prepare_saved_load(|assets| {
+        PreparedSavedGame::prepare_resources(&save.bad_rules, &view, assets)
+    });
+    assert!(
+        matches!(
+            rejected,
+            Err(PreparedLoadError::Snapshot(
+                SnapshotError::RulesMismatch { .. }
+            ))
+        ),
+        "bad_rules must reject at the app-level rules-hash check"
+    );
+    assert_eq!(
+        ext_state(),
+        live_state,
+        "app rules-hash rejection must not replace live extension state"
+    );
+
+    // Failure 2: the candidate passes rules/terrain/theater binding and
+    // rejects at the app-level local-view entity binding near the end of
+    // prepare_resources.
+    let rejected = save.assets.prepare_saved_load(|assets| {
+        PreparedSavedGame::prepare_resources(&save.bad_follow, &view, assets)
+    });
+    assert!(
+        matches!(
+            rejected,
+            Err(PreparedLoadError::LocalView(
+                SavedLocalViewError::MissingEntityReference { .. }
+            ))
+        ),
+        "bad_follow must reject at the app-level local-view check"
+    );
+    assert_eq!(
+        ext_state(),
+        live_state,
+        "late app local-view rejection must not replace live extension state"
+    );
+
+    // The live match keeps advancing with its original extension state.
+    live.advance_tick(&[], Some(&rules), None, None, 33);
+    let advanced = ext_state();
+    assert_ne!(
+        advanced, live_state,
+        "live match extension state still advances after rejected app prepares"
+    );
+
+    // A valid prepare_resources decodes and stages the candidate but holds
+    // its extension bytes back; only the explicit commit installs them.
+    let prepared = save
+        .assets
+        .prepare_saved_load(|assets| {
+            PreparedSavedGame::prepare_resources(&save.bytes, &view, assets)
+        })
+        .expect("valid candidate prepares");
+    assert_eq!(
+        ext_state(),
+        advanced,
+        "successful prepare_resources must not install candidate extension state"
+    );
+    assert!(
+        !prepared.extension_state.is_empty(),
+        "prepared candidate retains deferred extension bytes for commit"
+    );
+    GameSnapshot::commit_extension_state_bytes(&prepared.extension_state)
+        .expect("explicit deferred extension commit succeeds");
+    let committed = ext_state();
+    assert_ne!(
+        committed, advanced,
+        "explicit extension commit installs the saved candidate state"
+    );
+    // The single-call wrapper remains equivalent for test/diagnostic loads.
+    let _restored = GameSnapshot::load_with_resources(&save.bytes)
+        .expect("valid candidate still loads through the convenience wrapper");
+    assert_eq!(
+        ext_state(),
+        committed,
+        "explicit deferred commit and load_with_resources install identical state"
+    );
+}

@@ -34,6 +34,19 @@ name = "ext-perf"
 path = "bin/ext-perf.rs"
 required-features = ["perf-probe"]
 
+# Round 60: pure native-extension Host-contract tests extracted from the
+# monolithic `sim::ext_native::tests` module (Round 59 §4, first slice). A
+# separate integration target means editing these tests rebuilds only this
+# small crate plus the `test-support` library, not the whole `--lib` harness.
+# Run explicitly: cargo test -p vera20k-core --test ext_native_host_contract
+#   --features test-support --offline
+# test-engine.ps1 runs it; `required-features` keeps plain default-feature
+# builds from selecting it.
+[[test]]
+name = "ext_native_host_contract"
+path = "tests/ext_native_host_contract.rs"
+required-features = ["test-support"]
+
 # Round 50: headless real-retail E2E harness for the C# extension loader
 # (vera20k-core + real Full-Win64 Game\Data + NativeAOT/CoreCLR packs).
 [[bin]]

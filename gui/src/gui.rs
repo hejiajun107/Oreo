@@ -206,7 +206,7 @@ pub struct Gui {
     /// Who made each node, its layer and root.
     pub(crate) meta: HashMap<NodeId, Meta>,
     /// Each layer's roots, bottom to top.
-    pub(crate) roots: [Vec<NodeId>; 5],
+    pub(crate) roots: [Vec<NodeId>; 6],
     pub(crate) layout: Layout,
     revision: u64,
     /// Scratch for [`Self::remove_all`], kept for its allocation.

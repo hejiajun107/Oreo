@@ -19,6 +19,8 @@ pub mod android_credentials;
 pub mod android_autofill;
 pub mod android_editable;
 pub mod extension_setting;
+pub mod ext_ui_mailbox;
+pub mod ext_ui_wire;
 pub mod kratos_launch;
 pub mod npatch_launch;
 pub mod phobos_launch;

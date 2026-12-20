@@ -21,6 +21,11 @@ pub enum Layer {
     Field,
     Panels,
     Overlay,
+    /// Extension overlays owned by an external client (the C# UI bridge):
+    /// above the map/module overlays and below the host's modal dialogs and
+    /// tooltips, so they can never cover the host's own chrome. Only an
+    /// explicit origin other than the host's may add roots here.
+    Extensions,
     /// Where a root made by plain [`Gui::create`] goes: the host's dialogs
     /// and chrome. Their input and paint order is the dialog stack's.
     Modal,
@@ -34,7 +39,14 @@ impl Layer {
         self >= Layer::Modal
     }
 
-    pub const ALL: [Layer; 5] = [Layer::Field, Layer::Panels, Layer::Overlay, Layer::Modal, Layer::System];
+    pub const ALL: [Layer; 6] = [
+        Layer::Field,
+        Layer::Panels,
+        Layer::Overlay,
+        Layer::Extensions,
+        Layer::Modal,
+        Layer::System,
+    ];
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -146,7 +158,7 @@ impl Gui {
         // The bookkeeping to drop, gathered while the tree still links it.
         let mut gone = std::mem::take(&mut self.gone);
         gone.clear();
-        let mut layers = [false; 5];
+        let mut layers = [false; 6];
         for &id in ids {
             let parent = match self.tree.node(id) {
                 Ok(node) => node.parent,

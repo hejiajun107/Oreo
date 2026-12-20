@@ -137,6 +137,7 @@ const CLIENT_LAYERS: &[(&str, Layer)] = &[
     ("app/diagnostics/replay_video/", Layer::Entry),
     ("app/diagnostics/shell_capture", Layer::Entry),
     ("app/diagnostics/tactical_capture/", Layer::Entry),
+    ("app/ext_ui/", Layer::Presentation),
     ("app/external_launch.rs", Layer::Leaf),
     ("app/frame.rs", Layer::Entry),
     ("app/frontend/", Layer::Pages),

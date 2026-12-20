@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn layers_paint_bottom_to_top() {
-        let names = ["field", "panels", "overlay", "modal", "system"];
+        let names = ["field", "panels", "overlay", "extensions", "modal", "system"];
         let mut hud = hud();
         for (layer, key) in Layer::ALL.into_iter().zip(names).rev() {
             let id = hud

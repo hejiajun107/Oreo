@@ -391,7 +391,12 @@ impl LoadedRuntime {
 /// drain FIFO after the last runtime returns; decision hooks chain the shared
 /// accumulated result through the generated per-pack dispatch.
 struct NativeState {
-    _host: Box<OreoHostApi>,
+    /// One Host API table per successfully initialized runtime. Each table's
+    /// `ctx` is that table's own non-null address, used as the runtime's
+    /// opaque token by the Round 60 extension UI callbacks; the table is the
+    /// only pointer a runtime is initialized with and stays alive here for
+    /// the runtime's lifetime. Existing callbacks ignore `ctx`.
+    _hosts: Vec<Box<OreoHostApi>>,
     runtimes: Vec<LoadedRuntime>,
 }
 
@@ -1568,6 +1573,100 @@ unsafe extern "C" fn host_subject_exists(_ctx: *mut c_void, kind: u32, subject: 
 unsafe extern "C" fn host_log(_ctx: *mut c_void, _level: i32, utf8: *const u8, len: u32) {
     let bytes = unsafe { std::slice::from_raw_parts(utf8, len as usize) };
     log::info!(target: "oreo_ext", "{}", String::from_utf8_lossy(bytes));
+}
+
+/// Round 60: `OreoHostApi.Capabilities` bit 0 (`HostCapabilityUiV1`). Set only
+/// because all four UI callback slots below are non-null.
+const HOST_CAPABILITY_UI_V1: u64 = 1;
+
+/// The runtime's opaque non-null token: its per-runtime `OreoHostApi` table
+/// address (stored in `ctx`). Zero means "no token" and is always refused.
+fn host_ui_token(ctx: *mut c_void) -> u64 {
+    ctx as usize as u64
+}
+
+/// Round 60: `UiSubmit(ctx, frame, len)`. Validates one VUI1 Submit frame and
+/// queues a copy in the bounded mailbox. Never touches app/Gui/renderer state
+/// and never retains the managed buffer. Status: 0 accepted, 1 invalid wire,
+/// 4 refused (not owner/unknown token), 6 limit/overflow (may quarantine),
+/// 7 version mismatch, 9 disabled (quarantined).
+unsafe extern "C" fn host_ui_submit(ctx: *mut c_void, frame: *const u8, len: u32) -> i32 {
+    use crate::util::ext_ui_mailbox::{UI_STATUS_INVALID_ARGUMENT, UI_STATUS_LIMIT, UI_STATUS_REFUSED};
+    use crate::util::ext_ui_wire::UI_MAX_SUBMIT_FRAME_BYTES;
+    let token = host_ui_token(ctx);
+    if token == 0 {
+        return UI_STATUS_REFUSED;
+    }
+    // Reject an oversized declared length before forming a slice from `frame`.
+    if len as usize > UI_MAX_SUBMIT_FRAME_BYTES {
+        return UI_STATUS_LIMIT;
+    }
+    if frame.is_null() {
+        return UI_STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: `frame` is non-null and the caller passes one complete frame of
+    // `len` readable bytes for this synchronous call; `len` is capped at
+    // 64 KiB above. The mailbox copies the bytes and never stores `frame`.
+    let bytes = unsafe { std::slice::from_raw_parts(frame, len as usize) };
+    crate::util::ext_ui_mailbox::mailbox().ui_submit(token, bytes)
+}
+
+/// Round 60: `UiPollInput(ctx, out, cap)`. Returns `20 + 32*n` for the next
+/// batch of up to 64 queued events, 0 when empty, or `-status` on error. A
+/// short/null buffer copies and dequeues nothing.
+unsafe extern "C" fn host_ui_poll_input(ctx: *mut c_void, out: *mut u8, cap: u32) -> i32 {
+    use crate::util::ext_ui_mailbox::UI_STATUS_REFUSED;
+    let token = host_ui_token(ctx);
+    if token == 0 {
+        return -UI_STATUS_REFUSED;
+    }
+    // SAFETY: the caller passes either a null `out` or a writable buffer of
+    // `cap` bytes for this synchronous call. The mailbox writes only when
+    // `out` is non-null and `cap >= required` (at most 2068 bytes), copying
+    // exactly that many bytes and never retaining `out`.
+    unsafe { crate::util::ext_ui_mailbox::mailbox().ui_poll_input(token, out, cap) }
+}
+
+/// Round 60: `UiReset(ctx)`. Owner only: drops pending submits/events, clears
+/// quarantine and asks the app to remove the overlay and bump generation at
+/// the next render boundary. Returns 0 or 4 (refused).
+unsafe extern "C" fn host_ui_reset(ctx: *mut c_void) -> i32 {
+    use crate::util::ext_ui_mailbox::UI_STATUS_REFUSED;
+    let token = host_ui_token(ctx);
+    if token == 0 {
+        return UI_STATUS_REFUSED;
+    }
+    crate::util::ext_ui_mailbox::mailbox().ui_reset(token)
+}
+
+/// Round 60: `UiScreenInfo(ctx, out)`. Fills all 16 bytes of `out` and
+/// returns 0; null `out` returns 1; unknown tokens return 4. Inactive reports
+/// `flags = 0, width = height = 0` with the current generation; flags bit 0
+/// is Active.
+unsafe extern "C" fn host_ui_screen_info(ctx: *mut c_void, out: *mut OreoUiScreenInfo) -> i32 {
+    use crate::util::ext_ui_mailbox::{UI_STATUS_INVALID_ARGUMENT, UI_STATUS_REFUSED};
+    if out.is_null() {
+        return UI_STATUS_INVALID_ARGUMENT;
+    }
+    let token = host_ui_token(ctx);
+    if token == 0 {
+        return UI_STATUS_REFUSED;
+    }
+    match crate::util::ext_ui_mailbox::mailbox().ui_screen_info(token) {
+        Ok(info) => {
+            // SAFETY: `out` was checked non-null and the C ABI caller passes
+            // a valid aligned `OreoUiScreenInfo` for this synchronous write.
+            let out = unsafe { &mut *out };
+            *out = OreoUiScreenInfo {
+                width: if info.active { info.width } else { 0 },
+                height: if info.active { info.height } else { 0 },
+                generation: info.generation,
+                flags: u32::from(info.active),
+            };
+            0
+        }
+        Err(status) => status,
+    }
 }
 
 fn apply_host_action(
@@ -3152,11 +3251,13 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn load_state(plan: &ManifestPlan) -> NativeState {
-    let mut host = Box::new(OreoHostApi {
+/// Builds one runtime's Host API table with every Round 60 callback wired.
+/// `ctx` is filled with this table's own non-null address right after boxing.
+fn new_runtime_host_api() -> Box<OreoHostApi> {
+    Box::new(OreoHostApi {
         abi_version: (1 << 16) | 0,
         struct_size: std::mem::size_of::<OreoHostApi>() as u32,
-        capabilities: 0,
+        capabilities: HOST_CAPABILITY_UI_V1,
         ctx: std::ptr::null_mut(),
         frame: Some(host_frame),
         random: Some(host_random),
@@ -3169,8 +3270,15 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
     type_scripts: Some(host_type_scripts),
     subject_exists: Some(host_subject_exists),
     ini_value: Some(host_ini_value),
-});
-    let host_ptr: *mut OreoHostApi = &mut *host;
+        ui_submit: Some(host_ui_submit),
+        ui_poll_input: Some(host_ui_poll_input),
+        ui_reset: Some(host_ui_reset),
+        ui_screen_info: Some(host_ui_screen_info),
+    })
+}
+
+fn load_state(plan: &ManifestPlan) -> NativeState {
+    let mut hosts: Vec<Box<OreoHostApi>> = Vec::new();
     let mut runtimes = Vec::new();
     for (index, raw) in plan.paths.iter().enumerate() {
         let path = Path::new(raw);
@@ -3336,10 +3444,21 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                         .collect::<Vec<_>>()
                         .join(",")
                 );
+                // Round 60: one Host API table per runtime. Its address is
+                // both the pointer passed to `initialize` and the opaque
+                // non-null owner token carried in `ctx`, kept alive in `hosts`
+                // for the runtime's lifetime.
+                let mut host = new_runtime_host_api();
+                let host_ptr: *mut OreoHostApi = &mut *host;
+                host.ctx = host_ptr as *mut c_void;
+                let token = host_ui_token(host.ctx);
+                crate::util::ext_ui_mailbox::mailbox().register_runtime(token);
                 let status = runtime.initialize(host_ptr);
                 if status == 0 {
                     runtimes.push(runtime);
+                    hosts.push(host);
                 } else {
+                    crate::util::ext_ui_mailbox::mailbox().unregister_runtime(token);
                     log::error!(target: "oreo_ext", "initialize {} failed: {}", runtime.runtime_id, status);
                 }
             }
@@ -3358,7 +3477,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
     }
     RUNTIME_HOOK_MASK.store(capability_mask, Ordering::Relaxed);
     NativeState {
-        _host: host,
+        _hosts: hosts,
         runtimes,
     }
 }
@@ -4070,482 +4189,19 @@ pub(crate) fn projectile_launch(
 #[path = "ext_native_perf_probe.rs"]
 pub mod perf_probe;
 
+/// Round 60: safe, opt-in host-contract test facade for the
+/// `ext_native_host_contract` integration test target. Ordinary builds compile
+/// none of it; see `ext_native_test_support.rs`.
+#[cfg(feature = "test-support")]
+#[path = "ext_native_test_support.rs"]
+pub mod test_support;
+
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn world_guard_bounds_reentrancy_depth_and_host_access() {
-        let mut sim = crate::sim::world::Simulation::new();
-        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
-        assert_eq!(super::WORLD_DEPTH.with(|cell| cell.get()), 0);
-        {
-            let _guard = super::WorldGuard::enter(&mut sim, &rules);
-            assert_eq!(super::WORLD_DEPTH.with(|cell| cell.get()), 1);
-            assert!(super::host_world_access_permitted());
-        }
-        assert_eq!(super::WORLD_DEPTH.with(|cell| cell.get()), 0);
-        super::WORLD_DEPTH.with(|cell| cell.set(super::MAX_WORLD_REENTRANCY_DEPTH + 1));
-        assert!(
-            !super::host_world_access_permitted(),
-            "host world access is refused beyond the reentrancy bound"
-        );
-        super::WORLD_DEPTH.with(|cell| cell.set(0));
-    }
-
-    /// The Host callbacks themselves (not only the helper) must refuse world
-    /// access past the reentrancy bound (error 7), and a callback on another
-    /// thread sees no thread-local world (error 2).
-    #[test]
-    fn host_callbacks_refuse_over_depth_and_foreign_thread() {
-        let mut sim = crate::sim::world::Simulation::new();
-        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
-        super::CURRENT_WORLD.with(|cell| {
-            cell.set(&mut sim as *mut crate::sim::world::Simulation)
-        });
-        super::CURRENT_RULES.with(|cell| {
-            cell.set(rules as *const crate::rules::ruleset::RuleSet)
-        });
-        super::WORLD_DEPTH.with(|cell| cell.set(super::MAX_WORLD_REENTRANCY_DEPTH + 1));
-        let mut out = 0i64;
-        let mut result = 0i64;
-        let get = unsafe { super::host_get(std::ptr::null_mut(), 1, 3, &mut out) };
-        let set = unsafe { super::host_set(std::ptr::null_mut(), 1, 3, 100) };
-        let action = unsafe {
-            super::host_action(std::ptr::null_mut(), 1034, 0, 7, &mut result)
-        };
-        super::WORLD_DEPTH.with(|cell| cell.set(0));
-        super::CURRENT_WORLD.with(|cell| cell.set(std::ptr::null()));
-        super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
-        assert_eq!(get, super::HOST_WORLD_REFUSED, "host_get refused over depth");
-        assert_eq!(set, super::HOST_WORLD_REFUSED, "host_set refused over depth");
-        assert_eq!(
-            action, super::HOST_WORLD_REFUSED,
-            "host_action refused over depth"
-        );
-        let foreign = std::thread::spawn(|| {
-            let mut out = 0i64;
-            unsafe { super::host_get(std::ptr::null_mut(), 1, 3, &mut out) }
-        })
-        .join()
-        .expect("foreign thread joins");
-        assert_eq!(foreign, 2, "foreign thread sees no thread-local world");
-        drop(sim);
-    }
-
-    /// Round 57: the Host `IniValue` callback reads the Round 55 final merged
-    /// raw extension INI store on the hook thread. Return contract: required
-    /// UTF-8 byte length > 0 and copy when the buffer fits; 0 when missing;
-    /// -1 invalid argument; -2 no rules/outside a hook world; -7 over-deep
-    /// access refused. The sizing query (null/0) never writes.
-    #[test]
-    fn host_ini_value_reads_final_merged_extension_metadata() {
-        use crate::rules::extension_ini::type_name_hash;
-        use crate::rules::ruleset::RuleSet;
-        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
-            "[General]\nBaseUnit=AMCV\n\
-             [VehicleTypes]\n0=MTNK\n\
-             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
-             AuraRange=12\nEnabled=yes\nTag=alpha\nNote=αβ\n",
-        ))
-        .expect("ini-value host rules");
-        let mtnk = type_name_hash("MTNK");
-        assert_eq!(rules.extension_ini_value(0, mtnk, "AuraRange"), Some("12"));
-        assert_eq!(rules.extension_ini_value(0, mtnk, "Tag"), Some("alpha"));
-        let mut sim = crate::sim::world::Simulation::new();
-        let key = b"AuraRange";
-        let mut out = [0u8; 32];
-        // Outside a hook world: the rules pointer is not installed.
-        assert_eq!(
-            unsafe {
-                super::host_ini_value(
-                    std::ptr::null_mut(),
-                    0,
-                    mtnk,
-                    key.as_ptr(),
-                    key.len() as u32,
-                    out.as_mut_ptr(),
-                    out.len() as u32,
-                )
-            },
-            -2,
-            "outside a hook world the callback reports rules unavailable"
-        );
-        {
-            let _guard = super::WorldGuard::enter(&mut sim, &rules);
-            // Sizing query: null buffer, zero capacity.
-            let required = unsafe {
-                super::host_ini_value(
-                    std::ptr::null_mut(),
-                    0,
-                    mtnk,
-                    key.as_ptr(),
-                    key.len() as u32,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            assert_eq!(required, 2, "AuraRange=12 requires two UTF-8 bytes");
-            // Short buffer: required length is returned and nothing is written.
-            let mut tiny = [0xAAu8; 1];
-            let short = unsafe {
-                super::host_ini_value(
-                    std::ptr::null_mut(),
-                    0,
-                    mtnk,
-                    key.as_ptr(),
-                    key.len() as u32,
-                    tiny.as_mut_ptr(),
-                    tiny.len() as u32,
-                )
-            };
-            assert_eq!(short, required);
-            assert_eq!(tiny, [0xAA], "a too-small buffer is left untouched");
-            // Null buffer with non-zero capacity is still only a sizing query.
-            let sized = unsafe {
-                super::host_ini_value(
-                    std::ptr::null_mut(),
-                    0,
-                    mtnk,
-                    key.as_ptr(),
-                    key.len() as u32,
-                    std::ptr::null_mut(),
-                    out.len() as u32,
-                )
-            };
-            assert_eq!(sized, required);
-            let written = unsafe {
-                super::host_ini_value(
-                    std::ptr::null_mut(),
-                    0,
-                    mtnk,
-                    key.as_ptr(),
-                    key.len() as u32,
-                    out.as_mut_ptr(),
-                    out.len() as u32,
-                )
-            };
-            assert_eq!(written, required);
-            assert_eq!(&out[..written as usize], b"12", "found value bytes are copied");
-            // Key lookup is ASCII case-insensitive (the store lowercases keys).
-            for spelling in [&b"aurarange"[..], &b"AURARANGE"[..]] {
-                let mut buffer = [0u8; 8];
-                let status = unsafe {
-                    super::host_ini_value(
-                        std::ptr::null_mut(),
-                        0,
-                        mtnk,
-                        spelling.as_ptr(),
-                        spelling.len() as u32,
-                        buffer.as_mut_ptr(),
-                        buffer.len() as u32,
-                    )
-                };
-                assert_eq!(status, 2, "key casing is ASCII-insensitive");
-                assert_eq!(&buffer[..2], b"12");
-            }
-            // Multi-byte UTF-8 value: required length is bytes, not chars.
-            let note_key = b"Note";
-            let note_required = unsafe {
-                super::host_ini_value(
-                    std::ptr::null_mut(),
-                    0,
-                    mtnk,
-                    note_key.as_ptr(),
-                    note_key.len() as u32,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            let mut note = [0u8; 8];
-            let note_written = unsafe {
-                super::host_ini_value(
-                    std::ptr::null_mut(),
-                    0,
-                    mtnk,
-                    note_key.as_ptr(),
-                    note_key.len() as u32,
-                    note.as_mut_ptr(),
-                    note.len() as u32,
-                )
-            };
-            assert_eq!(note_required, "αβ".len() as i32);
-            assert_eq!(note_written, note_required);
-            assert_eq!(&note[..note_written as usize], "αβ".as_bytes());
-            // Missing key / unknown type / reserved category all answer 0.
-            let missing_key = b"NotAuthored";
-            assert_eq!(
-                unsafe {
-                    super::host_ini_value(
-                        std::ptr::null_mut(),
-                        0,
-                        mtnk,
-                        missing_key.as_ptr(),
-                        missing_key.len() as u32,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                },
-                0,
-                "an unauthored key is missing"
-            );
-            assert_eq!(
-                unsafe {
-                    super::host_ini_value(
-                        std::ptr::null_mut(),
-                        0,
-                        type_name_hash("NoSuchType"),
-                        key.as_ptr(),
-                        key.len() as u32,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                },
-                0,
-                "an unknown type hash is missing"
-            );
-            assert_eq!(
-                unsafe {
-                    super::host_ini_value(
-                        std::ptr::null_mut(),
-                        4,
-                        mtnk,
-                        key.as_ptr(),
-                        key.len() as u32,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                },
-                0,
-                "a reserved category byte answers missing"
-            );
-            // Invalid arguments: null key, empty key, non-UTF-8 key, category > 255.
-            assert_eq!(
-                unsafe {
-                    super::host_ini_value(
-                        std::ptr::null_mut(),
-                        0,
-                        mtnk,
-                        std::ptr::null(),
-                        3,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                },
-                -1,
-                "null key pointer is rejected"
-            );
-            assert_eq!(
-                unsafe {
-                    super::host_ini_value(
-                        std::ptr::null_mut(),
-                        0,
-                        mtnk,
-                        key.as_ptr(),
-                        0,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                },
-                -1,
-                "empty key is rejected"
-            );
-            let invalid_utf8 = [0xFFu8, 0xFE];
-            assert_eq!(
-                unsafe {
-                    super::host_ini_value(
-                        std::ptr::null_mut(),
-                        0,
-                        mtnk,
-                        invalid_utf8.as_ptr(),
-                        invalid_utf8.len() as u32,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                },
-                -1,
-                "non-UTF-8 key is rejected"
-            );
-            assert_eq!(
-                unsafe {
-                    super::host_ini_value(
-                        std::ptr::null_mut(),
-                        256,
-                        mtnk,
-                        key.as_ptr(),
-                        key.len() as u32,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                },
-                -1,
-                "category above 255 is rejected"
-            );
-            // Foreign thread inside the guard: no thread-local rules pointer.
-            let key_address = key.as_ptr() as usize;
-            let foreign = std::thread::spawn(move || unsafe {
-                super::host_ini_value(
-                    std::ptr::null_mut(),
-                    0,
-                    mtnk,
-                    key_address as *const u8,
-                    key.len() as u32,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            })
-            .join()
-            .expect("foreign ini_value caller joins");
-            assert_eq!(foreign, -2, "foreign thread sees no thread-local rules");
-            // Over-deep reentrancy is refused with the shared host status 7.
-            super::WORLD_DEPTH.with(|cell| cell.set(super::MAX_WORLD_REENTRANCY_DEPTH + 1));
-            let refused = unsafe {
-                super::host_ini_value(
-                    std::ptr::null_mut(),
-                    0,
-                    mtnk,
-                    key.as_ptr(),
-                    key.len() as u32,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            super::WORLD_DEPTH.with(|cell| cell.set(1));
-            assert_eq!(refused, -7, "over-deep access is refused");
-        }
-        assert_eq!(super::WORLD_DEPTH.with(|cell| cell.get()), 0);
-    }
-
-    /// D20 1C hardening: while a decision Hook 16/17 dispatches, the Host
-    /// callbacks themselves must refuse Set, every non-Log Action and Modify
-    /// with the explicit status 8 without queueing anything, while Get and
-    /// Log keep working and the guard is restored/cleared correctly.
-    #[test]
-    fn decision_hooks_refuse_host_writes_with_status_8() {
-        use crate::rules::ruleset::RuleSet;
-        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
-            "[General]\nBaseUnit=AMCV\n\
-             [VehicleTypes]\n0=MTNK\n\
-             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
-        ))
-        .expect("decision read-only unit rules");
-        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0012);
-        let id = sim
-            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
-            .expect("read-only probe tank spawns");
-        sim.substrate
-            .entities
-            .get_mut(id)
-            .expect("read-only probe tank")
-            .health
-            .set(280);
-        let russian = sim.houses.order().get(0).copied().expect("Russians house");
-        let credits_before = sim
-            .houses
-            .get(&russian)
-            .expect("Russians state")
-            .economy()
-            .credits();
-
-        // Install the same thread-local world/frame/read-only state a damage
-        // decision callback observes.
-        super::CURRENT_WORLD.with(|cell| cell.set(&sim as *const _));
-        super::CURRENT_RULES.with(|cell| cell.set(&rules as *const _));
-        super::SAFE_FRAMES.with(|frames| frames.borrow_mut().push(super::SafeFrame::default()));
-        super::SAFE_ACTIVE.with(|cell| cell.set(true));
-        {
-            let _readonly16 = super::DecisionReadOnlyGuard::enter(16);
-            assert_eq!(super::decision_readonly_hook(), Some(16));
-            {
-                let _readonly17 = super::DecisionReadOnlyGuard::enter(17);
-                assert_eq!(super::decision_readonly_hook(), Some(17));
-                assert_eq!(
-                    unsafe { super::host_set(std::ptr::null_mut(), id, 3, 300) },
-                    super::HOST_DECISION_READONLY_REFUSED,
-                    "nested guard keeps writes refused"
-                );
-            }
-            assert_eq!(
-                super::decision_readonly_hook(),
-                Some(16),
-                "nested guard restores the outer decision hook"
-            );
-            let mut out = 0i64;
-            assert_eq!(
-                unsafe { super::host_get(std::ptr::null_mut(), id, 3, &mut out) },
-                0,
-                "Get stays available in decision hooks"
-            );
-            assert_eq!(out, 280, "Get returns the authoritative Health");
-            let mut result = 0i64;
-            assert_eq!(
-                unsafe { super::host_set(std::ptr::null_mut(), id, 3, 300) },
-                super::HOST_DECISION_READONLY_REFUSED,
-                "Set Health refused with status 8"
-            );
-            assert_eq!(
-                unsafe { super::host_set(std::ptr::null_mut(), id, 1, 0x0000_8000_0000_0000) },
-                super::HOST_DECISION_READONLY_REFUSED,
-                "Set Owner refused with status 8"
-            );
-            for action in [1007i32, 1006, 1004, 1005, 1015, 1022] {
-                result = 7;
-                assert_eq!(
-                    unsafe { super::host_action(std::ptr::null_mut(), action, id, 25, &mut result) },
-                    super::HOST_DECISION_READONLY_REFUSED,
-                    "write action {action} refused with status 8"
-                );
-                assert_eq!(result, 7, "refused action {action} leaves the out receipt untouched");
-            }
-            result = 9;
-            assert_eq!(
-                unsafe {
-                    super::host_modify_api(
-                        std::ptr::null_mut(),
-                        id,
-                        39,
-                        0,
-                        0x10000,
-                        -1,
-                        0,
-                        0,
-                        &mut result,
-                    )
-                },
-                super::HOST_DECISION_READONLY_REFUSED,
-                "Modify refused with status 8"
-            );
-            assert_eq!(result, 9, "refused Modify leaves the out handle untouched");
-            let mut logged = 0i64;
-            assert_eq!(
-                unsafe { super::host_action(std::ptr::null_mut(), 1034, 0, 4242, &mut logged) },
-                0,
-                "Log action stays available in decision hooks"
-            );
-            assert_eq!(logged, 4242, "Log returns its immediate value");
-        }
-        assert_eq!(super::decision_readonly_hook(), None, "guard restores read-write state");
-        let frame = super::SAFE_FRAMES
-            .with(|frames| frames.borrow_mut().pop())
-            .expect("decision unit frame");
-        assert!(
-            frame.queue.is_empty(),
-            "refused Host writes enqueue nothing"
-        );
-        super::SAFE_ACTIVE.with(|cell| cell.set(false));
-        super::CURRENT_WORLD.with(|cell| cell.set(std::ptr::null()));
-        super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
-        let entity = sim.substrate.entities.get(id).expect("tank still alive");
-        assert_eq!(entity.health.current(), 280, "refused writes did not change Health");
-        assert_eq!(
-            sim.houses
-                .get(&russian)
-                .expect("Russians state")
-                .economy()
-                .credits(),
-            credits_before,
-            "refused AddMoney did not change credits"
-        );
-    }
-
+    // Round 60: the four pure Host-contract tests that used to start this
+    // module now live in `tests/ext_native_host_contract.rs` and run through
+    // the `test_support` facade, so editing them no longer rebuilds this
+    // monolithic `--lib` test harness.
     /// Opt-in capability-mask test: a pack that binds only `FrameEnd` must not
     /// disable the parallel object turn / projectile paths.
     #[test]

@@ -352,6 +352,11 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     // Client module nodes lie over the match: a press on a clickable one, a
     // press that dismisses one, or a map click a module captures never
     // reaches the chrome or the battlefield (RFC 0001 section 10).
+    // Managed extension overlay (`Pack.UiOverlay`, VUI1) paints above the
+    // wasm modules and takes the left button first; right/middle pass through.
+    if crate::app::ext_ui::pointer_button(state, button, pressed) {
+        return;
+    }
     if crate::app::ui_modules::pointer_button(state, button, pressed) {
         return;
     }
@@ -2121,8 +2126,13 @@ pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
         }
         return;
     }
-    // Client module nodes follow the pointer (`Hover`) before the game does.
-    crate::app::ui_modules::pointer_moved(state);
+    // Managed extension overlay hover (`app::ext_ui`, frame pixels) over the
+    // wasm modules: a wasm node under the overlay does not highlight through
+    // it. Stock/game pointer handling below is unchanged.
+    if !crate::app::ext_ui::pointer_moved(state) {
+        // Client module nodes follow the pointer (`Hover`) before the game does.
+        crate::app::ui_modules::pointer_moved(state);
+    }
     // Minimap: gamemd re-centers only on press edges and ignores held motion
     // (decompile 0x006539D0: `param_1 & 0x22` early-out). While a minimap press
     // is held we do NOT follow the cursor — but still swallow the move so it

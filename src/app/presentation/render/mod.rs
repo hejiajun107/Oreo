@@ -1895,6 +1895,10 @@ fn upload_to_gpu(
     if let Some(ui) = state.match_state.ui_modules.as_ref() {
         crate::app::ui_modules::paint::upload(ui, &mut pool);
     }
+    // Managed extension overlay (C# `Pack.UiOverlay`): the instances its
+    // `ExtUiHost::render_frame` built this pass into its own pooled buffer.
+    // Empty without extension nodes (count 0, nothing drawn).
+    pool.upload("ext_ui", state.match_state.ext_ui.hud().instances());
     rendered_verdict
 }
 

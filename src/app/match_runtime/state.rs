@@ -99,6 +99,13 @@ pub(crate) struct MatchState {
     /// pays nothing for them. Built when the world is installed, dropped
     /// with it ([`crate::app::ui_modules`]).
     pub(crate) ui_modules: Option<crate::app::ui_modules::UiModules>,
+    /// Managed extension overlay (`UiOverlayDemo` / `Pack.UiOverlay`, VUI1):
+    /// the app-owned retained overlay host beside `ui_modules`. Presentation
+    /// state only, never part of `Simulation`, snapshots, replays or hashes;
+    /// costs nothing but an empty host when no extension submits UI. Built at
+    /// match-state construction, drained each render pass by
+    /// `app::ext_ui::render_frame`, and cleared on teardown.
+    pub(crate) ext_ui: crate::app::ext_ui::ExtUiHost,
 }
 
 impl MatchState {

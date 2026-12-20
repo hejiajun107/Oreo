@@ -1,6 +1,6 @@
-//! Round 60: pure `ext_native` Host-contract tests, extracted from the
+//! Round 60/61: pure `ext_native` Host-contract tests, extracted from the
 //! monolithic `sim::ext_native::tests` module into their own Cargo integration
-//! test target (Round 59 §4, first slice).
+//! test target (Round 59 §4; Round 60 first slice, Round 61 second slice).
 //!
 //! These tests exercise the private Host callback contract only through
 //! `vera20k_core::sim::ext_native::test_support` and the public fixture APIs.
@@ -18,6 +18,10 @@
 //! * `host_callbacks_refuse_over_depth_and_foreign_thread`
 //! * `host_ini_value_reads_final_merged_extension_metadata`
 //! * `decision_hooks_refuse_host_writes_with_status_8`
+//!
+//! Round 61 second slice (moved from `sim::ext_native::tests`, assertions and
+//! comments preserved; only private-state setup uses the extended facade):
+//! * `host_money_read_and_action_prevalidation_contract`
 
 use vera20k_core::rules::extension_ini::type_name_hash;
 use vera20k_core::rules::ruleset::RuleSet;
@@ -320,5 +324,138 @@ fn decision_hooks_refuse_host_writes_with_status_8() {
             .credits(),
         credits_before,
         "refused AddMoney did not change credits"
+    );
+}
+
+/// Round 45/61: read-only house credit visibility (`Money` property 82) plus
+/// enqueue-time prevalidation mirrors for the newly guarded Actions.
+///
+/// Moved from `sim::ext_native::tests` in Round 61 (second split slice). The
+/// original set `CURRENT_WORLD`/`CURRENT_RULES` and pushed/popped
+/// `SAFE_FRAMES` by hand; here `host::with_world_safe_frame` installs the
+/// world pointers plus one frame and drains it through the production
+/// `drain_safe_commands` on scope exit, `host::with_host_world` reads Money
+/// after the drain, and `host::with_safe_dispatch_frame` checks that the
+/// rejected enqueue-time calls queue nothing. Assertions are unchanged.
+#[test]
+fn host_money_read_and_action_prevalidation_contract() {
+    let rules = RuleSet::from_ini(&clear_ground_ini(
+        "[General]\nBaseUnit=AMCV\n\
+         [VehicleTypes]\n0=MTNK\n\
+         [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
+    ))
+    .expect("money/prevalidation rules");
+    let mut sim = rival_arena(&rules, 0x7055_0000_0024);
+    let id = sim
+        .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
+        .expect("prevalidation tank spawns");
+    sim.entity_mut_for_test(id)
+        .expect("prevalidation tank")
+        .health
+        .set_for_test(250);
+    let russian = sim.houses().order().get(0).copied().expect("Russians house");
+    let credits_before = sim
+        .houses()
+        .get(&russian)
+        .expect("Russians state")
+        .economy()
+        .credits();
+    let house_ref = 0x0000_8000_0000_0000u64;
+    let mut result = 0i64;
+
+    // World context + one fresh safe-dispatch frame; the frame is popped and
+    // drained through the production drain on scope exit.
+    host::with_world_safe_frame(&mut sim, &rules, |sim, rules| {
+        let mut money = 0i64;
+        assert_eq!(
+            host::host_get(house_ref, host::HOST_PROPERTY_MONEY, &mut money),
+            0,
+            "Money(82) reads a house reference before entity lookup"
+        );
+        assert_eq!(
+            money,
+            i64::from(credits_before),
+            "Money returns the authoritative pre-drain credits"
+        );
+        assert_eq!(
+            host::safe_handle_action(sim, rules, 1015, house_ref, 25, &mut result),
+            0
+        );
+        assert_eq!(result, 1);
+        let mut pending_money = 0i64;
+        assert_eq!(
+            host::host_get(house_ref, host::HOST_PROPERTY_MONEY, &mut pending_money),
+            0
+        );
+        assert_eq!(
+            pending_money,
+            i64::from(credits_before),
+            "queued AddMoney is not overlaid on Money Get in the same callback"
+        );
+    });
+
+    host::with_host_world(&sim, &rules, || {
+        let mut after_money = 0i64;
+        assert_eq!(
+            host::host_get(house_ref, host::HOST_PROPERTY_MONEY, &mut after_money),
+            0
+        );
+        assert_eq!(
+            after_money,
+            i64::from(credits_before) + 25,
+            "after drain, Money(82) exposes the committed AddMoney result to later callbacks"
+        );
+    });
+
+    // Invalid enqueue-time inputs are now rejected before receipt 1 and
+    // leave the SafeFrame queue empty.
+    result = 0;
+    let ((), queued) = host::with_safe_dispatch_frame(|| {
+        assert_eq!(
+            host::safe_handle_action(&sim, &rules, 1006, id, -1, &mut result),
+            5,
+            "Damage rejects a negative amount at enqueue"
+        );
+        assert_eq!(
+            host::safe_handle_action(&sim, &rules, 1000, id, 2, &mut result),
+            5,
+            "FireWeapon rejects a slot outside 0/1 at enqueue"
+        );
+        assert_eq!(
+            host::safe_handle_action(&sim, &rules, 1000, id, 0, &mut result),
+            3,
+            "FireWeapon rejects a shooter without an attack target at enqueue"
+        );
+        assert_eq!(
+            host::safe_handle_action(&sim, &rules, 1003, id, -1, &mut result),
+            5,
+            "AttachAnim rejects an invalid AnimType index at enqueue"
+        );
+        let cell = host::cell_ref(5, 5);
+        assert_eq!(
+            host::safe_handle_action(&sim, &rules, 1002, cell as u64, -1, &mut result),
+            5,
+            "SpawnAnim rejects an invalid AnimType index at enqueue"
+        );
+        assert_eq!(
+            host::safe_handle_action(&sim, &rules, 1026, cell as u64, -1, &mut result),
+            5,
+            "DetonateWarhead rejects a negative damage value at enqueue"
+        );
+        assert_eq!(
+            host::safe_handle_action(&sim, &rules, 1024, 9999, 1, &mut result),
+            5,
+            "SetVar rejects an unknown declared variable id at enqueue"
+        );
+        assert_eq!(
+            host::action_targets_entity_slot(1024),
+            false,
+            "SetVar target is a variable id, never an entity slot"
+        );
+        assert_eq!(host::action_targets_entity_slot(1006), true);
+    });
+    assert_eq!(
+        queued, 0,
+        "all rejected calls left the deferred queue empty"
     );
 }

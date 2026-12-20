@@ -115,6 +115,9 @@ pub(crate) fn reset_scenario_exit_runtime(
     // client modules or their nodes (`ui_modules::install` builds the
     // incoming one's).
     crate::app::ui_modules::drop_modules(match_state);
+    // The managed extension overlay is per-match too: drop its nodes and
+    // pending VUI1 work so nothing survives into the shell or the next world.
+    crate::app::ext_ui::teardown(match_state);
     crate::app::lan_service::return_transport(frontend, match_state);
     audio.restore_sound_master();
     // NPATCH (NPExt bug-fix changelog item 79, issue #2931): a mid-shake

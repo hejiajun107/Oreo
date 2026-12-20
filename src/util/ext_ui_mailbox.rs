@@ -245,6 +245,12 @@ impl ExtUiMailbox {
     /// successful call copies one VUI1 Events frame and dequeues exactly
     /// those events.
     ///
+    /// Owner rules: a registered, unquarantined runtime may poll before any
+    /// owner is claimed (the C# `ExtensionUi.Pump` polls first on a fresh
+    /// active host); with no owner there can be no events, so it returns 0
+    /// without claiming ownership. Once an owner exists, only that owner's
+    /// token polls; any other registered token gets `-Refused`.
+    ///
     /// # Safety
     /// When `out` is non-null and `cap >= required`, `out` must point to at
     /// least `required` writable bytes for the duration of this call.
@@ -256,8 +262,13 @@ impl ExtUiMailbox {
         if inner.quarantined {
             return -UI_STATUS_DISABLED;
         }
-        if inner.owner != Some(token) {
-            return -UI_STATUS_REFUSED;
+        match inner.owner {
+            // No owner yet: no event can have been queued (push_event needs
+            // an owner), and a fresh Pump must be able to poll before its
+            // first Submit claims ownership.
+            None => return 0,
+            Some(owner) if owner != token => return -UI_STATUS_REFUSED,
+            Some(_) => {}
         }
         let count = inner.events.len().min(EXT_UI_POLL_BATCH_EVENTS);
         if count == 0 {
@@ -550,6 +561,10 @@ mod tests {
             mb.ui_screen_info(1).unwrap(),
             UiScreenSnapshot::default()
         );
+        // Fresh allowed tokens can poll before any owner is claimed (Pump
+        // polls before its first Submit); an empty poll is 0, not Refused.
+        assert_eq!(poll(&mb, 1, std::ptr::null_mut(), 0), 0);
+        assert_eq!(poll(&mb, 2, std::ptr::null_mut(), 0), 0);
         // Active, unowned: both registered runtimes may see it and race to claim.
         mb.set_screen(640, 480, true, 3);
         assert!(mb.ui_screen_info(1).unwrap().active);
@@ -557,6 +572,10 @@ mod tests {
         assert_eq!(mb.ui_screen_info(1).unwrap().width, 640);
         assert_eq!(mb.ui_submit(1, &valid_frame()), UI_STATUS_OK);
         assert_eq!(mb.owner(), Some(1));
+        // The owner token polls (empty) while the other registered token is
+        // refused only now that an owner exists.
+        assert_eq!(poll(&mb, 1, std::ptr::null_mut(), 0), 0);
+        assert_eq!(poll(&mb, 2, std::ptr::null_mut(), 0), -UI_STATUS_REFUSED);
         assert!(mb.ui_screen_info(1).unwrap().active);
         assert!(!mb.ui_screen_info(2).unwrap().active);
         assert_eq!(mb.ui_screen_info(2).unwrap().generation, 3);
@@ -564,6 +583,9 @@ mod tests {
         mb.set_screen(0, 0, false, 4);
         assert_eq!(mb.owner(), None);
         assert_eq!(mb.pending_requests(), 0);
+        // Deactivation drops ownership: both registered tokens poll empty again.
+        assert_eq!(poll(&mb, 1, std::ptr::null_mut(), 0), 0);
+        assert_eq!(poll(&mb, 2, std::ptr::null_mut(), 0), 0);
         assert_eq!(mb.ui_screen_info(1).unwrap(), UiScreenSnapshot { width: 0, height: 0, generation: 4, active: false });
         mb.set_screen(800, 600, true, 5);
         assert!(mb.ui_screen_info(2).unwrap().active);
@@ -641,8 +663,20 @@ mod tests {
         assert_eq!(mb.ui_reset(7), UI_STATUS_OK);
         assert_eq!(mb.owner(), Some(7));
         assert_eq!(mb.pending_events(), 0);
+        // Reset does not bump the generation inside the mailbox: the managed
+        // Pump waits for the app boundary to process Reset and bump it.
+        assert_eq!(mb.generation(), 1);
+        assert_eq!(mb.ui_screen_info(7).unwrap().generation, 1);
+        assert_eq!(mb.pending_requests(), 1, "only the Reset marker remains");
+        assert_eq!(poll(&mb, 7, std::ptr::null_mut(), 0), 0);
         assert!(mb.take_requests(7).contains(&UiRequest::Reset));
         assert_eq!(mb.take_requests(7), Vec::new());
+        // App boundary: process Reset -> clear overlay, bump generation,
+        // publish the new generation; the refreshed Pump now sees it.
+        let generation = mb.bump_generation();
+        assert_eq!(generation, 2);
+        mb.set_screen(240, 120, true, generation);
+        assert_eq!(mb.ui_screen_info(7).unwrap().generation, 2);
         // A submit after Reset is ordered after the Reset marker.
         assert_eq!(mb.ui_submit(7, &valid_frame()), UI_STATUS_OK);
         let requests = mb.take_requests(7);
@@ -657,15 +691,26 @@ mod tests {
     fn poll_input_two_call_contract_batches_and_orders_events() {
         let mb = setup();
         mb.register_runtime(7);
+        mb.register_runtime(8);
         mb.set_screen(240, 120, true, 1);
-        // Before any owner is claimed even a registered runtime is refused.
-        assert_eq!(poll(&mb, 7, std::ptr::null_mut(), 0), -UI_STATUS_REFUSED);
+        // Fresh active host, no owner yet: every registered runtime (the C#
+        // ExtensionUi.Pump polls before its first Submit) gets an empty poll
+        // of 0, not Refused, and polling does not claim ownership.
+        assert_eq!(poll(&mb, 7, std::ptr::null_mut(), 0), 0);
+        assert_eq!(poll(&mb, 8, std::ptr::null_mut(), 0), 0);
+        assert_eq!(mb.owner(), None);
+        // Unknown/unregistered tokens are still refused.
+        assert_eq!(poll(&mb, 9, std::ptr::null_mut(), 0), -UI_STATUS_REFUSED);
+        assert_eq!(poll(&mb, 0, std::ptr::null_mut(), 0), -UI_STATUS_REFUSED);
         // Without an owner no event can be queued.
         assert!(!mb.push_event(0, UiClientEvent::click(3)));
         assert!(!mb.push_event(7, UiClientEvent::click(3)));
         // Claim ownership first.
         assert_eq!(mb.ui_submit(7, &valid_frame()), UI_STATUS_OK);
         let _ = mb.take_requests(7);
+        // Once owned, the owner polls (empty) and another runtime is refused.
+        assert_eq!(poll(&mb, 7, std::ptr::null_mut(), 0), 0);
+        assert_eq!(poll(&mb, 8, std::ptr::null_mut(), 0), -UI_STATUS_REFUSED);
         assert_eq!(poll(&mb, 7, std::ptr::null_mut(), 0), 0);
         let events: Vec<UiClientEvent> = (0..70)
             .map(|i| match i % 3 {

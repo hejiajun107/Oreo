@@ -6,6 +6,7 @@
 //! from managed code is the bounded mailbox; its outputs to managed code are
 //! ordered 32-byte client events.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use vera20k_gui::{Gui, Layer, NodeId, NodeKind, Origin, Prop, Rect, Rgba, Value};
@@ -48,6 +49,30 @@ pub enum ExtUiKey {
     BackTab,
     Enter,
     Escape,
+}
+
+impl ExtUiKey {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Tab => "Tab",
+            Self::BackTab => "BackTab",
+            Self::Enter => "Enter",
+            Self::Escape => "Escape",
+        }
+    }
+}
+
+/// Last overlay state written to the change-only `oreo_ext_ui` trace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExtUiTrace {
+    generation: u32,
+    nodes: usize,
+    runs: usize,
+    instances: usize,
+}
+
+fn trace_focus(focus: Option<u32>) -> String {
+    focus.map_or_else(|| "none".to_owned(), |serial| serial.to_string())
 }
 
 /// Read-only view of one extension node's real `NodeId` and bridge sidecar
@@ -128,6 +153,14 @@ pub struct ExtUiHost {
     height: u32,
     owner_token: u64,
     generation: u32,
+    /// Change-only trace state (logging never alters overlay behaviour).
+    trace: ExtUiTrace,
+    /// Picture key whose GPU draw was last traced (`Cell`: the draw pass
+    /// holds the match state immutably).
+    last_drawn_key: Cell<Option<u64>>,
+    /// Keyboard key whose press edge the overlay consumed; its matching
+    /// release is consumed without calling [`Self::key_edge`] again.
+    owned_key: Option<ExtUiKey>,
 }
 
 impl Default for ExtUiHost {
@@ -153,6 +186,9 @@ impl ExtUiHost {
             height: 0,
             owner_token: 0,
             generation: 0,
+            trace: ExtUiTrace::default(),
+            last_drawn_key: Cell::new(None),
+            owned_key: None,
         }
     }
 
@@ -252,8 +288,88 @@ impl ExtUiHost {
         self.pressed = None;
         self.focus = None;
         self.ext_keyboard_active = false;
+        self.owned_key = None;
+        self.last_drawn_key.set(None);
         self.hud.clear();
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Change-only overlay trace on target `oreo_ext_ui`: one
+    /// `ui overlay applied gen=.. applied=.. nodes=.. runs=.. instances=..
+    /// frame=WxH` line per applied/changed active overlay, and one
+    /// `ui overlay cleared gen=.. reason=.. nodes=0` per real clear. A match
+    /// with no extension overlay emits neither.
+    fn trace_render(
+        &mut self,
+        report: &ExtUiFrameReport,
+        width: u32,
+        height: u32,
+        clear_reason: Option<&'static str>,
+    ) {
+        let snapshot = ExtUiTrace {
+            generation: report.generation,
+            nodes: report.nodes,
+            runs: report.runs,
+            instances: report.instances,
+        };
+        if !report.active {
+            let was_visible = self.trace.nodes > 0 || self.trace.instances > 0;
+            if report.cleared || was_visible {
+                log::info!(target: "oreo_ext_ui", 
+                    "ui overlay cleared gen={} reason={} nodes=0",
+                    report.generation,
+                    clear_reason.unwrap_or("inactive")
+                );
+            }
+            self.last_drawn_key.set(None);
+            self.trace = snapshot;
+            return;
+        }
+        let changed = report.applied > 0
+            || report.cleared
+            || snapshot != self.trace;
+        if changed
+            && (report.applied > 0 || report.nodes > 0 || self.trace.nodes > 0 || report.cleared)
+        {
+            log::info!(target: "oreo_ext_ui", 
+                "ui overlay applied gen={} applied={} nodes={} runs={} instances={} frame={}x{}",
+                report.generation,
+                report.applied,
+                report.nodes,
+                report.runs,
+                report.instances,
+                width,
+                height
+            );
+        }
+        if report.cleared {
+            log::info!(target: "oreo_ext_ui", 
+                "ui overlay cleared gen={} reason={} nodes=0",
+                report.generation,
+                clear_reason.unwrap_or("reset")
+            );
+        }
+        if report.nodes == 0 {
+            self.last_drawn_key.set(None);
+        }
+        self.trace = snapshot;
+    }
+
+    /// Called by the real draw pass after it recorded this overlay's
+    /// instances: logs `ui overlay drawn runs=<n> instances=<n>` once per
+    /// distinct overlay picture (generation, revision, hover/press/focus,
+    /// viewport), not once per presented frame.
+    pub fn note_draw_evidence(&self) {
+        let runs = self.hud.runs().len();
+        let instances = self.hud.instances().len();
+        if runs == 0 || instances == 0 {
+            return;
+        }
+        let key = self.picture_key();
+        if self.last_drawn_key.get() != key {
+            self.last_drawn_key.set(key);
+            log::info!(target: "oreo_ext_ui", "ui overlay drawn runs={} instances={}", runs, instances);
+        }
     }
 
     /// Once-per-pass render boundary (to be called by R61's `App::render_frame`
@@ -286,6 +402,7 @@ impl ExtUiHost {
             generation: mailbox.generation(),
             ..Default::default()
         };
+        let mut clear_reason: Option<&'static str> = None;
         if !active {
             let had_overlay = !self.nodes.is_empty();
             let was_live = self.surface_active || self.owner_token != 0 || mailbox.owner().is_some();
@@ -298,6 +415,7 @@ impl ExtUiHost {
                 self.ext_keyboard_active = false;
                 self.hud.clear();
             }
+            self.owned_key = None;
             if was_live {
                 let generation = mailbox.bump_generation();
                 mailbox.set_screen(0, 0, false, generation);
@@ -311,6 +429,7 @@ impl ExtUiHost {
             self.generation = mailbox.generation();
             report.generation = self.generation;
             report.cleared = had_overlay;
+            self.trace_render(&report, width, height, Some("inactive"));
             return report;
         }
 
@@ -328,11 +447,19 @@ impl ExtUiHost {
             if !self.nodes.is_empty() {
                 self.clear(gui);
                 cleared_now = true;
+                clear_reason = Some(if activating {
+                    "reactivate"
+                } else if dims_changed {
+                    "viewport"
+                } else {
+                    "owner"
+                });
             } else {
                 self.hovered = None;
                 self.pressed = None;
                 self.focus = None;
                 self.ext_keyboard_active = false;
+                self.owned_key = None;
                 self.hud.clear();
             }
             if dims_changed || owner_changed {
@@ -361,6 +488,7 @@ impl ExtUiHost {
                     UiRequest::Reset => {
                         self.clear(gui);
                         cleared_now = true;
+                        clear_reason = Some("reset");
                         self.generation = mailbox.bump_generation();
                         mailbox.set_screen(width, height, true, self.generation);
                     }
@@ -377,6 +505,7 @@ impl ExtUiHost {
                                 if !self.nodes.is_empty() {
                                     self.clear(gui);
                                     cleared_now = true;
+                                    clear_reason = Some("apply-failed");
                                 }
                                 mailbox.quarantine(&reason);
                                 self.generation = mailbox.generation();
@@ -392,6 +521,7 @@ impl ExtUiHost {
         if mailbox.is_quarantined() && !self.nodes.is_empty() {
             self.clear(gui);
             cleared_now = true;
+            clear_reason = Some("apply-failed");
         }
         mailbox.set_screen(width, height, true, self.generation);
         report.generation = self.generation;
@@ -400,6 +530,7 @@ impl ExtUiHost {
 
         if self.roots.is_empty() {
             self.hud.clear();
+            self.trace_render(&report, width, height, clear_reason);
             return report;
         }
         self.refresh_looks(gui);
@@ -432,6 +563,7 @@ impl ExtUiHost {
         report.nodes = self.nodes.len();
         report.runs = self.hud.runs().len();
         report.instances = self.hud.instances().len();
+        self.trace_render(&report, width, height, clear_reason);
         report
     }
 
@@ -466,9 +598,11 @@ impl ExtUiHost {
             self.hovered = next;
             if let Some(old) = old {
                 self.emit(mailbox, UiClientEvent::hover(old, 0));
+                log::info!(target: "oreo_ext_ui", "ui pointer hover serial={old} enter=0 x={x} y={y}");
             }
             if let Some(new) = next {
                 self.emit(mailbox, UiClientEvent::hover(new, 1));
+                log::info!(target: "oreo_ext_ui", "ui pointer hover serial={new} enter=1 x={x} y={y}");
             }
             self.refresh_looks(gui);
         }
@@ -511,12 +645,14 @@ impl ExtUiHost {
             let _ = self.pointer_moved(gui, x, y, mailbox);
             if let Some(target) = self.clickable_target(gui, x, y) {
                 self.pressed = Some(target);
+                log::info!(target: "oreo_ext_ui", "ui pointer press serial={target} x={x} y={y}");
                 if self.is_focus_stop(gui, target) {
                     let changed = self.focus != Some(target);
                     self.focus = Some(target);
                     self.ext_keyboard_active = true;
                     if changed {
                         self.emit(mailbox, UiClientEvent::focus_changed(Some(target)));
+                        log::info!(target: "oreo_ext_ui", "ui focus serial={target}");
                     }
                 }
                 self.refresh_looks(gui);
@@ -534,6 +670,9 @@ impl ExtUiHost {
         let _ = self.pointer_moved(gui, x, y, mailbox);
         if self.clickable_target(gui, x, y) == Some(pressed) {
             self.emit(mailbox, UiClientEvent::click(pressed));
+            log::info!(target: "oreo_ext_ui", "ui click serial={pressed} x={x} y={y}");
+        } else {
+            log::info!(target: "oreo_ext_ui", "ui pointer release serial={pressed} click=0 x={x} y={y}");
         }
         self.refresh_looks(gui);
         true
@@ -559,6 +698,7 @@ impl ExtUiHost {
             self.focus = None;
             self.ext_keyboard_active = false;
             self.emit(mailbox, UiClientEvent::focus_changed(None));
+            log::info!(target: "oreo_ext_ui", "ui focus serial=none");
             return false;
         }
         match key {
@@ -568,13 +708,23 @@ impl ExtUiHost {
                 });
                 if clickable {
                     self.emit(mailbox, UiClientEvent::click(focus_serial));
+                    log::info!(target: "oreo_ext_ui", "ui click serial={focus_serial} key=Enter");
                 }
+                self.owned_key = Some(key);
+                log::info!(target: "oreo_ext_ui", 
+                    "ui key key={} consumed=1 focus={}",
+                    key.name(),
+                    trace_focus(self.focus)
+                );
                 true
             }
             ExtUiKey::Escape => {
                 self.focus = None;
                 self.ext_keyboard_active = false;
                 self.emit(mailbox, UiClientEvent::focus_changed(None));
+                self.owned_key = Some(key);
+                log::info!(target: "oreo_ext_ui", "ui key key={} consumed=1 focus=none", key.name());
+                log::info!(target: "oreo_ext_ui", "ui focus serial=none");
                 true
             }
             ExtUiKey::Tab | ExtUiKey::BackTab => {
@@ -584,7 +734,10 @@ impl ExtUiHost {
                     self.ext_keyboard_active = false;
                     if had_focus {
                         self.emit(mailbox, UiClientEvent::focus_changed(None));
+                        log::info!(target: "oreo_ext_ui", "ui focus serial=none");
                     }
+                    self.owned_key = Some(key);
+                    log::info!(target: "oreo_ext_ui", "ui key key={} consumed=1 focus=none", key.name());
                     return true;
                 }
                 let index = stops.iter().position(|serial| *serial == focus_serial);
@@ -598,10 +751,35 @@ impl ExtUiHost {
                 if next != focus_serial {
                     self.focus = Some(next);
                     self.emit(mailbox, UiClientEvent::focus_changed(Some(next)));
+                    log::info!(target: "oreo_ext_ui", "ui focus serial={next}");
                 }
                 self.ext_keyboard_active = true;
+                self.owned_key = Some(key);
+                log::info!(target: "oreo_ext_ui", 
+                    "ui key key={} consumed=1 focus={}",
+                    key.name(),
+                    trace_focus(self.focus)
+                );
                 true
             }
+        }
+    }
+
+    /// Whether `key` is the key whose press edge the overlay consumed and
+    /// whose matching release it still owns.
+    pub fn key_owned(&self, key: ExtUiKey) -> bool {
+        self.owned_key == Some(key)
+    }
+
+    /// Consumes the release of a key press [`Self::key_edge`] took: true once
+    /// for that key's release, false for every other key. Does not emit any
+    /// event of its own.
+    pub fn key_release(&mut self, key: ExtUiKey) -> bool {
+        if self.owned_key == Some(key) {
+            self.owned_key = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -672,6 +850,7 @@ impl ExtUiHost {
         let was_active = std::mem::take(&mut self.ext_keyboard_active);
         if had_focus || was_active {
             self.emit(mailbox, UiClientEvent::focus_changed(None));
+            log::info!(target: "oreo_ext_ui", "ui focus serial=none");
         }
     }
 

@@ -1264,10 +1264,21 @@ impl GameSnapshot {
     /// Production cold/cross-map admission. Compatibility is checked against
     /// the saved resource owner and its rebuilt RuleSet, never the outgoing
     /// match or header values passed back as their own expected content.
+    ///
+    /// Round 61 (QA residual: rollback after a rejected higher-level snapshot):
+    /// extension runtime state is installed only after every engine admission
+    /// check in this function has accepted the snapshot. A snapshot rejected by
+    /// [`Self::require_player_resources`] (missing scenario resources, resource
+    /// map mismatch, missing local view) therefore never calls the extension
+    /// loaders at all, so OEXT object hosts, generated components and
+    /// AutoScriptHost script state stay exactly as they were. A failure of the
+    /// extension load itself is rolled back inside the generated loader and,
+    /// across multiple runtimes, by `ext_native::load_state_bytes`.
     pub fn load_with_resources(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
         Self::read_header(bytes)?;
-        let snapshot = Self::deserialize_admitted(bytes)?;
+        let snapshot = Self::decode_admitted(bytes)?;
         snapshot.require_player_resources()?;
+        Self::install_extension_state(&snapshot)?;
         Ok(snapshot)
     }
 
@@ -1288,7 +1299,21 @@ impl GameSnapshot {
         Ok(resources)
     }
 
+    /// Test/diagnostic admission path: validate, then install extension state.
+    /// Production player loads use [`Self::load_with_resources`], which keeps
+    /// the resource checks between decode and extension install (Round 61).
+    #[cfg(any(test, feature = "test-support"))]
     fn deserialize_admitted(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
+        let snapshot = Self::decode_admitted(bytes)?;
+        Self::install_extension_state(&snapshot)?;
+        Ok(snapshot)
+    }
+
+    /// Decode and validate a snapshot without touching live extension runtime
+    /// state. Split from [`Self::install_extension_state`] (Round 61) so
+    /// [`Self::load_with_resources`] can reject an incompatible snapshot before
+    /// any extension state is committed.
+    fn decode_admitted(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
         crate::sim::game_entity::clear_legacy_bomb_decode();
         let mut snapshot: GameSnapshot = save_codec::deserialize(bytes)?;
         if let Some(view) = snapshot.local_view.as_mut()
@@ -1298,6 +1323,14 @@ impl GameSnapshot {
         }
         Self::validate_admitted(&mut snapshot)?;
         snapshot.install_manager_stores();
+        Ok(snapshot)
+    }
+
+    /// Commit the native extension state carried by an already validated
+    /// snapshot. Round 61: kept as the single commit point after all engine
+    /// admission checks so a rejected player load cannot leave extension
+    /// runtimes replaced.
+    fn install_extension_state(snapshot: &GameSnapshot) -> Result<(), SnapshotError> {
         if !snapshot.ext_native_state.is_empty() {
             crate::sim::ext_native::load_state_bytes(&snapshot.ext_native_state).map_err(
                 |status| {
@@ -1307,7 +1340,7 @@ impl GameSnapshot {
                 },
             )?;
         }
-        Ok(snapshot)
+        Ok(())
     }
 
     /// The checks a decoded snapshot passes before anything reads it, in

@@ -1,4 +1,4 @@
-//! Phase B1: real extension UI overlay host for C# (`ExtUiHost`).
+//! Phase B1/B2: real extension UI overlay host for C# (`ExtUiHost`).
 //!
 //! The managed extension side speaks VUI1 (`UiBridge`); this module owns one
 //! retained overlay in the match's real `dialog_ui: vera20k_gui::Gui`:
@@ -13,15 +13,328 @@
 //!   crate (`crate::util::ext_ui_mailbox`, `crate::util::ext_ui_wire`) so
 //!   `sim::ext_native` Host API callbacks never touch `Gui`/render state.
 //!
-//! Round 60 (this module) is headless-tested against real `Gui`/`HudPaint`.
-//! Round 61 wires it into `MatchState`, the app frame pass (upload/draw),
-//! the redraw gate and the pointer/keyboard call sites:
-//! `ExtUiHost::render_frame`, `pointer_moved`, `pointer_button`, `key_edge`
-//! and `picture_key` are the intended call surface.
+//! Round 61 wires the host into the real client (`Phase B2`):
+//!
+//! - `render_frame` is called by `App::render_frame` beside
+//!   `ui_modules::render_frame` on every pass, even with no wasm modules. It
+//!   computes the real active surface (local in-match battlefield page, no
+//!   pause/menu/modal/replay/observer/outcome/load) and the frame-pixel
+//!   viewport (`RendererState::render_width/height`), then drives
+//!   `ExtUiHost::render_frame` against the match's `dialog_ui` and the real
+//!   `BitFont`.
+//! - The draw pass uploads `ExtUiHost::hud().instances()` to the pooled GPU
+//!   buffer `"ext_ui"` (`presentation::render`) and draws its `Solid`/`Glyphs`
+//!   runs with `draw_passthrough_range_bound` over the module overlay and
+//!   under tooltips/dialogs (`presentation::render::draw_passes`).
+//! - `match_runtime::redraw_gate::StillFrame::Battlefield` carries
+//!   `ExtUiHost::picture_key()`, so hover/press/click/toggle repaint while
+//!   the simulation still holds still frames.
+//! - `pointer_moved` / `pointer_button` / `key_edge` are called from the real
+//!   input routes (`input::dispatch`, `input::keyboard`) with frame-pixel
+//!   cursor coordinates (`MatchInputState::cursor_position`), before the wasm
+//!   modules and game hotkeys, and are inert outside the active surface.
+//! - `teardown` clears the overlay at match retirement/world replacement.
+//!
+//! All trace lines use target `oreo_ext_ui` at `info` and are change-only; a
+//! match with no extension overlay emits none.
 
 mod host;
 
 pub use host::{ExtNodeInfo, ExtUiFrameReport, ExtUiHost, ExtUiKey};
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use winit::event::{ElementState, MouseButton};
+use winit::keyboard::{Key, NamedKey};
+
+use crate::app::AppState;
+use crate::app::match_runtime::state::MatchState;
+use crate::util::ext_ui_mailbox::mailbox;
+
 #[cfg(all(test, tests_app))]
 mod tests;
+
+/// Rounds a frame-pixel cursor coordinate for the hit test; non-finite
+/// values (never produced by the cursor owner) map to the origin.
+fn pixel(value: f32) -> i32 {
+    if value.is_finite() {
+        value.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32
+    } else {
+        0
+    }
+}
+
+/// Whether the extension overlay surface is live: a local, unpaused
+/// in-match battlefield page with no modal, menu, load, exit or outcome over
+/// it. Replay playback and watcher/observer sessions are inert.
+pub(crate) fn overlay_active(state: &AppState) -> bool {
+    use crate::app::input::precedence::{ScreenPage, presented};
+    use crate::ui::game_screen::GameScreen;
+    if state.frontend.screen != GameScreen::InGame {
+        return false;
+    }
+    let match_state = &state.match_state;
+    if match_state.paused()
+        || match_state.scenario_exit.is_some()
+        || match_state.scenario_outcome.is_some()
+        || match_state.scenario_restart_requested
+        || match_state.frame_stopped
+        || match_state.network_failure.is_some()
+        || state.persistence.pending_load.is_some()
+        || state.frontend.quit_cascade.is_some()
+        || crate::app::App::house_outcome_wait_pending(&match_state.sim_runtime)
+        || match_state.match_diagnostics.is_replay_playback()
+        || crate::app::match_runtime::watching::active(match_state)
+        || state.frontend.replays.playing()
+    {
+        return false;
+    }
+    let rules = crate::app::shell_rules::active_rules(
+        crate::app::shell_rules::RulesSource::of(
+            state.frontend.shell_route,
+            &state.frontend.screen,
+        ),
+        &state.shell_rules,
+        &match_state.sim_runtime,
+    );
+    let (modal, page) = presented(
+        &state.platform,
+        &state.renderer,
+        &state.shell_art,
+        &state.frontend,
+        &state.movie_player,
+        &state.movies,
+        match_state,
+        rules,
+        &state.settings,
+        &state.saved_games,
+    );
+    modal.is_none() && page == ScreenPage::Battlefield
+}
+
+/// Once-per-pass render boundary, called by `App::render_frame` beside
+/// `ui_modules::render_frame` before the redraw gate and the draw pass, even
+/// when the match has no wasm modules. Applies queued VUI1 submits/reset to
+/// the real GUI, rebuilds the overlay's `HudPaint` and keeps the mailbox's
+/// screen info/generation in step with the real surface.
+pub(crate) fn render_frame(state: &mut AppState) {
+    probe_input(state);
+    let active = overlay_active(state);
+    let width = state.renderer.render_width(&state.frontend.screen);
+    let height = state.renderer.render_height(&state.frontend.screen);
+    let AppState {
+        renderer,
+        match_state,
+        ..
+    } = state;
+    let MatchState {
+        ext_ui,
+        match_presentation,
+        ..
+    } = match_state;
+    let gui = match_presentation.dialog_ui.gui_mut();
+    let _ = ext_ui.render_frame(
+        gui,
+        Some(&renderer.bit_font),
+        mailbox(),
+        width,
+        height,
+        active,
+    );
+}
+
+/// Clears the overlay and returns the mailbox surface to inactive at match
+/// retirement or world replacement, so no extension node or pending input
+/// survives into the shell or the next match even if no further frame draws.
+pub(crate) fn teardown(match_state: &mut MatchState) {
+    let mailbox = mailbox();
+    let MatchState {
+        ext_ui,
+        match_presentation,
+        ..
+    } = match_state;
+    let gui = match_presentation.dialog_ui.gui_mut();
+    if ext_ui.surface_active() || ext_ui.node_count() > 0 || mailbox.owner().is_some() {
+        let _ = ext_ui.render_frame(gui, None, mailbox, 0, 0, false);
+    }
+}
+
+/// Pointer motion over the match at the current frame-pixel cursor. Returns
+/// whether an interactive extension node lies under the pointer (the wasm
+/// module hover is then skipped so it does not highlight through the overlay).
+pub(crate) fn pointer_moved(state: &mut AppState) -> bool {
+    let (x, y) = state.match_state.input.cursor_position();
+    let (x, y) = (pixel(x), pixel(y));
+    let mailbox = mailbox();
+    let AppState { match_state, .. } = state;
+    let MatchState {
+        ext_ui,
+        match_presentation,
+        ..
+    } = match_state;
+    let gui = match_presentation.dialog_ui.gui_mut();
+    ext_ui.pointer_moved(gui, x, y, mailbox)
+}
+
+/// Left button edge at the current frame-pixel cursor. Only the left button
+/// reaches the overlay; right/middle/wheel pass through untouched. Returns
+/// whether the overlay consumed the edge (a clickable press, or the release
+/// of a press it captured).
+pub(crate) fn pointer_button(state: &mut AppState, button: MouseButton, pressed: bool) -> bool {
+    if button != MouseButton::Left {
+        return false;
+    }
+    let (x, y) = state.match_state.input.cursor_position();
+    let (x, y) = (pixel(x), pixel(y));
+    let mailbox = mailbox();
+    let AppState { match_state, .. } = state;
+    let MatchState {
+        ext_ui,
+        match_presentation,
+        ..
+    } = match_state;
+    let gui = match_presentation.dialog_ui.gui_mut();
+    ext_ui.pointer_button(gui, x, y, pressed, mailbox)
+}
+
+/// Only these four named keys can ever reach the extension overlay.
+fn ext_key(logical: &Key, shift: bool) -> Option<ExtUiKey> {
+    match logical {
+        // winit has no `BackTab` named key: Shift+Tab arrives as `Tab` with
+        // Shift held and maps to the host's backward focus step.
+        Key::Named(NamedKey::Tab) => Some(if shift {
+            ExtUiKey::BackTab
+        } else {
+            ExtUiKey::Tab
+        }),
+        Key::Named(NamedKey::Enter) => Some(ExtUiKey::Enter),
+        Key::Named(NamedKey::Escape) => Some(ExtUiKey::Escape),
+        _ => None,
+    }
+}
+
+/// Keyboard edge from the real in-match route after chat/pause filters and
+/// before game hotkeys. Maps only Tab/BackTab/Enter/Escape; the host consumes
+/// them only while extension keyboard focus is held. A consumed key's
+/// release (and auto-repeat) is consumed too, without another click; every
+/// other key returns false untouched.
+pub(crate) fn key_edge(
+    state: &mut AppState,
+    edge: &crate::app::input::keyboard::InGameKeyEdge<'_>,
+) -> bool {
+    let shift = state.match_state.input.hotkey_modifiers.shift_key();
+    let Some(key) = ext_key(edge.logical, shift) else {
+        return false;
+    };
+    let AppState { match_state, .. } = state;
+    let MatchState {
+        ext_ui,
+        match_presentation,
+        ..
+    } = match_state;
+    if !edge.state.is_pressed() {
+        return ext_ui.key_release(key);
+    }
+    if edge.repeat {
+        return ext_ui.key_owned(key);
+    }
+    let gui = match_presentation.dialog_ui.gui_mut();
+    ext_ui.key_edge(gui, key, mailbox())
+}
+
+// ---------------------------------------------------------------- test probe
+//
+// Optional `-SPAWN`-only synthetic pointer driver used by the real-client
+// evidence runs. It injects through the same app input functions the window
+// event handler calls (`dispatch::handle_cursor_moved_in_game` and
+// `dispatch::handle_mouse_input`), at frame-pixel coordinates, so hover,
+// press capture, click emission and repaint all exercise the production
+// routing. Unset variables do nothing; ordinary launches never inject input.
+
+fn env_u32(name: &str) -> Option<u32> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+}
+
+fn probe_move(state: &mut AppState, x: u32, y: u32) {
+    state.match_state.input.cursor_x = x as f32;
+    state.match_state.input.cursor_y = y as f32;
+    crate::app::input::dispatch::handle_cursor_moved_in_game(state);
+}
+
+/// Synthetic pointer driver for real-client evidence (`-SPAWN` launches only):
+///
+/// - `VERA20K_UI_PROBE_HOVER_AT_FRAME=<frame>` (optional `_HOVER_X`, `_HOVER_Y`,
+///   default 96,125): once, when the simulated frame (`binary_frame`) is at
+///   least `<frame>` and an extension overlay is already on the active match
+///   surface, moves the frame-pixel cursor there through
+///   `dispatch::handle_cursor_moved_in_game`.
+/// - `VERA20K_UI_PROBE_CLICK_AT_FRAME=<frame>` (optional `_CLICK_X`, `_CLICK_Y`,
+///   default 96,125): once under the same conditions, after any due hover,
+///   moves there and sends a real left press then release through
+///   `dispatch::handle_mouse_input`.
+///
+/// Both are independent and compose with `VERA20K_SPAWN_LEAVE_AT_FRAME`. The
+/// probe logs `ui probe hover scheduled=.. x=.. y=..` /
+/// `ui probe click scheduled=.. x=.. y=..` with the configured frame, never
+/// the observed one, so transcripts stay deterministic.
+pub(crate) fn probe_input(state: &mut AppState) {
+    static HOVER_AT: OnceLock<Option<u32>> = OnceLock::new();
+    static CLICK_AT: OnceLock<Option<u32>> = OnceLock::new();
+    static HOVER_DONE: AtomicBool = AtomicBool::new(false);
+    static CLICK_DONE: AtomicBool = AtomicBool::new(false);
+    let (hover_at, click_at) = (
+        *HOVER_AT.get_or_init(|| env_u32("VERA20K_UI_PROBE_HOVER_AT_FRAME")),
+        *CLICK_AT.get_or_init(|| env_u32("VERA20K_UI_PROBE_CLICK_AT_FRAME")),
+    );
+    if hover_at.is_none() && click_at.is_none() {
+        return;
+    }
+    if !state.external_launch.is_external()
+        || state.match_state.ext_ui.node_count() == 0
+        || !state.match_state.ext_ui.surface_active()
+    {
+        return;
+    }
+    let Some(frame) = state
+        .match_state
+        .sim_runtime
+        .runtime()
+        .map(|runtime| runtime.simulation.session().binary_frame())
+    else {
+        return;
+    };
+    if let Some(at) = hover_at
+        && !HOVER_DONE.load(Ordering::Relaxed)
+        && frame >= at
+    {
+        HOVER_DONE.store(true, Ordering::Relaxed);
+        let x = env_u32("VERA20K_UI_PROBE_HOVER_X").unwrap_or(96);
+        let y = env_u32("VERA20K_UI_PROBE_HOVER_Y").unwrap_or(125);
+        log::info!(target: "oreo_ext_ui", "ui probe hover scheduled={at} x={x} y={y}");
+        probe_move(state, x, y);
+        return;
+    }
+    if let Some(at) = click_at
+        && !CLICK_DONE.load(Ordering::Relaxed)
+        && frame >= at
+    {
+        CLICK_DONE.store(true, Ordering::Relaxed);
+        let x = env_u32("VERA20K_UI_PROBE_CLICK_X").unwrap_or(96);
+        let y = env_u32("VERA20K_UI_PROBE_CLICK_Y").unwrap_or(125);
+        log::info!(target: "oreo_ext_ui", "ui probe click scheduled={at} x={x} y={y}");
+        probe_move(state, x, y);
+        crate::app::input::dispatch::handle_mouse_input(
+            state,
+            MouseButton::Left,
+            ElementState::Pressed,
+        );
+        crate::app::input::dispatch::handle_mouse_input(
+            state,
+            MouseButton::Left,
+            ElementState::Released,
+        );
+    }
+}

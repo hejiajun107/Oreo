@@ -1360,6 +1360,7 @@ impl App {
                         sandbox_full_visibility: false,
                         debug_pause: false,
                         ui_modules: None,
+                        ext_ui: crate::app::ext_ui::ExtUiHost::new(),
                     },
 
                     frontend: crate::app::frontend::state::FrontendState {

@@ -248,6 +248,12 @@ pub(crate) fn still_frame<R>(
                 modules: match_state.ui_modules.as_ref().map(|ui| {
                     crate::app::ui_modules::paint::layers_key(presentation.dialog_ui.gui(), ui)
                 }),
+                // Managed extension overlay (C# `Pack.UiOverlay`): `None`
+                // without extension nodes; otherwise moves on every applied
+                // submit, hover/press/focus look, viewport or generation, so
+                // an interactive overlay repaints while the simulation still
+                // stands still.
+                ext_ui: match_state.ext_ui.picture_key(),
                 panel_due,
                 fonts,
             })
@@ -437,6 +443,12 @@ pub(crate) enum StillFrame {
         /// the draw already holds, and a button the pointer came over,
         /// left, held down or let go.
         modules: Option<((usize, u64), u64, u64, u64)>,
+        /// The managed extension overlay's picture key
+        /// (`app::ext_ui::ExtUiHost::picture_key`): `None` while the match
+        /// has no extension nodes, so stock still frames are unaffected. An
+        /// applied submit, a hover/press/focus look, the viewport or the
+        /// overlay generation moves it and a still battlefield repaints.
+        ext_ui: Option<u64>,
         /// Whether the shown performance panel has new figures.
         panel_due: bool,
         fonts: usize,
@@ -737,6 +749,7 @@ mod tests {
             talk_bubble: bubble,
             atlas_growths: 0,
             modules: None,
+            ext_ui: None,
             panel_due: false,
             fonts: 0,
         }
@@ -804,6 +817,11 @@ mod tests {
         if let StillFrame::Battlefield { modules, .. } = &mut module_nodes {
             *modules = Some(((1, 1), 0, 0, 0));
         }
+        // An extension overlay look change (hover/press/click/toggle).
+        let mut extension_overlay = shown;
+        if let StillFrame::Battlefield { ext_ui, .. } = &mut extension_overlay {
+            *ext_ui = Some(0x0E37_0000_0000_0001);
+        }
         let mut gate = RedrawGate::default();
         gate.record_presented(Some(shown), t, LIMITS);
         assert_eq!(gate.next_pass(after_limit), NextPass::Probe);
@@ -827,6 +845,7 @@ mod tests {
             menu(120, false, [0, 0]),
             new_figures,
             module_nodes,
+            extension_overlay,
         ] {
             assert_eq!(
                 gate.probe_verdict(Some(changed), after_limit, false),

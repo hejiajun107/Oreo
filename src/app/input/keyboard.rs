@@ -113,6 +113,14 @@ pub(crate) fn in_game_key_edge(
     if !hotkeys::input_admitted_while_paused(paused_at_event, edge.logical) {
         return;
     }
+    // Managed extension overlay (`Pack.UiOverlay`, VUI1): only
+    // Tab/BackTab/Enter/Escape while extension keyboard focus is held; the
+    // host consumes them (and their matching releases) before game hotkeys.
+    // Every other key, and any of these without extension focus, falls
+    // through to stock handling unchanged.
+    if crate::app::ext_ui::key_edge(state, &edge) {
+        return;
+    }
     let is_escape = matches!(edge.logical, Key::Named(NamedKey::Escape));
     let locked = crate::app::input::campaign_input::is_locked(&state.match_state);
     // Esc dismisses a client module's node before the game's own Escape

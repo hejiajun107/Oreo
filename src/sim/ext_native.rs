@@ -3214,26 +3214,97 @@ pub fn state_bytes() -> Option<Vec<u8>> {
 /// Restore the per-runtime state collected by [`state_bytes()`]. When no
 /// runtime is configured this is a no-op; otherwise each runtime receives its
 /// length-prefixed slice and its status is returned on failure.
+///
+/// Round 61 (QA residual: rollback after a rejected higher-level snapshot):
+/// the restore is a transaction across the loaded runtimes.
+///
+/// - Phase 1 validates every `[u64 length][bytes]` frame (and that the frames
+///   consume the blob exactly) before any runtime is called, so a truncated or
+///   concatenated engine blob never commits a prefix of the runtimes.
+/// - Phase 2 captures each runtime's pre-load state through its own
+///   `save_state` export before loading it. If a later runtime rejects its
+///   frame, every earlier runtime that already committed is restored from its
+///   captured bytes, so a failed multi-pack restore never leaves a mixed
+///   old/new extension state behind.
+/// - The runtime whose own `load_state` returned non-zero is expected to roll
+///   itself back atomically inside its generated loader (Round 59 OEXT object
+///   snapshot plus Round 61 component/AutoScriptHost transaction). Its loader
+///   is deliberately not called a second time here, so its exact in-memory
+///   timeline/restore-pending flags are preserved.
+///
+/// Boundaries: restoring an earlier OEXT runtime re-enters its generated
+/// loader, which marks the restored timeline as pending; entries/components/
+/// scripts equal the captured pre-load bytes. Single-runtime failures (the
+/// normal save/load path) never take this engine-restore branch. A runtime
+/// whose state cannot be captured by `save_state` cannot be rolled back by the
+/// engine; that failure is logged and the original load status is returned.
 pub fn load_state_bytes(bytes: &[u8]) -> Result<(), i32> {
     let result = with_state(|state| {
+        // Phase 1: validate all frames before touching any live runtime.
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(state.runtimes.len());
         let mut offset = 0usize;
-        for runtime in &state.runtimes {
+        for _ in &state.runtimes {
             if offset + 8 > bytes.len() {
                 return Err(1);
             }
             let len = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap()) as usize;
             offset += 8;
-            if len == usize::MAX || offset + len > bytes.len() {
+            let Some(end) = offset.checked_add(len) else {
+                return Err(1);
+            };
+            if len == usize::MAX || end > bytes.len() {
                 return Err(1);
             }
-            let status = runtime.load_state_bytes(&bytes[offset..offset + len]);
-            offset += len;
-            if status != 0 {
-                return Err(status);
-            }
+            slices.push(&bytes[offset..end]);
+            offset = end;
         }
         if offset != bytes.len() {
             return Err(1);
+        }
+        // Phase 2: load in order, capturing each runtime's prior bytes first
+        // so an earlier committed runtime can be rolled back if a later one
+        // rejects its frame.
+        let mut previous: Vec<Option<Vec<u8>>> = Vec::with_capacity(state.runtimes.len());
+        for (index, runtime) in state.runtimes.iter().enumerate() {
+            let saved = match runtime.save_state_bytes() {
+                Ok(saved) => Some(saved),
+                Err(status) => {
+                    log::error!(
+                        target: "oreo_ext",
+                        "pre-load state capture {} failed: {}; this runtime cannot be rolled back by the engine",
+                        runtime.runtime_id,
+                        status
+                    );
+                    None
+                }
+            };
+            previous.push(saved);
+            let status = runtime.load_state_bytes(slices[index]);
+            if status == 0 {
+                continue;
+            }
+            for (earlier, saved) in previous[..index].iter().enumerate().rev() {
+                let Some(saved) = saved else {
+                    log::error!(
+                        target: "oreo_ext",
+                        "cannot roll back runtime {} after later load failure {}: no pre-load capture",
+                        state.runtimes[earlier].runtime_id,
+                        status
+                    );
+                    continue;
+                };
+                let restore = state.runtimes[earlier].load_state_bytes(saved);
+                if restore != 0 {
+                    log::error!(
+                        target: "oreo_ext",
+                        "rollback of runtime {} after later load failure {} failed: {}",
+                        state.runtimes[earlier].runtime_id,
+                        status,
+                        restore
+                    );
+                }
+            }
+            return Err(status);
         }
         Ok(())
     });
@@ -4198,9 +4269,11 @@ pub mod test_support;
 
 #[cfg(test)]
 mod tests {
-    // Round 60: the four pure Host-contract tests that used to start this
-    // module now live in `tests/ext_native_host_contract.rs` and run through
-    // the `test_support` facade, so editing them no longer rebuilds this
+    // Round 60/61: the five pure Host-contract tests that used to live in this
+    // module (four from Round 60, plus
+    // `host_money_read_and_action_prevalidation_contract` from Round 61) now
+    // live in `tests/ext_native_host_contract.rs` and run through the
+    // `test_support` facade, so editing them no longer rebuilds this
     // monolithic `--lib` test harness.
     /// Opt-in capability-mask test: a pack that binds only `FrameEnd` must not
     /// disable the parallel object turn / projectile paths.
@@ -5974,135 +6047,6 @@ mod tests {
             Some(1),
             "SetVar(1,42) after Remove(entity id 1) must still write the stock variable"
         );
-    }
-
-    /// Round 45: read-only house credit visibility (`Money` property 82) plus
-    /// enqueue-time prevalidation mirrors for the newly guarded Actions.
-    #[test]
-    fn host_money_read_and_action_prevalidation_contract() {
-        use crate::rules::ruleset::RuleSet;
-        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
-            "[General]\nBaseUnit=AMCV\n\
-             [VehicleTypes]\n0=MTNK\n\
-             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n",
-        ))
-        .expect("money/prevalidation rules");
-        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0024);
-        let id = sim
-            .spawn_object("MTNK", "Russians", 7, 7, 0, &rules)
-            .expect("prevalidation tank spawns");
-        sim.substrate
-            .entities
-            .get_mut(id)
-            .expect("prevalidation tank")
-            .health
-            .set(250);
-        let russian = sim.houses.order().get(0).copied().expect("Russians house");
-        let credits_before = sim
-            .houses
-            .get(&russian)
-            .expect("Russians state")
-            .economy()
-            .credits();
-        let house_ref = 0x0000_8000_0000_0000u64;
-        super::SAFE_FRAMES.with(|frames| {
-            frames.borrow_mut().push(super::SafeFrame::default());
-        });
-        super::CURRENT_WORLD.with(|cell| cell.set(&sim as *const _));
-        super::CURRENT_RULES.with(|cell| cell.set(&rules as *const _));
-        let mut money = 0i64;
-        assert_eq!(
-            unsafe { super::host_get(std::ptr::null_mut(), house_ref, super::HOST_PROPERTY_MONEY, &mut money) },
-            0,
-            "Money(82) reads a house reference before entity lookup"
-        );
-        assert_eq!(
-            money,
-            i64::from(credits_before),
-            "Money returns the authoritative pre-drain credits"
-        );
-        let mut result = 0i64;
-        assert_eq!(
-            super::safe_handle_action(&sim, &rules, 1015, house_ref, 25, &mut result),
-            0
-        );
-        assert_eq!(result, 1);
-        let mut pending_money = 0i64;
-        assert_eq!(
-            unsafe { super::host_get(std::ptr::null_mut(), house_ref, super::HOST_PROPERTY_MONEY, &mut pending_money) },
-            0
-        );
-        assert_eq!(
-            pending_money,
-            i64::from(credits_before),
-            "queued AddMoney is not overlaid on Money Get in the same callback"
-        );
-        super::CURRENT_WORLD.with(|cell| cell.set(std::ptr::null()));
-        super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
-        let frame = super::SAFE_FRAMES
-            .with(|frames| frames.borrow_mut().pop())
-            .expect("money frame");
-        super::drain_safe_commands(&mut sim, &rules, frame);
-        super::CURRENT_WORLD.with(|cell| cell.set(&sim as *const _));
-        super::CURRENT_RULES.with(|cell| cell.set(&rules as *const _));
-        let mut after_money = 0i64;
-        assert_eq!(
-            unsafe { super::host_get(std::ptr::null_mut(), house_ref, super::HOST_PROPERTY_MONEY, &mut after_money) },
-            0
-        );
-        assert_eq!(
-            after_money,
-            i64::from(credits_before) + 25,
-            "after drain, Money(82) exposes the committed AddMoney result to later callbacks"
-        );
-
-        // Invalid enqueue-time inputs are now rejected before receipt 1 and
-        // leave the SafeFrame queue empty.
-        super::SAFE_FRAMES.with(|frames| frames.borrow_mut().push(super::SafeFrame::default()));
-        result = 0;
-        assert_eq!(
-            super::safe_handle_action(&sim, &rules, 1006, id, -1, &mut result),
-            5,
-            "Damage rejects a negative amount at enqueue"
-        );
-        assert_eq!(
-            super::safe_handle_action(&sim, &rules, 1000, id, 2, &mut result),
-            5,
-            "FireWeapon rejects a slot outside 0/1 at enqueue"
-        );
-        assert_eq!(
-            super::safe_handle_action(&sim, &rules, 1000, id, 0, &mut result),
-            3,
-            "FireWeapon rejects a shooter without an attack target at enqueue"
-        );
-        assert_eq!(
-            super::safe_handle_action(&sim, &rules, 1003, id, -1, &mut result),
-            5,
-            "AttachAnim rejects an invalid AnimType index at enqueue"
-        );
-        let cell = crate::sim::ext_modules::cell_ref(5, 5);
-        assert_eq!(
-            super::safe_handle_action(&sim, &rules, 1002, cell as u64, -1, &mut result),
-            5,
-            "SpawnAnim rejects an invalid AnimType index at enqueue"
-        );
-        assert_eq!(
-            super::safe_handle_action(&sim, &rules, 1026, cell as u64, -1, &mut result),
-            5,
-            "DetonateWarhead rejects a negative damage value at enqueue"
-        );
-        assert_eq!(
-            super::safe_handle_action(&sim, &rules, 1024, 9999, 1, &mut result),
-            5,
-            "SetVar rejects an unknown declared variable id at enqueue"
-        );
-        assert_eq!(super::action_targets_entity_slot(1024), false, "SetVar target is a variable id, never an entity slot");
-        assert_eq!(super::action_targets_entity_slot(1006), true);
-        let queued = super::SAFE_FRAMES.with(|frames| frames.borrow().last().map_or(0, |frame| frame.queue.len()));
-        assert_eq!(queued, 0, "all rejected calls left the deferred queue empty");
-        let _ = super::SAFE_FRAMES.with(|frames| frames.borrow_mut().pop());
-        super::CURRENT_WORLD.with(|cell| cell.set(std::ptr::null()));
-        super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
     }
 
     /// Round 46/47: real-frame test for the idiomatic C# SDK facade
@@ -8072,6 +8016,100 @@ fn script_categories_auto_host() {
             std::env::set_var("OREO_NATIVE_EXTENSIONS_MANIFEST", &manifest);
         }
         run_object_extension_contract();
+    }
+
+    /// Round 61 (QA residual: OEXT rollback on a rejected higher-level
+    /// snapshot): a completely valid OEXT-bearing save that the engine rejects
+    /// in `require_player_resources` must leave the still-running match's
+    /// extension runtime state unchanged; a valid restore afterwards must
+    /// still install the saved state. NativeAOT Pack.ObjectExt variant.
+    #[test]
+    fn object_extension_higher_level_rejection_is_transactional() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_OBJECT_EXT") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        run_object_ext_higher_level_rejection();
+    }
+
+    /// Round 61: same higher-level-rejection contract through the CoreCLR
+    /// bridge using manifest.coreclr.objectext.json.
+    #[test]
+    fn object_extension_higher_level_rejection_is_transactional_coreclr() {
+        let Ok(manifest) = std::env::var("OREO_EXT_TEST_OBJECT_EXT_CORECLR") else {
+            return;
+        };
+        if manifest.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS_MANIFEST", &manifest);
+        }
+        run_object_ext_higher_level_rejection();
+    }
+
+    fn run_object_ext_higher_level_rejection() {
+        let rules = object_ext_rules();
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0061u64);
+        assert!(
+            super::has_loaded_runtime(),
+            "Pack.ObjectExt auto-loaded for the Round 61 higher-level rejection test"
+        );
+        for (name, owner, x, y) in [("MTNK", "Russians", 7, 7), ("HTNK", "Americans", 8, 8), ("APOC", "Russians", 9, 9)] {
+            sim.spawn_object(name, owner, x, y, 0, &rules)
+                .expect("spawn Round 61 higher-level rejection fixture tank");
+        }
+        for _ in 0..3 {
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+        }
+        let map_name = sim.session.map_name().to_owned();
+        let state3 = super::state_bytes().expect("OEXT state at tick 3");
+        let snapshot3 = crate::sim::snapshot::GameSnapshot::save(&sim, 0, 0, &map_name, 0);
+
+        // The still-running match advances to a distinct live extension state.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        let state4 = super::state_bytes().expect("OEXT state at tick 4");
+        assert_ne!(state3, state4, "live OEXT state moved past the saved tick-3 candidate");
+        let credits4 = r47_credits(&sim, 0);
+
+        // The candidate carries completely valid OEXT bytes, but the engine's
+        // higher-level resource admission rejects it after decode.
+        let error = crate::sim::snapshot::GameSnapshot::load_with_resources(&snapshot3)
+            .err()
+            .expect("synthetic save without admitted player resources must be rejected");
+        assert!(
+            matches!(
+                error,
+                crate::sim::snapshot::SnapshotError::MissingScenarioResources
+                    | crate::sim::snapshot::SnapshotError::MapMismatch { .. }
+                    | crate::sim::snapshot::SnapshotError::MissingLocalView
+            ),
+            "expected a higher-level resource admission rejection, got {error:?}"
+        );
+        assert_eq!(
+            super::state_bytes().expect("OEXT state after rejected higher-level load"),
+            state4,
+            "a save rejected by require_player_resources must not replace live OEXT state"
+        );
+        // The running match keeps using its original instances/credits.
+        sim.advance_tick(&[], Some(&rules), None, None, 33);
+        let state5 = super::state_bytes().expect("OEXT state at tick 5");
+        assert_ne!(state5, state4, "live match still advances after the rejected load");
+        assert!(r47_credits(&sim, 0) > credits4, "live match credits still advance after the rejected load");
+
+        // A valid restore of the same candidate still works afterwards.
+        let _restored = crate::sim::snapshot::GameSnapshot::load_validated(&snapshot3, 0, 0, &map_name)
+            .expect("valid OEXT snapshot still restores after the rejected higher-level load");
+        assert_eq!(
+            super::state_bytes().expect("OEXT state after valid restore"),
+            state3,
+            "valid restore installs the saved tick-3 OEXT state exactly"
+        );
     }
 
     // ------------------------------------------------------------------

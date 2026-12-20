@@ -1774,6 +1774,12 @@ pub(super) fn dispatch_draw_passes(
             ),
         }
     }
+    // Managed extension overlay (C# `Pack.UiOverlay`, VUI1): its fills and
+    // glyphs over the module overlay and under the tooltips/dialogs, at
+    // frame pixels through the UI camera. Solid runs sample the shared white
+    // texel, glyph runs the real font atlas; nothing else is emitted by the
+    // B1 host paint. Empty (no extension nodes) draws nothing.
+    draw_ext_ui(&mut pass, renderer, match_state, pool, solid);
     if text_in_frame {
         for (texture, key) in [
             (solid, "tooltip_fill"),
@@ -2105,6 +2111,57 @@ fn draw_pooled_ui_passthrough<'a>(
 ) {
     if let (Some(t), Some((buf, count))) = (tex, pool.get(key)) {
         batch.draw_with_buffer_ui_passthrough(pass, t, buf, count);
+    }
+}
+
+/// The managed extension overlay's `HudPaint` runs (`Material::Solid` fills
+/// and `Material::Glyphs` captions) from the pooled `"ext_ui"` buffer, in
+/// their paint order, with the UI camera. Runs are already clipped to the
+/// uploaded instance count. After recording them, the overlay's change-only
+/// `ui overlay drawn` trace is emitted.
+fn draw_ext_ui<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    renderer: &'a RendererState,
+    match_state: &'a MatchState,
+    pool: &'a InstanceBufferPool,
+    solid: Option<&'a BatchTexture>,
+) {
+    let host = &match_state.ext_ui;
+    let painted = host.hud().runs();
+    if painted.is_empty() {
+        return;
+    }
+    let Some((buffer, count)) = pool.get("ext_ui") else {
+        return;
+    };
+    let batch = &renderer.batch_renderer;
+    let mut drawn_runs = 0usize;
+    for (material, run) in painted {
+        let texture = match material {
+            crate::render::hud_paint::Material::Solid => solid,
+            crate::render::hud_paint::Material::Glyphs => Some(renderer.bit_font.atlas()),
+            _ => None,
+        };
+        let Some(texture) = texture else {
+            continue;
+        };
+        let start = run.start.min(count);
+        let len = run.end.min(count).saturating_sub(start);
+        if len == 0 {
+            continue;
+        }
+        batch.draw_passthrough_range_bound(
+            pass,
+            texture,
+            buffer,
+            batch.ui_camera_bind_group(),
+            start,
+            len,
+        );
+        drawn_runs += 1;
+    }
+    if drawn_runs > 0 {
+        host.note_draw_evidence();
     }
 }
 

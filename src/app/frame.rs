@@ -1532,6 +1532,12 @@ impl App {
         // follow the frame's service, so the picture judged below shows what
         // they changed and their console lines join this frame's messages.
         crate::app::ui_modules::render_frame(state);
+        // Managed extension overlay (C# `Pack.UiOverlay`, VUI1): apply queued
+        // submits/reset and rebuild its real `Gui`/`HudPaint` on every pass,
+        // with or without wasm modules, before the picture is judged below.
+        // It is active only on the local in-match battlefield page and clears
+        // itself on pause/menu/load/replay/observer/leave.
+        crate::app::ext_ui::render_frame(state);
         // Native polls timed pause before Logic, then Manage55DDA5 afterwards.
         // Retain that admission: Action110 can enter a new hold during Logic.
         // Exact-step diagnostics already advanced their admitted frame above.

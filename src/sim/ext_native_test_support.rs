@@ -1,4 +1,4 @@
-//! Round 60: safe, test-only facade for the `ext_native_host_contract`
+//! Round 60/61: safe, test-only facade for the `ext_native_host_contract`
 //! Cargo integration test target.
 //!
 //! Round 59 §4 planned to move the pure host-contract tests out of the giant
@@ -12,12 +12,17 @@
 //! wrappers around the Host callbacks that keep the raw pointers, `unsafe`
 //! calls and sentinel outputs inside the crate.
 //!
+//! Round 61 (second split slice) adds the narrow world/frame helpers the
+//! migrated `host_money_read_and_action_prevalidation_contract` needs:
+//! [`with_host_world`], [`with_world_safe_frame`], [`safe_handle_action`],
+//! [`action_targets_entity_slot`], [`HOST_PROPERTY_MONEY`] and [`cell_ref`].
 //! No production build enables this module and nothing here is part of the
 //! game, SDK or extension ABI. Every scope restores the thread-local state it
 //! changed, including while an assertion inside it unwinds.
 
 use super::{
-    DecisionReadOnlyGuard, SAFE_ACTIVE, SAFE_FRAMES, SafeFrame, WORLD_DEPTH, WorldGuard,
+    CURRENT_RULES, CURRENT_WORLD, DecisionReadOnlyGuard, SAFE_ACTIVE, SAFE_FRAMES, SafeFrame,
+    WORLD_DEPTH, WorldGuard,
 };
 use crate::rules::ruleset::RuleSet;
 use crate::sim::world::Simulation;
@@ -29,6 +34,8 @@ pub const HOST_WORLD_REFUSED: i32 = super::HOST_WORLD_REFUSED;
 /// Status returned by Host Set / non-Log Action / Modify while a read-only
 /// damage decision Hook (`16` / `17`) is dispatching.
 pub const HOST_DECISION_READONLY_REFUSED: i32 = super::HOST_DECISION_READONLY_REFUSED;
+/// Read-only House credit property (`OreoProperty.Money`, 82).
+pub const HOST_PROPERTY_MONEY: i32 = super::HOST_PROPERTY_MONEY;
 
 struct RestoreWorldDepth(usize);
 
@@ -228,4 +235,92 @@ pub fn enter_decision_readonly_hook(hook: u32) -> DecisionReadOnlyScope {
 /// The read-only decision hook currently dispatching on this thread, if any.
 pub fn decision_readonly_hook() -> Option<u32> {
     super::decision_readonly_hook()
+}
+
+struct RestoreWorldPointers {
+    world: *const Simulation,
+    rules: *const RuleSet,
+}
+
+impl Drop for RestoreWorldPointers {
+    fn drop(&mut self) {
+        CURRENT_WORLD.with(|cell| cell.set(self.world));
+        CURRENT_RULES.with(|cell| cell.set(self.rules));
+    }
+}
+
+/// Installs `sim` and `rules` as the calling thread's Host world/rules
+/// pointers for `body`, restoring the previous pointers on return or unwind.
+/// Does not change the world reentrancy depth or the safe-dispatch frame
+/// stack: this is the read-only world context alone, as a host callback sees
+/// it while reading a House before any deferred command is drained.
+pub fn with_host_world<R>(sim: &Simulation, rules: &RuleSet, body: impl FnOnce() -> R) -> R {
+    let previous_world = CURRENT_WORLD.with(|cell| cell.replace(sim as *const Simulation));
+    let previous_rules = CURRENT_RULES.with(|cell| cell.replace(rules as *const RuleSet));
+    let _restore = RestoreWorldPointers {
+        world: previous_world,
+        rules: previous_rules,
+    };
+    body()
+}
+
+/// Safe wrapper around the production enqueue-time Action validation and
+/// queueing path. `sim`/`rules` are passed explicitly, as `safe_handle_action`
+/// receives them from the live callback; `out` is the caller-owned receipt
+/// slot. Queue commands in a [`with_world_safe_frame`] or
+/// [`with_safe_dispatch_frame`] scope.
+pub fn safe_handle_action(
+    sim: &Simulation,
+    rules: &RuleSet,
+    action: i32,
+    target: u64,
+    value: i64,
+    out: &mut i64,
+) -> i32 {
+    // SAFETY: `out` is a live, aligned `i64` for the duration of the
+    // synchronous call; the production helper only writes through it.
+    super::safe_handle_action(sim, rules, action, target, value, out as *mut i64)
+}
+
+/// True when an Action target is an entity slot (rather than e.g. the stock
+/// variable id used by SetVar).
+pub fn action_targets_entity_slot(action: i32) -> bool {
+    super::action_targets_entity_slot(action)
+}
+
+/// The engine's packed cell reference helper used by the prevalidation test.
+pub fn cell_ref(x: u16, y: u16) -> i64 {
+    crate::sim::ext_modules::cell_ref(x, y)
+}
+
+/// Runs `body(sim, rules)` with a fresh safe-dispatch frame active and
+/// `sim`/`rules` installed as the Host world/rules pointers. On normal return
+/// the frame is popped, the previous world pointers and `SAFE_ACTIVE` are
+/// restored, and the frame's queued commands are drained through the
+/// production `drain_safe_commands` before the result is returned. If the
+/// body unwinds, thread-local state is restored and the panic is resumed
+/// without draining anything.
+pub fn with_world_safe_frame<R>(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    body: impl FnOnce(&Simulation, &RuleSet) -> R,
+) -> R {
+    let previous_active = SAFE_ACTIVE.with(|cell| cell.replace(true));
+    SAFE_FRAMES.with(|frames| frames.borrow_mut().push(SafeFrame::default()));
+    let previous_world = CURRENT_WORLD.with(|cell| cell.replace(&*sim as *const Simulation));
+    let previous_rules = CURRENT_RULES.with(|cell| cell.replace(rules as *const RuleSet));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&*sim, rules)));
+    CURRENT_WORLD.with(|cell| cell.set(previous_world));
+    CURRENT_RULES.with(|cell| cell.set(previous_rules));
+    let frame = SAFE_FRAMES.with(|frames| frames.borrow_mut().pop());
+    SAFE_ACTIVE.with(|cell| cell.set(previous_active));
+    match outcome {
+        Ok(result) => {
+            if let Some(frame) = frame {
+                super::drain_safe_commands(sim, rules, frame);
+            }
+            result
+        }
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }

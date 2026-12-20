@@ -10334,6 +10334,1094 @@ fn script_categories_auto_host() {
         run_scenario_epoch_contract();
     }
 
+    // ------------------------------------------------------------------
+    // Round 63: real-engine Anim/Bullet/multi-type contract for the Round 62
+    // Pack.ObjectExtAdvanced (five [OreoObjectExtension] classes, zero
+    // components, no INI Scripts= entries).
+    //
+    // Unlike the Round 62 C# harness (which drives the real generated runtime
+    // through a fake host), these tests load the published NativeAOT pack /
+    // the CoreCLR bridge manifest into a live `Simulation::advance_tick` frame
+    // loop. Real MTNK/HTNK Technos, two real `AnimClass` objects and a real
+    // fired `BulletClass` projectile are ticked until both anims are swept and
+    // the shell has detonated and been retired.
+    // ------------------------------------------------------------------
+
+    const OBJ_EXT_ADV_ID: &str = "ObjectExtAdvanced.AdvancedStateExt";
+    const OBJ_EXT_ADV_ALPHA_ID: &str = "ObjectExtAdvanced.AlphaThrowingExt";
+    const OBJ_EXT_ADV_ANIM_ID: &str = "ObjectExtAdvanced.AnimPulseExt";
+    const OBJ_EXT_ADV_BULLET_ID: &str = "ObjectExtAdvanced.BulletTrailExt";
+    const OBJ_EXT_ADV_ZETA_ID: &str = "ObjectExtAdvanced.ZetaSurvivorExt";
+
+    impl<'a> ObjectExtCursor<'a> {
+        fn u16(&mut self) -> u16 {
+            u16::from_le_bytes(self.take(2).try_into().unwrap())
+        }
+
+        fn u32(&mut self) -> u32 {
+            u32::from_le_bytes(self.take(4).try_into().unwrap())
+        }
+
+        fn i8(&mut self) -> i8 {
+            self.u8() as i8
+        }
+
+        fn flag(&mut self) -> bool {
+            match self.u8() {
+                0 => false,
+                1 => true,
+                other => panic!("boolean/flag wire byte must be 0 or 1, got {other}"),
+            }
+        }
+
+        fn optional<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> Option<T> {
+            match self.u8() {
+                0 => None,
+                1 => Some(read(self)),
+                other => panic!("nullable presence byte must be 0 or 1, got {other}"),
+            }
+        }
+
+        fn collection<T>(&mut self, mut read: impl FnMut(&mut Self) -> T) -> Option<Vec<T>> {
+            let count = self.i32();
+            if count < 0 {
+                assert_eq!(count, -1, "null collection count must be -1");
+                return None;
+            }
+            let mut values = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                values.push(read(self));
+            }
+            Some(values)
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct AdvancedStateDecoded {
+        ticks: i64,
+        label: String,
+        stance: u8,
+        status: u16,
+        phase: i64,
+        optional_target: Option<i32>,
+        optional_long: Option<i64>,
+        optional_flag: Option<bool>,
+        pending_stance: Option<u8>,
+        rng: Option<u64>,
+        waypoints: Option<Vec<i32>>,
+        labels: Option<Vec<String>>,
+        history: Option<Vec<u8>>,
+        scores: Option<Vec<u32>>,
+        blob: Option<Vec<u8>>,
+        streams: Option<Vec<u64>>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct AlphaThrowingDecoded {
+        attempts: i64,
+        mutated_before_throw: i64,
+        completed: i64,
+        recovered: bool,
+        converts: i64,
+        owner_changes: i64,
+        removes: i64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ZetaSurvivorDecoded {
+        seen: i64,
+        checksum: i64,
+        removals: i64,
+        seen_handles: Vec<i64>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct AnimPulseDecoded {
+        updates: i64,
+        late_updates: i64,
+        removals: i64,
+        mood: i8,
+        last_mood: Option<i8>,
+        samples: Vec<i32>,
+        faulted: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct BulletTrailDecoded {
+        updates: i64,
+        late_updates: i64,
+        detonations: i64,
+        removals: i64,
+        last_cell: Option<i64>,
+        trail: Option<Vec<u16>>,
+        faulted: bool,
+    }
+
+    /// Round 62 `AdvancedStateExt` field layout in declaration order: 16
+    /// `[SaveField]` shapes (old scalars, enums/flags, nullables, collections).
+    fn object_ext_adv_state(data: &[u8]) -> AdvancedStateDecoded {
+        let mut c = ObjectExtCursor::new(data);
+        let state = AdvancedStateDecoded {
+            ticks: c.i64(),
+            label: c.binary_string(),
+            stance: c.u8(),
+            status: c.u16(),
+            phase: c.i64(),
+            optional_target: c.optional(|c| c.i32()),
+            optional_long: c.optional(|c| c.i64()),
+            optional_flag: c.optional(|c| c.flag()),
+            pending_stance: c.optional(|c| c.u8()),
+            rng: c.optional(|c| c.u64()),
+            waypoints: c.collection(|c| c.i32()),
+            labels: c.collection(|c| c.binary_string()),
+            history: c.collection(|c| c.u8()),
+            scores: c.collection(|c| c.u32()),
+            blob: c.collection(|c| c.u8()),
+            streams: c.collection(|c| c.u64()),
+        };
+        assert_eq!(c.remaining(), 0, "AdvancedStateExt must consume exactly its 16 field shapes");
+        state
+    }
+
+    fn object_ext_alpha_state(data: &[u8]) -> AlphaThrowingDecoded {
+        let mut c = ObjectExtCursor::new(data);
+        let state = AlphaThrowingDecoded {
+            attempts: c.i64(),
+            mutated_before_throw: c.i64(),
+            completed: c.i64(),
+            recovered: c.flag(),
+            converts: c.i64(),
+            owner_changes: c.i64(),
+            removes: c.i64(),
+        };
+        assert_eq!(c.remaining(), 0, "AlphaThrowingExt must consume exactly its 7 saved fields");
+        state
+    }
+
+    fn object_ext_zeta_state(data: &[u8]) -> ZetaSurvivorDecoded {
+        let mut c = ObjectExtCursor::new(data);
+        let state = ZetaSurvivorDecoded {
+            seen: c.i64(),
+            checksum: c.i64(),
+            removals: c.i64(),
+            seen_handles: c
+                .collection(|c| c.i64())
+                .expect("ZetaSurvivorExt.SeenHandles is initialised to an empty list"),
+        };
+        assert_eq!(c.remaining(), 0, "ZetaSurvivorExt must consume exactly its 4 saved fields");
+        state
+    }
+
+    fn object_ext_anim_pulse_state(data: &[u8]) -> AnimPulseDecoded {
+        let mut c = ObjectExtCursor::new(data);
+        let state = AnimPulseDecoded {
+            updates: c.i64(),
+            late_updates: c.i64(),
+            removals: c.i64(),
+            mood: c.i8(),
+            last_mood: c.optional(|c| c.i8()),
+            samples: c
+                .collection(|c| c.i32())
+                .expect("AnimPulseExt.Samples is initialised to an empty list"),
+            faulted: c.flag(),
+        };
+        assert_eq!(c.remaining(), 0, "AnimPulseExt must consume exactly its 7 saved fields");
+        state
+    }
+
+    fn object_ext_bullet_trail_state(data: &[u8]) -> BulletTrailDecoded {
+        let mut c = ObjectExtCursor::new(data);
+        let state = BulletTrailDecoded {
+            updates: c.i64(),
+            late_updates: c.i64(),
+            detonations: c.i64(),
+            removals: c.i64(),
+            last_cell: c.optional(|c| c.i64()),
+            trail: c.collection(|c| c.u16()),
+            faulted: c.flag(),
+        };
+        assert_eq!(c.remaining(), 0, "BulletTrailExt must consume exactly its 7 saved fields");
+        state
+    }
+
+    /// Rust port of `OreoRandom.DeriveSeed` (SplitMix64 finalizer + FNV-1a
+    /// stream id). Used to predict `AdvancedStateExt.Rng.State` at Put/tick 1.
+    fn round63_oreo_random_seed(scenario_seed: u64, stream_id: &str, handle: u64) -> u64 {
+        const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+        const FALLBACK_SEED: u64 = 0x6A09_E667_F3BC_C909;
+        fn mix(mut z: u64) -> u64 {
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        let mut hash: u64 = 14_695_981_039_346_656_037;
+        for byte in stream_id.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(1_099_511_628_211);
+        }
+        let handle_mix = mix(handle.wrapping_add(GAMMA));
+        let seed = mix(scenario_seed ^ hash ^ handle_mix ^ 0xD1B5_4A32_D192_ED03);
+        if seed == 0 { FALLBACK_SEED } else { seed }
+    }
+
+    fn round63_adv_put_expected(handle: u64) -> AdvancedStateDecoded {
+        AdvancedStateDecoded {
+            ticks: 0,
+            label: format!("put-{handle}"),
+            stance: 1, // UnitStance.Guard
+            status: 0x0003, // UnitStatus.Cloaked | Veteran
+            phase: 1, // Phase.Active
+            optional_target: None,
+            optional_long: Some(9_000_000_000 + handle as i64),
+            optional_flag: Some(true),
+            pending_stance: None,
+            rng: Some(round63_oreo_random_seed(0x0A11CE, "ObjectExtAdvanced.State", handle)),
+            waypoints: Some(vec![-5, 0, 7, i32::MAX, i32::MIN, handle as i32]),
+            labels: Some(vec![
+                String::new(),
+                "alpha".to_string(),
+                "üñíçødé-漢字".to_string(),
+                "x".to_string(),
+            ]),
+            history: Some(vec![0, 2, 200]),
+            scores: Some(vec![0, 1, u32::MAX, 4_000_000_000]),
+            blob: Some(vec![0, 1, 127, 128, 255]),
+            streams: Some(vec![1, u64::MAX]),
+        }
+    }
+
+    /// Exact `AdvancedStateExt` fields after `ticks` real committed frames
+    /// (ticks >= 1): tick 1..4 switch on the extension's update counter, tick
+    /// 5+ settles on the default `tick-N` label with the 300-element shapes.
+    fn round63_adv_expected(handle: u64, ticks: i64) -> AdvancedStateDecoded {
+        assert!(ticks >= 1);
+        let mut s = round63_adv_put_expected(handle);
+        s.ticks = ticks;
+        s.status = 0x8007; // + Shielded from every update, + Highlighted at tick 1
+        s.stance = if ticks >= 4 { 255 } else { 2 }; // Aggressive, then undefined 255
+        s.phase = if ticks >= 2 { 2 } else { 1 }; // Active -> Done
+        s.optional_target = if ticks == 1 { Some(-42) } else { None };
+        s.optional_long = if ticks >= 2 { None } else { Some(9_000_000_000 + handle as i64) };
+        s.optional_flag = match ticks {
+            1 => Some(false),
+            2 => None,
+            _ => Some(true),
+        };
+        s.pending_stance = match ticks {
+            1 => Some(2), // Aggressive
+            2 | 3 => None,
+            _ => Some(255),
+        };
+        s.rng = if ticks >= 2 {
+            None
+        } else {
+            Some(round63_oreo_random_seed(0x0A11CE, "ObjectExtAdvanced.State", handle))
+        };
+        if ticks >= 5 {
+            s.label = format!("tick-{ticks}");
+        }
+        match ticks {
+            1 => {}
+            2 => {
+                s.waypoints = None;
+                s.labels = None;
+                s.history = None;
+                s.scores = None;
+                s.blob = None;
+                s.streams = None;
+            }
+            3 => {
+                s.waypoints = Some(vec![1, 2, 3]);
+                s.labels = Some(vec![String::new(), String::new()]);
+                s.history = Some(Vec::new());
+                s.scores = Some(Vec::new());
+                s.blob = Some(Vec::new());
+                s.streams = Some(Vec::new());
+            }
+            _ => {
+                s.waypoints = Some((0..300).map(|i| i * 7919 - 150_000).collect());
+                s.history = Some((0..300).map(|i| ((i * 37) & 0xFF) as u8).collect());
+                s.scores = Some((0..300u32).map(|i| i.wrapping_mul(14_347_483)).collect());
+                s.labels = Some(vec!["long".to_string(), "z".repeat(300), "漢字-üñíçødé".to_string()]);
+                s.blob = Some((0..300).map(|i| (i * 13) as u8).collect());
+                s.streams = Some(vec![7, 0, u64::MAX]);
+            }
+        }
+        s
+    }
+
+    /// `AlphaThrowingExt` defaults to `ThrowOnUpdate = true`: the first real
+    /// update throws once per instance after persisting Attempts/
+    /// MutatedBeforeThrow/Recovered; every later update completes.
+    fn round63_alpha_expected(handle: u64, tick: usize) -> AlphaThrowingDecoded {
+        if tick == 0 {
+            return AlphaThrowingDecoded {
+                attempts: 0,
+                mutated_before_throw: 0,
+                completed: 0,
+                recovered: false,
+                converts: 0,
+                owner_changes: 0,
+                removes: 0,
+            };
+        }
+        AlphaThrowingDecoded {
+            attempts: 1,
+            mutated_before_throw: 1000 + handle as i64,
+            completed: tick.saturating_sub(1) as i64,
+            recovered: true,
+            converts: 0,
+            owner_changes: 0,
+            removes: 0,
+        }
+    }
+
+    fn round63_zeta_checksum(handle: u64, ticks: usize) -> i64 {
+        let mut checksum = 0i64;
+        for tick in 1..=ticks {
+            let frame = (tick - 1) as i64;
+            checksum = checksum
+                .wrapping_mul(131)
+                .wrapping_add(handle as i64 + frame);
+            checksum = checksum.wrapping_mul(17).wrapping_add(5);
+        }
+        checksum
+    }
+
+    /// Each `ZetaSurvivorExt` instance records only its own handle in
+    /// `OnTechnoPut` (`SeenHandles.Add((long)Handle)`), never other objects.
+    fn round63_zeta_expected(handle: u64, ticks: usize) -> ZetaSurvivorDecoded {
+        ZetaSurvivorDecoded {
+            seen: ticks as i64,
+            checksum: round63_zeta_checksum(handle, ticks),
+            removals: 0,
+            seen_handles: vec![handle as i64],
+        }
+    }
+
+    fn round63_anim_expected(tick: usize) -> AnimPulseDecoded {
+        let updates = tick as i64;
+        let mood = ((tick % 3) as i8) - 1;
+        AnimPulseDecoded {
+            updates,
+            late_updates: updates,
+            removals: 0,
+            mood,
+            last_mood: Some(mood),
+            samples: (0..tick.min(8)).map(|i| i as i32).collect(),
+            faulted: false,
+        }
+    }
+
+    fn round63_bullet_expected(handle: u64, first_tick: usize, updates: usize) -> BulletTrailDecoded {
+        BulletTrailDecoded {
+            updates: updates as i64,
+            late_updates: updates as i64,
+            detonations: 0,
+            removals: 0,
+            last_cell: Some((handle as i64) * 31 + updates as i64 + 1),
+            trail: Some(
+                (0..updates.min(8))
+                    .map(|j| (first_tick + j - 1) as u16)
+                    .collect(),
+            ),
+            faulted: false,
+        }
+    }
+
+    fn object_ext_adv_rules() -> crate::rules::ruleset::RuleSet {
+        use crate::rules::art_data::ArtRegistry;
+        use crate::rules::ini_parser::IniFile;
+        // No Scripts= entries anywhere: automatic [OreoObjectExtension] relay
+        // must drive real Anim/Bullet hooks by itself.
+        let rules_ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[CombatDamage]\nC4Warhead=Super\n\
+             [Warheads]\n0=Super\n1=AP\n\
+             [Super]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\
+             [Animations]\n0=OEXTFIRE\n1=OEXTGLOW\n\
+             [Weapons]\n0=Gun\n\
+             [Gun]\nDamage=25\nROF=30\nRange=4\nProjectile=Shell\nSpeed=1\nWarhead=AP\n\
+             [Shell]\nInviso=no\n\
+             [General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n1=HTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=8\n\
+             Armor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Gun\nAmmo=1\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+             [HTNK]\nOwner=Americans,Russians\nCost=900\nTechLevel=1\nStrength=4000\nSight=8\n\
+             Primary=Gun\nAmmo=0\nArmor=heavy\nSpeed=6\nROT=5\nSpeedType=Track\nMovementZone=Normal\n",
+        );
+        let art_ini = IniFile::from_str(
+            "[OEXTFIRE]\nEnd=7\nLoopCount=1\n[OEXTGLOW]\nEnd=11\nLoopCount=1\n",
+        );
+        let mut rules = crate::rules::ruleset::RuleSet::from_ini_with_fixed_art_for_test(
+            &rules_ini,
+            &art_ini,
+        )
+        .expect("Round 63 object extension advanced rules");
+        rules.install_art_data(ArtRegistry::from_ini(&art_ini));
+        rules.bind_anim_frame_count_for_test("OEXTFIRE", 7);
+        rules.bind_anim_frame_count_for_test("OEXTGLOW", 11);
+        rules
+    }
+
+    fn round63_spawn_anim(
+        sim: &mut crate::sim::world::Simulation,
+        rules: &crate::rules::ruleset::RuleSet,
+        type_id: crate::sim::intern::InternedId,
+        rx: u16,
+        ry: u16,
+    ) -> u64 {
+        sim.spawn_anim_object(
+            rules,
+            crate::sim::components::AnimClassSpawnDescriptor {
+                delay: 0,
+                loop_count: 1,
+                draw_flags: 0x600,
+                z_adjust: 0,
+                reverse: false,
+                ..crate::sim::components::AnimClassSpawnDescriptor::new(
+                    type_id,
+                    rx,
+                    ry,
+                    crate::util::fixed_math::SimFixed::ZERO,
+                    crate::util::fixed_math::SimFixed::ZERO,
+                    0,
+                )
+            },
+        )
+        .expect("Round 63 real AnimClass spawn")
+    }
+
+    fn round63_live_projectiles(sim: &crate::sim::world::Simulation) -> Vec<u64> {
+        let mut ids: Vec<u64> = sim.projectiles.iter().map(|(&id, _)| id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn round63_assert_ext_type_shape(types: &[ObjectExtTypeState]) {
+        let ids: Vec<&str> = types.iter().map(|state| state.type_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                OBJ_EXT_ADV_ID,
+                OBJ_EXT_ADV_ALPHA_ID,
+                OBJ_EXT_ADV_ANIM_ID,
+                OBJ_EXT_ADV_BULLET_ID,
+                OBJ_EXT_ADV_ZETA_ID,
+            ],
+            "Pack.ObjectExtAdvanced registers exactly its five Round 62 types in TypeId ordinal order"
+        );
+        for state in types {
+            assert_eq!(state.version, "1.0.0", "{} version", state.type_id);
+            assert_eq!(state.schema, 1, "{} schema", state.type_id);
+        }
+    }
+
+    /// Round 63: real-engine contract for the R62 ObjectExtAdvanced pack
+    /// (NativeAOT published `OreoPack.ObjectExtAdvanced.dll`).
+    /// `OREO_EXT_TEST_OBJEXT_ADVANCED` = runtime DLL path.
+    #[test]
+    fn object_extension_advanced_real_frames() {
+        let Ok(pack) = std::env::var("OREO_EXT_TEST_OBJEXT_ADVANCED") else {
+            return;
+        };
+        if pack.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS", &pack);
+        }
+        run_object_ext_advanced_contract("nativeaot");
+    }
+
+    /// Round 63: same real-engine contract through the CoreCLR bridge using a
+    /// manifest for `OreoPack.CoreClr.ObjectExtAdvanced.dll`.
+    /// `OREO_EXT_TEST_OBJEXT_ADVANCED_CORECLR` = manifest path.
+    #[test]
+    fn object_extension_advanced_real_frames_coreclr() {
+        let Ok(manifest) = std::env::var("OREO_EXT_TEST_OBJEXT_ADVANCED_CORECLR") else {
+            return;
+        };
+        if manifest.trim().is_empty() {
+            return;
+        }
+        unsafe {
+            std::env::set_var("OREO_NATIVE_EXTENSIONS_MANIFEST", &manifest);
+        }
+        run_object_ext_advanced_contract("coreclr");
+    }
+
+    /// Shared Round 63 real-frame contract. Runs in its own test process
+    /// (`--exact`): the NativeAOT runtime is a process-global store, so only
+    /// one backend is loaded per process.
+    fn run_object_ext_advanced_contract(backend: &str) {
+        let rules = object_ext_adv_rules();
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_0063u64);
+        // Attacker: American MTNK with a single slow Shell shot (Ammo=1,
+        // ROF=300). Target: unarmed Russian HTNK 4 cells east (the R16
+        // in-flight fixture layout), so it cannot shoot back.
+        let attacker = sim
+            .spawn_object("MTNK", "Americans", 8, 16, 0, &rules)
+            .expect("Round 63 attacker MTNK spawns");
+        let target = sim
+            .spawn_object("HTNK", "Russians", 12, 16, 0, &rules)
+            .expect("Round 63 target HTNK spawns");
+        let target_health_before = sim
+            .substrate
+            .entities
+            .get(target)
+            .expect("Round 63 target entity")
+            .health
+            .current();
+        assert!(attacker < target, "stable handles ascend with spawn order: {attacker} < {target}");
+        assert!(
+            crate::sim::combat::install_entity_attack_target_for_test(
+                &mut sim.substrate.entities,
+                attacker,
+                target,
+            ),
+            "the American MTNK targets the Russian HTNK"
+        );
+        let fire_type = sim.interner.intern("OEXTFIRE");
+        let glow_type = sim.interner.intern("OEXTGLOW");
+        let anim_fire = round63_spawn_anim(&mut sim, &rules, fire_type, 7, 7);
+        let anim_glow = round63_spawn_anim(&mut sim, &rules, glow_type, 9, 9);
+        assert!(anim_fire != anim_glow && anim_fire != attacker && anim_glow != target);
+        assert!(
+            super::has_loaded_runtime(),
+            "Pack.ObjectExtAdvanced ({backend}) auto-loaded before any tick"
+        );
+        assert!(super::runtime_binds_hook(8), "{backend}: AnimUpdate capability bit");
+        assert!(super::runtime_binds_hook(9), "{backend}: AnimLateUpdate capability bit");
+        assert!(super::runtime_binds_hook(10), "{backend}: BulletUpdate capability bit");
+        assert!(super::runtime_binds_hook(11), "{backend}: BulletLateUpdate capability bit");
+        assert!(super::runtime_binds_hook(19), "{backend}: BulletDetonate capability bit");
+        assert!(super::runtime_binds_hook(5), "{backend}: ObjectDestroyed capability bit");
+        assert!(
+            super::runtime_binds_hook(6),
+            "{backend}: TechnoUpdate capability bit drives the same pack's Techno extensions"
+        );
+        let techno_handles = vec![attacker, target];
+
+        // ---- Spawn / Put baseline: real Techno Put relayed; Anim/Bullet
+        // instances do not exist until their own hooks run.
+        let state0 = super::state_bytes().expect("OEXT state after spawns");
+        let types0 = object_ext_parse_state(&state0);
+        round63_assert_ext_type_shape(&types0);
+        for id in [OBJ_EXT_ADV_ID, OBJ_EXT_ADV_ALPHA_ID, OBJ_EXT_ADV_ZETA_ID] {
+            assert_eq!(
+                object_ext_handles(object_ext_type(&types0, id)),
+                techno_handles,
+                "{backend}: {id} entries created by Techno Put on both handles"
+            );
+        }
+        assert!(
+            object_ext_type(&types0, OBJ_EXT_ADV_ANIM_ID).entries.is_empty(),
+            "{backend}: no AnimPulseExt entry before any Anim hook runs"
+        );
+        assert!(
+            object_ext_type(&types0, OBJ_EXT_ADV_BULLET_ID).entries.is_empty(),
+            "{backend}: no BulletTrailExt entry before any Bullet hook runs"
+        );
+        for handle in [attacker, target] {
+            let adv = object_ext_adv_state(
+                &object_ext_type(&types0, OBJ_EXT_ADV_ID)
+                    .entries
+                    .iter()
+                    .find(|(h, _)| *h == handle)
+                    .expect("AdvancedStateExt Put entry")
+                    .1,
+            );
+            assert_eq!(
+                adv,
+                round63_adv_put_expected(handle),
+                "{backend}: AdvancedStateExt Put values on handle {handle}"
+            );
+            let alpha = object_ext_alpha_state(
+                &object_ext_type(&types0, OBJ_EXT_ADV_ALPHA_ID)
+                    .entries
+                    .iter()
+                    .find(|(h, _)| *h == handle)
+                    .expect("AlphaThrowingExt entry")
+                    .1,
+            );
+            assert_eq!(alpha, round63_alpha_expected(handle, 0));
+            let zeta = object_ext_zeta_state(
+                &object_ext_type(&types0, OBJ_EXT_ADV_ZETA_ID)
+                    .entries
+                    .iter()
+                    .find(|(h, _)| *h == handle)
+                    .expect("ZetaSurvivorExt entry")
+                    .1,
+            );
+            assert_eq!(
+                zeta,
+                round63_zeta_expected(handle, 0),
+                "{backend}: ZetaSurvivorExt put baseline on handle {handle}"
+            );
+        }
+
+        // FIRE (art End=7) and GLOW (art End=11) are real AnimClass objects.
+        // Their exact retirement tick depends on the engine's constructor
+        // frame timer, first-AI guard and LoopCount handling, so the test
+        // reads the engine's own liveness each tick and asserts the OEXT
+        // entries track it exactly; the bounds below still require both
+        // anims to live for real frames and then complete (not linger).
+        const MAX_TICKS: usize = 140;
+
+        let mut parity: Vec<u8> = Vec::new();
+        let mut problems: Vec<String> = Vec::new();
+        // Per-anim observed hook history: last Updates count + the frames the
+        // generated relay should have recorded in `Samples` (first 8 visits).
+        let mut anim_history: std::collections::BTreeMap<u64, (i64, Vec<i32>)> =
+            std::collections::BTreeMap::new();
+        let mut anim_retired: std::collections::BTreeMap<u64, usize> =
+            std::collections::BTreeMap::new();
+        // Per-shell observed history: last Updates count, expected Trail
+        // frames (first 8 visits), and the number of ticks it was seen live.
+        let mut bullet_history: std::collections::BTreeMap<u64, (i64, Vec<u16>, usize)> =
+            std::collections::BTreeMap::new();
+        let mut bullet_retired: std::collections::BTreeMap<u64, usize> =
+            std::collections::BTreeMap::new();
+        let mut all_gone_at: Option<usize> = None;
+        let mut ticks_run = 0usize;
+        let mut final_state = Vec::new();
+
+        for tick in 1..=MAX_TICKS {
+            let fire_before = sim.substrate.anims.get(anim_fire).is_some();
+            let glow_before = sim.substrate.anims.get(anim_glow).is_some();
+            sim.advance_tick(&[], Some(&rules), None, None, 33);
+            ticks_run = tick;
+            let fire_alive = sim.substrate.anims.get(anim_fire).is_some();
+            let glow_alive = sim.substrate.anims.get(anim_glow).is_some();
+            if let Some(gone) = anim_retired.get(&anim_fire).copied() {
+                if fire_alive || fire_before {
+                    problems.push(format!(
+                        "tick {tick}: FIRE anim reappeared after retiring on tick {gone}"
+                    ));
+                }
+            } else if !fire_alive {
+                anim_retired.insert(anim_fire, tick);
+            }
+            if let Some(gone) = anim_retired.get(&anim_glow).copied() {
+                if glow_alive || glow_before {
+                    problems.push(format!(
+                        "tick {tick}: GLOW anim reappeared after retiring on tick {gone}"
+                    ));
+                }
+            } else if !glow_alive {
+                anim_retired.insert(anim_glow, tick);
+            }
+            let state = super::state_bytes().expect("OEXT state during Round 63 real frames");
+            parity.extend_from_slice(&(state.len() as u64).to_le_bytes());
+            parity.extend_from_slice(&state);
+            let types = object_ext_parse_state(&state);
+            round63_assert_ext_type_shape(&types);
+
+            // ---- Techno extensions: exact per-tick field values for all
+            // three Techno types on both real tanks.
+            let adv_entries: Vec<(u64, AdvancedStateDecoded)> = object_ext_type(&types, OBJ_EXT_ADV_ID)
+                .entries
+                .iter()
+                .map(|(h, data)| (*h, object_ext_adv_state(data)))
+                .collect();
+            assert_eq!(
+                adv_entries.iter().map(|(h, _)| *h).collect::<Vec<_>>(),
+                techno_handles,
+                "{backend}: AdvancedStateExt handles after tick {tick}"
+            );
+            for (handle, adv) in &adv_entries {
+                assert_eq!(
+                    *adv,
+                    round63_adv_expected(*handle, tick as i64),
+                    "{backend}: AdvancedStateExt handle {handle} after real tick {tick}"
+                );
+            }
+            let alpha_entries: Vec<(u64, AlphaThrowingDecoded)> =
+                object_ext_type(&types, OBJ_EXT_ADV_ALPHA_ID)
+                    .entries
+                    .iter()
+                    .map(|(h, data)| (*h, object_ext_alpha_state(data)))
+                    .collect();
+            assert_eq!(
+                alpha_entries.iter().map(|(h, _)| *h).collect::<Vec<_>>(),
+                techno_handles,
+                "{backend}: AlphaThrowingExt handles after tick {tick}"
+            );
+            for (handle, alpha) in &alpha_entries {
+                assert_eq!(
+                    *alpha,
+                    round63_alpha_expected(*handle, tick),
+                    "{backend}: AlphaThrowingExt handle {handle} after real tick {tick} (first update contained, later ones complete)"
+                );
+            }
+            let zeta_entries: Vec<(u64, ZetaSurvivorDecoded)> =
+                object_ext_type(&types, OBJ_EXT_ADV_ZETA_ID)
+                    .entries
+                    .iter()
+                    .map(|(h, data)| (*h, object_ext_zeta_state(data)))
+                    .collect();
+            assert_eq!(
+                zeta_entries.iter().map(|(h, _)| *h).collect::<Vec<_>>(),
+                techno_handles,
+                "{backend}: ZetaSurvivorExt handles after tick {tick}"
+            );
+            for (handle, zeta) in &zeta_entries {
+                assert_eq!(
+                    *zeta,
+                    round63_zeta_expected(*handle, tick),
+                    "{backend}: ZetaSurvivorExt handle {handle} after real tick {tick}"
+                );
+            }
+
+            // ---- Decode the real Anim/Bullet instances and print the full
+            // trace before checking invariants.
+            let anim_entries: Vec<(u64, AnimPulseDecoded)> =
+                object_ext_type(&types, OBJ_EXT_ADV_ANIM_ID)
+                    .entries
+                    .iter()
+                    .map(|(h, data)| (*h, object_ext_anim_pulse_state(data)))
+                    .collect();
+            let bullet_entries: Vec<(u64, BulletTrailDecoded)> =
+                object_ext_type(&types, OBJ_EXT_ADV_BULLET_ID)
+                    .entries
+                    .iter()
+                    .map(|(h, data)| (*h, object_ext_bullet_trail_state(data)))
+                    .collect();
+            let live_bullets = round63_live_projectiles(&sim);
+            let target_hp_now = sim.substrate.entities.get(target).map(|e| e.health.current());
+            eprintln!(
+                "R63-OBJEXT [{backend}] tick={tick} frame={} state_len={} fire={} glow={} anims={:?} bullets={:?} live_bullets={:?} target_hp={target_hp_now:?}",
+                tick - 1,
+                state.len(),
+                if fire_alive { "live" } else { "gone" },
+                if glow_alive { "live" } else { "gone" },
+                anim_entries,
+                bullet_entries,
+                live_bullets,
+            );
+
+            // ---- Real AnimClass entries: the entry set must equal the live
+            // AnimClass set; while an entry exists, every counter/field must
+            // be internally consistent with its own Updates count and the
+            // frame numbers of the ticks it was actually updated on. Updates
+            // increments by at most one per tick (a sibling anim completing
+            // mid-walk can compact the logic vector and skip the next slot for
+            // one tick; the completing entry itself stays serialized until the
+            // deferred delete + FrameEnd sweep drops it).
+            let mut expected_anim_handles = Vec::new();
+            if fire_alive {
+                expected_anim_handles.push(anim_fire);
+            }
+            if glow_alive {
+                expected_anim_handles.push(anim_glow);
+            }
+            expected_anim_handles.sort_unstable();
+            if anim_entries.iter().map(|(h, _)| *h).collect::<Vec<_>>() != expected_anim_handles {
+                problems.push(format!(
+                    "tick {tick}: AnimPulseExt handles {:?} != live AnimClass handles {:?} (fire_alive={fire_alive}, glow_alive={glow_alive})",
+                    anim_entries.iter().map(|(h, _)| *h).collect::<Vec<_>>(),
+                    expected_anim_handles
+                ));
+            }
+            for (handle, entry) in &anim_entries {
+                let expected_mood = ((entry.updates % 3) as i8) - 1;
+                if entry.late_updates != entry.updates
+                    || entry.mood != expected_mood
+                    || entry.last_mood != Some(expected_mood)
+                    || entry.removals != 0
+                    || entry.faulted
+                {
+                    problems.push(format!(
+                        "tick {tick}: AnimPulseExt handle {handle} derived fields inconsistent with updates={}: {entry:?}",
+                        entry.updates
+                    ));
+                }
+                match anim_history.get_mut(handle) {
+                    None => {
+                        if entry.updates != 1 {
+                            problems.push(format!(
+                                "tick {tick}: first observed AnimPulseExt handle {handle} has updates={} (expected 1)",
+                                entry.updates
+                            ));
+                        }
+                        let frames = vec![(tick - 1) as i32];
+                        if entry.samples != frames {
+                            problems.push(format!(
+                                "tick {tick}: first samples of AnimPulseExt handle {handle} {:?} != {:?}",
+                                entry.samples, frames
+                            ));
+                        }
+                        anim_history.insert(*handle, (entry.updates, frames));
+                    }
+                    Some((previous, frames)) => {
+                        let delta = entry.updates - *previous;
+                        if delta < 0 || delta > 1 {
+                            problems.push(format!(
+                                "tick {tick}: AnimPulseExt handle {handle} Updates jumped {previous} -> {}",
+                                entry.updates
+                            ));
+                        }
+                        if delta == 1 {
+                            if frames.len() < 8 {
+                                frames.push((tick - 1) as i32);
+                            }
+                            *previous = entry.updates;
+                        }
+                        if entry.samples != *frames {
+                            problems.push(format!(
+                                "tick {tick}: AnimPulseExt handle {handle} Samples {:?} != observed visit frames {:?} (updates={})",
+                                entry.samples, frames, entry.updates
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // ---- Real BulletClass entries: at most one live shell (Ammo=1),
+            // the entry set equals the live projectile set, every live shell
+            // updates once per tick (Updates/LateUpdates/Trail grow with the
+            // observed frame, LastCell derives from the real stable handle).
+            let entry_handles: Vec<u64> = bullet_entries.iter().map(|(h, _)| *h).collect();
+            if entry_handles != live_bullets {
+                problems.push(format!(
+                    "tick {tick}: BulletTrailExt handles {entry_handles:?} != live projectile handles {live_bullets:?}"
+                ));
+            }
+            for (handle, entry) in &bullet_entries {
+                if entry.late_updates != entry.updates
+                    || entry.detonations != 0
+                    || entry.removals != 0
+                    || entry.faulted
+                    || entry.last_cell != Some((*handle as i64) * 31 + entry.updates + 1)
+                {
+                    problems.push(format!(
+                        "tick {tick}: BulletTrailExt handle {handle} derived fields inconsistent with updates={}: {entry:?}",
+                        entry.updates
+                    ));
+                }
+                match bullet_history.get_mut(handle) {
+                    None => {
+                        if entry.updates != 1 {
+                            problems.push(format!(
+                                "tick {tick}: first observed BulletTrailExt handle {handle} has updates={} (expected 1)",
+                                entry.updates
+                            ));
+                        }
+                        let frames = vec![(tick - 1) as u16];
+                        if entry.trail != Some(frames.clone()) {
+                            problems.push(format!(
+                                "tick {tick}: first Trail of BulletTrailExt handle {handle} {:?} != {:?}",
+                                entry.trail, frames
+                            ));
+                        }
+                        bullet_history.insert(*handle, (entry.updates, frames, 1));
+                    }
+                    Some((previous, frames, live_ticks)) => {
+                        let delta = entry.updates - *previous;
+                        if delta < 0 || delta > 1 {
+                            problems.push(format!(
+                                "tick {tick}: live BulletTrailExt handle {handle} Updates changed {previous} -> {} (expected +1 per live tick)",
+                                entry.updates
+                            ));
+                        }
+                        if delta == 1 {
+                            if frames.len() < 8 {
+                                frames.push((tick - 1) as u16);
+                            }
+                            *previous = entry.updates;
+                        }
+                        *live_ticks += 1;
+                        if entry.trail != Some(frames.clone()) {
+                            problems.push(format!(
+                                "tick {tick}: BulletTrailExt handle {handle} Trail {:?} != observed visit frames {:?} (updates={})",
+                                entry.trail, frames, entry.updates
+                            ));
+                        }
+                    }
+                }
+            }
+            for handle in bullet_history.keys().copied().collect::<Vec<_>>() {
+                if !live_bullets.contains(&handle) && !bullet_retired.contains_key(&handle) {
+                    bullet_retired.insert(handle, tick);
+                    eprintln!(
+                        "R63-OBJEXT [{backend}] tick={tick}: shell handle {handle} retired (detonated/removed; entry swept)"
+                    );
+                }
+            }
+            for (handle, gone) in &anim_retired {
+                if *gone == tick {
+                    eprintln!(
+                        "R63-OBJEXT [{backend}] tick={tick}: anim handle {handle} retired (OEXT entry gone)"
+                    );
+                }
+            }
+
+            final_state = state;
+            let bullets_all_gone = !bullet_history.is_empty()
+                && bullet_history.keys().all(|h| bullet_retired.contains_key(h));
+            if !fire_alive
+                && !glow_alive
+                && bullets_all_gone
+                && live_bullets.is_empty()
+                && all_gone_at.is_none()
+            {
+                all_gone_at = Some(tick);
+            }
+            if let Some(gone) = all_gone_at {
+                if tick == gone + 1 {
+                    break;
+                }
+            }
+        }
+
+        // Persist parity/last state before the final assertions so evidence
+        // exists even if an invariant below reports a problem.
+        if let Ok(path) = std::env::var("OREO_EXT_TEST_OBJEXT_ADV_PARITY_OUT") {
+            if !path.trim().is_empty() {
+                std::fs::write(&path, &parity).expect("write NativeAOT Round 63 parity bundle");
+            }
+        }
+        if let Ok(path) = std::env::var("OREO_EXT_TEST_OBJEXT_ADV_STATE_OUT") {
+            if !path.trim().is_empty() {
+                std::fs::write(&path, &final_state).expect("write NativeAOT Round 63 final state");
+            }
+        }
+
+        // ---- End-of-run coverage: both anims and exactly one shell must have
+        // completed with real frames of observable extension activity.
+        match anim_history.get(&anim_fire) {
+            Some((updates, _)) if *updates >= 7 => {}
+            other => problems.push(format!(
+                "FIRE anim (End=7) real-frame coverage insufficient: history={other:?}, retired={:?}",
+                anim_retired.get(&anim_fire)
+            )),
+        }
+        match anim_history.get(&anim_glow) {
+            Some((updates, _)) if *updates >= 8 => {}
+            other => problems.push(format!(
+                "GLOW anim (End=11) real-frame coverage insufficient: history={other:?}, retired={:?}",
+                anim_retired.get(&anim_glow)
+            )),
+        }
+        if anim_history.len() != 2 || anim_history.keys().any(|h| *h != anim_fire && *h != anim_glow) {
+            problems.push(format!(
+                "unexpected AnimPulseExt handle set observed: {:?}",
+                anim_history.keys().collect::<Vec<_>>()
+            ));
+        }
+        if !anim_retired.contains_key(&anim_fire) || !anim_retired.contains_key(&anim_glow) {
+            problems.push(format!(
+                "anim retirement not observed within {MAX_TICKS} ticks: {anim_retired:?}"
+            ));
+        }
+        match bullet_history.get(&bullet_retired.keys().next().copied().unwrap_or(0)) {
+            Some((updates, _, live_ticks))
+                if *live_ticks >= 2 && *updates >= 2 && *live_ticks as i64 - *updates <= 1 => {}
+            other => problems.push(format!(
+                "Shell in-flight real-frame coverage insufficient: bullet_history={bullet_history:?}, retired={bullet_retired:?} (first bullet) / {other:?}"
+            )),
+        }
+        if bullet_history.len() != 1 {
+            problems.push(format!(
+                "expected exactly one fired shell, observed live shells: {:?}",
+                bullet_history.keys().collect::<Vec<_>>()
+            ));
+        }
+        if bullet_retired.len() != bullet_history.len() {
+            problems.push(format!(
+                "a fired shell was not observed to retire within {MAX_TICKS} ticks: history={:?}, retired={bullet_retired:?}",
+                bullet_history.keys().collect::<Vec<_>>()
+            ));
+        }
+        if all_gone_at.is_none() {
+            problems.push(format!(
+                "anims/shell did not all finish within {MAX_TICKS} ticks (ticks_run={ticks_run})"
+            ));
+        }
+        let final_types = object_ext_parse_state(&final_state);
+        round63_assert_ext_type_shape(&final_types);
+        if !object_ext_type(&final_types, OBJ_EXT_ADV_ANIM_ID).entries.is_empty() {
+            problems.push("AnimPulseExt entries remain in the final state".to_string());
+        }
+        if !object_ext_type(&final_types, OBJ_EXT_ADV_BULLET_ID).entries.is_empty() {
+            problems.push("BulletTrailExt entries remain in the final state".to_string());
+        }
+        if object_ext_handles(object_ext_type(&final_types, OBJ_EXT_ADV_ID)) != techno_handles {
+            problems.push("AdvancedStateExt entries for both surviving Technos missing in final state".to_string());
+        }
+        if object_ext_handles(object_ext_type(&final_types, OBJ_EXT_ADV_ZETA_ID)) != techno_handles {
+            problems.push("ZetaSurvivorExt entries for both surviving Technos missing in final state".to_string());
+        }
+        if sim.substrate.entities.get(attacker).is_none() || sim.substrate.entities.get(target).is_none() {
+            problems.push("attacker or target did not survive the fixture".to_string());
+        }
+        let target_health_after = sim
+            .substrate
+            .entities
+            .get(target)
+            .map(|e| e.health.current());
+        if !target_health_after.is_some_and(|after| after < target_health_before) {
+            problems.push(format!(
+                "tracked Shell did not hit the Russian HTNK: health {target_health_before} -> {target_health_after:?}"
+            ));
+        }
+        if !round63_live_projectiles(&sim).is_empty() {
+            problems.push("a projectile remains after the settling tick".to_string());
+        }
+        eprintln!(
+            "R63-OBJEXT [{backend}] SUMMARY ticks={ticks_run} all_gone_at={all_gone_at:?} fire_history={:?} fire_retired={:?} glow_history={:?} glow_retired={:?} bullet_history={:?} bullet_retired={:?} target_health={}->{:?} final_state_len={} parity_len={} problems={}",
+            anim_history.get(&anim_fire),
+            anim_retired.get(&anim_fire),
+            anim_history.get(&anim_glow),
+            anim_retired.get(&anim_glow),
+            bullet_history,
+            bullet_retired,
+            target_health_before,
+            target_health_after,
+            final_state.len(),
+            parity.len(),
+            problems.len(),
+        );
+        if !problems.is_empty() {
+            for problem in problems.iter().take(30) {
+                eprintln!("R63-OBJEXT [{backend}] PROBLEM: {problem}");
+            }
+            panic!(
+                "{backend}: Round 63 real-frame contract had {} problem(s); first: {}",
+                problems.len(),
+                problems[0]
+            );
+        }
+
+        // Cross-backend parity: the NativeAOT run wrote the full per-tick
+        // state bundle + final canonical OEXT state; CoreCLR must equal both.
+        if let Ok(path) = std::env::var("OREO_EXT_TEST_OBJEXT_ADV_PARITY_NATIVE") {
+            if !path.trim().is_empty() {
+                let native = std::fs::read(&path).expect("read NativeAOT Round 63 parity bundle");
+                assert_eq!(
+                    parity.len(),
+                    native.len(),
+                    "{backend}: Round 63 per-tick OEXT state bundle length must equal the NativeAOT baseline"
+                );
+                assert_eq!(
+                    parity, native,
+                    "{backend}: every per-tick OEXT state (Techno + live Anim/Bullet entries) must be byte-identical to the NativeAOT baseline"
+                );
+            }
+        }
+        if let Ok(path) = std::env::var("OREO_EXT_TEST_OBJEXT_ADV_NATIVE_STATE") {
+            if !path.trim().is_empty() {
+                let native = std::fs::read(&path).expect("read NativeAOT Round 63 final state");
+                assert_eq!(
+                    final_state, native,
+                    "{backend}: final Round 63 OEXT state must equal the NativeAOT baseline byte-for-byte"
+                );
+            }
+        }
+    }
+
 }
 
 // Round 52: generated ABI size/offset assertions (source specs/abi/native-abi.v1.json).

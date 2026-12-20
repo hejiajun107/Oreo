@@ -1471,6 +1471,22 @@ fn play_startup_personal_rules(
 pub(crate) fn begin_loading(state: &mut AppState, request: LoadingRequest) {
     // Retiring the Radar FIFO can record an outgoing scenario service.
     crate::app::match_runtime::sim_tick::finish_threaded_frame(state);
+    // Round 63 regression fix (R62 F6 follow-up): announce the new monotonic
+    // scenario epoch HERE, at the shell -> scenario loading boundary, BEFORE
+    // the loader constructs the incoming world. The loader spawns map objects
+    // and dispatches the new match's initial ObjectCreated/TechnoPut hooks
+    // while building the world; clearing extension state later at
+    // `apply_map_load_result` wiped those freshly created OEXT instances
+    // between ObjectCreated and the first update (ProbeTechnoExt Tag reset to
+    // "new", Puts=0), changing the startup state hash for replay verification.
+    // Announcing once before the hooks keeps same-seed rematch isolation
+    // (previous match's stores/timeline/auto scripts/typed caches are still
+    // cleared before any new-match hook) without discarding the new match's
+    // Put/Created state. A fresh start with no loaded runtime only advances an
+    // atomic counter. Snapshot loads/adoptions do not pass here; they keep
+    // using `restore_scenario_state`, which clears in the same call that
+    // installs the restored bytes.
+    crate::sim::ext_native::begin_scenario_epoch();
     if matches!(
         request.startup(),
         LoadingStartup::Replay { .. } | LoadingStartup::AuthoredCampaignReplay { .. }

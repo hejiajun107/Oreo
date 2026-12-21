@@ -5,7 +5,8 @@
 //! display-layer order, LogicClass order, and one Scenario RNG sample. Computing
 //! it also consumes one additional Scenario RNG sample for the native diagnostic
 //! snapshot path. The frame checksum clients exchange appends VERA-only money,
-//! health and trigger terms to it
+//! health and trigger terms to it, plus Wasm module digests and a digest of
+//! native extension runtime state when one is loaded
 //! ([`Simulation::compute_multiplayer_frame_checksum`]).
 
 use std::collections::BTreeMap;
@@ -49,6 +50,10 @@ const RTTI_WAVE: i32 = 0x240;
 /// The id a LAN or online MoveFlash takes (`FootClass::ClickedAction_Cell`,
 /// `0x004D7F42`), which `0x0064DAB0` skips with its Anim RTTI.
 pub(crate) const SYNC_EXEMPT_ANIM_ID: i32 = -2;
+/// Domain tag for the native-extension state term folded into the VERA-only
+/// live multiplayer checksum. Bump the version suffix whenever the bytes
+/// folded, their framing or the digest-to-fold mapping changes.
+const NATIVE_EXT_STATE_DOMAIN: &[u8] = b"oreo-mp-native-ext-state-v1\0";
 
 /// One ObjectClass entry as seen by a display-layer checksum pass.
 ///
@@ -277,8 +282,14 @@ pub(crate) fn compute_retail_multiplayer_checksum(
 /// order, each Techno's health in stable-ID order (one pass, beside the
 /// retail fold's three), then
 /// [`TriggerRuntime::fold_match_checksum`](crate::sim::trigger_runtime::TriggerRuntime::fold_match_checksum).
-/// A world without Houses, Technos, triggers or set variables folds
-/// nothing more.
+/// Wasm modules add their digests next. Finally, native extension runtimes add
+/// one VERA-only term: when [`crate::sim::ext_native::state_bytes`] returns
+/// `Some(bytes)` (a native runtime is configured and active), SHA-256 over
+/// `NATIVE_EXT_STATE_DOMAIN` followed by those exact length-prefixed bytes is
+/// folded as eight little-endian words. Stock play has no native runtime, so
+/// nothing is folded there and its checksum is unchanged. A world without
+/// Houses, Technos, triggers, set variables, Wasm modules or native extension
+/// state folds nothing more.
 pub(crate) fn compute_multiplayer_frame_checksum(
     logic: &LogicVector,
     display: &DisplayLayers,
@@ -296,6 +307,75 @@ pub(crate) fn compute_multiplayer_frame_checksum(
     triggers: &TriggerRuntime,
     ext_modules: &ExtModules,
     binary_frame: u32,
+) -> Result<MultiplayerChecksumFrame, MultiplayerChecksumError> {
+    let native_extension_state = crate::sim::ext_native::state_bytes();
+    compute_multiplayer_frame_checksum_with_native_state(
+        logic,
+        display,
+        entities,
+        anims,
+        voxel_anims,
+        spotlights,
+        particle_systems,
+        terrain_objects,
+        rng,
+        projectiles,
+        waves,
+        houses,
+        smudge_grid,
+        triggers,
+        ext_modules,
+        binary_frame,
+        native_extension_state.as_deref(),
+    )
+}
+
+/// Fold a native extension state snapshot into the live checksum.
+///
+/// `None` is stock/no active native runtime: nothing is folded, so the stock
+/// checksum stays bit-for-bit unchanged. `Some(bytes)` is the exact
+/// `[u64 length][payload]...` snapshot returned by
+/// [`crate::sim::ext_native::state_bytes`] at the checksum point: SHA-256 over
+/// a versioned domain tag and those bytes is folded as eight little-endian
+/// words. The snapshot is deterministic and runtime-ordered, so peers with
+/// identical extension state fold identically.
+fn fold_native_extension_state(
+    checksum: &mut RetailChecksumAccumulator,
+    native_extension_state: Option<&[u8]>,
+) {
+    let Some(bytes) = native_extension_state else {
+        return;
+    };
+    let mut hasher = crate::util::sha256::Sha256::new();
+    hasher.update(NATIVE_EXT_STATE_DOMAIN);
+    hasher.update(bytes);
+    for word in hasher.finalize().chunks_exact(4) {
+        checksum.fold_value(u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+    }
+}
+
+/// [`compute_multiplayer_frame_checksum`] with the native extension state
+/// snapshot supplied explicitly. Production passes
+/// `ext_native::state_bytes()`; pure unit tests pass synthetic snapshots
+/// without loading a runtime. `None` folds nothing (stock).
+fn compute_multiplayer_frame_checksum_with_native_state(
+    logic: &LogicVector,
+    display: &DisplayLayers,
+    entities: &EntityStore,
+    anims: &AnimStore,
+    voxel_anims: &VoxelAnimStore,
+    spotlights: &SpotlightStore,
+    particle_systems: &ParticleSystemStore,
+    terrain_objects: &TerrainObjectStore,
+    rng: &mut crate::sim::rng::SimRng,
+    projectiles: &ProjectileStore,
+    waves: &WaveStore,
+    houses: &Houses,
+    smudge_grid: Option<&SmudgeGrid>,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
+    binary_frame: u32,
+    native_extension_state: Option<&[u8]>,
 ) -> Result<MultiplayerChecksumFrame, MultiplayerChecksumError> {
     let frame = compute_retail_multiplayer_checksum(
         logic,
@@ -327,6 +407,13 @@ pub(crate) fn compute_multiplayer_frame_checksum(
     for digest in ext_modules.checksum_digests() {
         checksum.fold_value(digest);
     }
+    // Native extension runtimes (OREO_NATIVE_EXTENSIONS*): absent in stock
+    // play, so stock folds nothing. The snapshot is taken here, at the existing
+    // post-Logic/pre-dispatch checksum point. FrameEnd runs later in this frame,
+    // so its extension-state writes first appear in the next frame's checksum.
+    fold_native_extension_state(&mut checksum, native_extension_state);
+    // `before_modules` stays the pre-Wasm value; the traced final checksum now
+    // includes both the Wasm digests and the native extension state term.
     ext_modules.trace_network_frame(binary_frame, before_modules, checksum.value());
     Ok(MultiplayerChecksumFrame {
         value: checksum.value(),
@@ -922,5 +1009,128 @@ mod tests {
                 .ordered_ids()
                 .any(|&member| member == id)
         );
+    }
+
+    /// A fresh multiplayer-route world shared by the native-state fold tests.
+    fn native_state_test_world() -> Simulation {
+        let mut sim = Simulation::with_seed(0x6e78);
+        sim.session
+            .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+        sim.session.install_network_timing(10);
+        sim
+    }
+
+    /// The real VERA fold with an explicit native extension state snapshot.
+    /// Production reads that snapshot from `ext_native::state_bytes()` inside
+    /// `compute_multiplayer_frame_checksum`.
+    fn checksum_with_native_state(
+        sim: &mut Simulation,
+        native_extension_state: Option<&[u8]>,
+    ) -> super::MultiplayerChecksumFrame {
+        super::compute_multiplayer_frame_checksum_with_native_state(
+            &sim.substrate.logic,
+            &sim.substrate.display,
+            &sim.substrate.entities,
+            &sim.substrate.anims,
+            &sim.substrate.voxel_anims,
+            &sim.substrate.spotlights,
+            &sim.substrate.particle_systems,
+            &sim.terrain_objects,
+            &mut sim.scenario_rng,
+            &sim.projectiles,
+            &sim.waves,
+            &sim.houses,
+            sim.map.smudge_grid.as_ref(),
+            &sim.trigger_runtime,
+            &sim.ext_modules,
+            sim.session.binary_frame(),
+            native_extension_state,
+        )
+        .expect("the fold succeeds")
+    }
+
+    /// Stock play has no native extension runtime (`None`): the fold adds no
+    /// term, so an empty multiplayer-route world's checksum is exactly its
+    /// first Scenario sample (the retail fold over nothing) and the diagnostic
+    /// second sample, bit-for-bit the pre-change value.
+    #[test]
+    fn stock_checksum_is_exact_without_native_extension_state() {
+        let mut sim = native_state_test_world();
+        let mut expected_rng = sim.scenario_rng.clone();
+        let frame = checksum_with_native_state(&mut sim, None);
+        let checksum_sample = expected_rng.next_u32();
+        let diagnostic_sample = expected_rng.next_u32();
+        assert_eq!(
+            frame,
+            super::MultiplayerChecksumFrame {
+                value: checksum_sample,
+                diagnostic_rng_sample: diagnostic_sample,
+            },
+            "with no native extension state the checksum is only the retail fold and its two Scenario samples"
+        );
+        assert_eq!(
+            crate::sim::world::rng_state(&sim.scenario_rng, &sim.main_rng, &sim.mapgen_rng)
+                .scenario,
+            expected_rng.logical_state(),
+            "the fold consumed exactly its two existing Scenario samples"
+        );
+    }
+
+    /// Two identical stock worlds whose only difference is the native
+    /// extension state snapshot at the checksum point get different live
+    /// checksums. Folding only `Some` keeps stock exact while `Some(empty)`
+    /// (configured runtime with no bytes) is still distinct from stock.
+    #[test]
+    fn native_extension_state_changes_the_live_checksum() {
+        let sample = |state: Option<&[u8]>| {
+            checksum_with_native_state(&mut native_state_test_world(), state)
+        };
+        let stock = sample(None);
+        let first = sample(Some(b"extension-state-A"));
+        let second = sample(Some(b"extension-state-B"));
+        let empty_runtime = sample(Some(b""));
+
+        assert_eq!(stock, sample(None), "the stock fold is deterministic");
+        assert_eq!(
+            first,
+            sample(Some(b"extension-state-A")),
+            "the same extension state folds identically"
+        );
+        assert_eq!(second, sample(Some(b"extension-state-B")));
+        assert_ne!(first, stock, "present native state must enter the checksum");
+        assert_ne!(second, stock);
+        assert_ne!(
+            first, second,
+            "different native extension state must change the checksum"
+        );
+        assert_ne!(
+            empty_runtime, stock,
+            "a configured runtime with empty state bytes is not stock"
+        );
+        assert_ne!(empty_runtime, first);
+    }
+
+    /// The digest covers the exact runtime-framed bytes in order: a different
+    /// payload or a different runtime order changes the folded checksum.
+    #[test]
+    fn native_extension_state_fold_is_order_and_payload_sensitive() {
+        let sample = |state: &[u8]| {
+            checksum_with_native_state(&mut native_state_test_world(), Some(state)).value
+        };
+        let mut a_then_b = Vec::new();
+        a_then_b.extend_from_slice(&1u64.to_le_bytes());
+        a_then_b.push(b'a');
+        a_then_b.extend_from_slice(&1u64.to_le_bytes());
+        a_then_b.push(b'b');
+        let mut b_then_a = Vec::new();
+        b_then_a.extend_from_slice(&1u64.to_le_bytes());
+        b_then_a.push(b'b');
+        b_then_a.extend_from_slice(&1u64.to_le_bytes());
+        b_then_a.push(b'a');
+        let mut a_then_c = a_then_b.clone();
+        *a_then_c.last_mut().expect("payload byte") = b'c';
+
+        assert_ne!(sample(&a_then_b), sample(&b_then_a));
+        assert_ne!(sample(&a_then_b), sample(&a_then_c));
     }
 }

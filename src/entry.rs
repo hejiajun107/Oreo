@@ -274,6 +274,52 @@ fn sync_probe_lock(mode: &AppLaunchMode) -> anyhow::Result<Option<std::fs::File>
     Ok(Some(file))
 }
 
+/// Round 71 (D6): unload extension runtimes if any actually loaded.
+///
+/// `shutdown_runtimes()` logs an `oreo_ext` line even for a no-op; stock runs
+/// must stay silent on that target, so only invoke it when a runtime set the
+/// capability mask in `load_state`. A configured-but-never-used runtime must
+/// not be lazily loaded by teardown.
+fn shutdown_extension_runtimes() -> usize {
+    if crate::sim::ext_native::hook_capability_mask() != 0 {
+        crate::sim::ext_native::shutdown_runtimes()
+    } else {
+        0
+    }
+}
+
+/// Best-effort teardown for the early event-loop exits. The panic arm still
+/// re-raises its original panic and the error arm still returns its original
+/// event-loop error, so a teardown panic is logged and contained as zero.
+fn teardown_best_effort(context: &str, teardown: impl FnOnce() -> usize) -> usize {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(teardown)) {
+        Ok(runtimes_shut_down) => runtimes_shut_down,
+        Err(_) => {
+            log::warn!(
+                target: "oreo_ext",
+                "extension runtime teardown panicked during {context}"
+            );
+            0
+        }
+    }
+}
+
+/// Round 71 (D6): when `event_loop.run_app` returns its own `Err`, that early
+/// exit bypasses `finish_run` and its teardown. Unload the loaded runtimes
+/// exactly once, write the same entry log line as the normal exit, and return
+/// the original result/error unchanged. A successful loop does neither here;
+/// its normal path below owns `finish_run`, teardown and the clean-exit line.
+fn finish_event_loop<T, E>(
+    result: Result<T, E>,
+    teardown: impl FnOnce() -> usize,
+) -> Result<T, E> {
+    if result.is_err() {
+        let runtimes_shut_down = teardown();
+        log::info!("VERA20k extension runtimes shut down: {runtimes_shut_down}");
+    }
+    result
+}
+
 fn run_with(
     launch_mode: AppLaunchMode,
     app_bundle: bool,
@@ -380,37 +426,39 @@ fn run_with(
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         event_loop.run_app(&mut app)
     }));
-    match ran {
-        Ok(result) => result?,
+    let loop_result = match ran {
+        Ok(result) => result,
         Err(panic) => {
+            // Save the replay while extension state is still live, then make
+            // a best-effort teardown before flush/report/resume. `app` stays
+            // alive until the unwind, as on the normal path.
             app.save_replay_after_panic();
+            let runtimes_shut_down =
+                teardown_best_effort("panic unwind", shutdown_extension_runtimes);
+            log::info!("VERA20k extension runtimes shut down: {runtimes_shut_down}");
             log::logger().flush();
             // resume_unwind skips the hook: a worker's panic gets its box here.
             crate::app::system_dialog::report_reraised_panic(&*panic);
             std::panic::resume_unwind(panic);
         }
-    }
-    // Residual (Round 66 D6): the `result?` above returns early when
-    // `event_loop.run_app` itself fails, and the panic arm unwinds, so those
-    // two exits leave before the explicit extension teardown below. Process
-    // teardown still reclaims the runtimes as before.
+    };
+    // Round 71 (D6): an error from `event_loop.run_app` itself is an early
+    // exit before `finish_run`. Tear down once here, keep `app` alive until
+    // the error returns, and preserve the original event-loop error. `app` is
+    // still dropped only on leaving `run_with`, after teardown, exactly as on
+    // the normal path.
+    finish_event_loop(loop_result, || {
+        teardown_best_effort("event-loop error", shutdown_extension_runtimes)
+    })?;
     // Written for failed launches too, before the failure returns below.
     let spawn_status = app.finish_spawn_launch();
-    // Round 66 (D6): explicit, one-way extension runtime teardown. Hold
+    // Round 66 (D6): explicit, one-way extension runtime teardown. Round 71
+    // shares the mask check with the early exits. Hold
     // `finish_run`'s result so its Ok and Err paths both pass through the
     // shutdown below exactly once, then propagate that result unchanged
     // (status, replay and error-exit behavior are preserved).
     let finished = app.finish_run();
-    // `shutdown_runtimes()` logs an `oreo_ext` line even for a no-op; stock
-    // runs must stay silent on that target for the E2E control checks, so
-    // only invoke it when a runtime actually loaded. The capability mask is
-    // set by `load_state` for every loaded runtime and is zero otherwise; it
-    // also avoids lazily loading a configured-but-never-used runtime here.
-    let runtimes_shut_down = if crate::sim::ext_native::hook_capability_mask() != 0 {
-        crate::sim::ext_native::shutdown_runtimes()
-    } else {
-        0
-    };
+    let runtimes_shut_down = shutdown_extension_runtimes();
     log::info!("VERA20k extension runtimes shut down: {runtimes_shut_down}");
     let restart = finished?;
 
@@ -441,7 +489,8 @@ pub fn finish(result: Result<RunEnd>) -> Result<i32> {
 
 #[cfg(all(test, tests_root))]
 mod tests {
-    use super::run_with_args;
+    use super::{finish_event_loop, run_with_args, teardown_best_effort};
+    use std::cell::Cell;
     use std::ffi::OsString;
 
     #[test]
@@ -459,6 +508,62 @@ mod tests {
                 .unwrap()
                 .status,
             1
+        );
+    }
+
+    #[test]
+    fn event_loop_ok_does_not_teardown_extension_runtimes() {
+        let teardown_calls = Cell::new(0);
+        let result = finish_event_loop::<u32, &str>(Ok(7), || {
+            teardown_calls.set(teardown_calls.get() + 1);
+            2
+        });
+        assert_eq!(result, Ok(7), "a successful loop result is unchanged");
+        assert_eq!(
+            teardown_calls.get(),
+            0,
+            "the normal path owns teardown after a successful loop"
+        );
+    }
+
+    #[test]
+    fn event_loop_error_tears_down_once_and_preserves_the_original_error() {
+        let teardown_calls = Cell::new(0);
+        let result = finish_event_loop::<(), &str>(Err("synthetic event-loop failure"), || {
+            teardown_calls.set(teardown_calls.get() + 1);
+            1
+        });
+        assert_eq!(
+            result,
+            Err("synthetic event-loop failure"),
+            "the original event-loop error is returned unchanged"
+        );
+        assert_eq!(
+            teardown_calls.get(),
+            1,
+            "the early error path tears down exactly once"
+        );
+    }
+
+    #[test]
+    fn teardown_panic_during_an_event_loop_failure_is_contained() {
+        let teardown_calls = Cell::new(0);
+        let contained = teardown_best_effort("test teardown", || -> usize {
+            teardown_calls.set(teardown_calls.get() + 1);
+            panic!("synthetic teardown panic");
+        });
+        assert_eq!(contained, 0, "a panicking teardown reports zero unloaded");
+        assert_eq!(teardown_calls.get(), 1, "the teardown is attempted once");
+
+        let result = finish_event_loop::<(), &str>(Err("original loop error"), || {
+            teardown_best_effort("test teardown", || -> usize {
+                panic!("synthetic teardown panic");
+            })
+        });
+        assert_eq!(
+            result,
+            Err("original loop error"),
+            "a teardown panic must not replace the original loop error"
         );
     }
 }

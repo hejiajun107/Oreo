@@ -15,6 +15,10 @@ pub(crate) mod intro_play;
 pub(crate) mod options;
 pub(crate) mod options_profile;
 pub(crate) mod phobos_settings;
+/// Round 64 (G4/G5): test-only environment-gated real-client save/load probe.
+/// Inert unless `VERA20K_SAVE_LOAD_PROBE_DIR` is set at process start.
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) mod probe;
 pub(crate) mod profile_file;
 mod resource_load;
 pub(crate) mod rules_profile;

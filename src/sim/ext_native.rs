@@ -1,10 +1,13 @@
 //! M0 prototype bridge for C# native extension runtimes (RFC / spec draft).
 //!
-//! The module is opt-in and lazy: the first hook/API call runs `with_state` ->
+//! The module is opt-in and lazy: the first hook/API call (or the first
+//! scenario epoch announcement at the start of loading) runs `with_state` ->
 //! `enabled_paths` -> `load_state`, which loads each selected runtime on the
-//! simulation thread and initializes it with the Host API. There is no
-//! startup preflight, no retry after the `OnceLock` plan/state is initialized,
-//! and `shutdown` is left to process teardown (no unload/hot reload).
+//! simulation thread and initializes it with the Host API. There is no retry
+//! after the `OnceLock` plan/state is initialized. Round 64 (D6) adds an
+//! explicit one-way [`shutdown_runtimes`] path (optional `oreo_ext_shutdown`
+//! forwarded on drop, mailbox tokens and capability mask cleared, later
+//! entry points inert); there is still no in-process reload/hot reload.
 //!
 //! Discovery priority in `enabled_paths()`:
 //!
@@ -36,7 +39,12 @@
 //! the first pack); they may declare `hashes`, a map of manifest-relative
 //! bridge/pack path -> 64-hex SHA-256 that must cover the bridge and every
 //! pack. Omitting `hashes` keeps the prototype's unverified behavior for
-//! existing manifests.
+//! existing manifests. Round 64 (D6) extends the closure additively: `hashes`
+//! may also cover the effective `runtimeconfig.json`, each pack's
+//! `*.deps.json` dependency manifest and the managed runtime assets those
+//! manifests list beside the pack. They are optional under the legacy policy
+//! (verified only when declared) and mandatory with runtime-level
+//! `"integrity": "strict"`, which also requires `hashes` to be present.
 //!
 //! The module owns manifest/mods-dir discovery, ABI/trust/sha256/component
 //! validation, the Host API (get/set/action), all schema hooks 1..23, state
@@ -50,7 +58,7 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -90,6 +98,10 @@ type InitializeFn = unsafe extern "C" fn(*mut OreoHostApi, *const u8, usize) -> 
 type DispatchFn = unsafe extern "C" fn(*mut OreoHookCall) -> i32;
 type SaveStateFn = unsafe extern "C" fn(*mut OreoStateWriter) -> i32;
 type LoadStateFn = unsafe extern "C" fn(*const u8, usize) -> i32;
+/// Optional runtime shutdown export. Generated NativeAOT packs and the
+/// CoreCLR bridge export `oreo_ext_shutdown() -> i32`; legacy runtimes that
+/// predate it are still accepted and simply skipped on unload.
+type ShutdownFn = unsafe extern "C" fn() -> i32;
 /// Optional runtime-level subject filter. Absent in older runtimes and the
 /// CoreCLR bridge, in which case the engine dispatches and generated
 /// `FilterComponents` retains the per-component behavior.
@@ -194,6 +206,9 @@ struct LoadedRuntime {
     dispatch: DispatchFn,
     save_state: SaveStateFn,
     load_state: LoadStateFn,
+    /// Round 64 (D6): optional `oreo_ext_shutdown` export, invoked once by
+    /// `Drop for LoadedRuntime` while the dynamic library is still mapped.
+    shutdown: Option<ShutdownFn>,
     accepts_subject: Option<AcceptsSubjectFn>,
     /// Optional `oreo_ext_on_scenario_epoch` export (Round 62). `None` for
     /// legacy packs/bridges: they keep the observed-heuristic fallback.
@@ -302,6 +317,12 @@ impl LoadedRuntime {
         let dispatch = std::mem::transmute::<*mut c_void, DispatchFn>(lib.symbol("oreo_ext_dispatch")?);
         let save_state = std::mem::transmute::<*mut c_void, SaveStateFn>(lib.symbol("oreo_ext_save_state")?);
         let load_state = std::mem::transmute::<*mut c_void, LoadStateFn>(lib.symbol("oreo_ext_load_state")?);
+        // Round 64 (D6): optional shutdown export; legacy runtimes without it
+        // keep the historical process-teardown-only behavior.
+        let shutdown = lib
+            .symbol("oreo_ext_shutdown")
+            .ok()
+            .map(|ptr| std::mem::transmute::<*mut c_void, ShutdownFn>(ptr));
         let accepts_subject = lib
             .symbol("oreo_ext_accepts_subject")
             .ok()
@@ -352,6 +373,7 @@ impl LoadedRuntime {
             dispatch,
             save_state,
             load_state,
+            shutdown,
             accepts_subject,
             scenario_epoch,
             runtime_id,
@@ -408,6 +430,35 @@ impl LoadedRuntime {
     fn load_state_bytes(&self, bytes: &[u8]) -> i32 {
         unsafe { (self.load_state)(bytes.as_ptr(), bytes.len()) }
     }
+
+    /// Round 64 (D6): forward the optional `oreo_ext_shutdown` export. Returns
+    /// `None` for legacy runtimes that do not export it.
+    fn shutdown(&self) -> Option<i32> {
+        self.shutdown.map(|shutdown| unsafe { shutdown() })
+    }
+}
+
+/// Round 64 (D6): explicit runtime shutdown/unload, engine side.
+///
+/// Dropping a `LoadedRuntime` invokes its optional `oreo_ext_shutdown` export
+/// once while `_lib` is still mapped (fields are dropped after this `Drop`
+/// body), then releases the dynamic library. Legacy runtimes without the
+/// export are skipped. `NativeState::drop` has already unregistered every
+/// host table's opaque UI token from the mailbox; clearing the capability
+/// mask happens in `NativeState::drop` once the owning runtimes are dropped.
+impl Drop for LoadedRuntime {
+    fn drop(&mut self) {
+        if let Some(status) = self.shutdown()
+            && status != 0
+        {
+            log::warn!(
+                target: "oreo_ext",
+                "shutdown of {} returned status {}",
+                self.runtime_id,
+                status
+            );
+        }
+    }
 }
 
 /// Loaded runtimes in load order. D11: every hook dispatch iterates this list
@@ -463,6 +514,12 @@ static CURRENT_FRAME: AtomicI64 = AtomicI64::new(0);
 /// restart, next mission) and per admitted snapshot restore/adoption. Pause,
 /// menu, dialog and engine-rejected loads never consume a value.
 static SCENARIO_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Round 64 (D6): one-way explicit shutdown latch. Once
+/// [`shutdown_runtimes`] has run, every extension entry point is inert
+/// (`with_state` returns `None`) so a late hook can never lazily reload or
+/// dispatch into an already unloaded runtime. There is no in-process reload;
+/// a fresh process starts with the latch clear.
+static RUNTIMES_SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 /// Round 62 F7: bit 63 of the epoch argument forwarded to the optional
 /// `oreo_ext_on_scenario_epoch` export marks a **state restore/adoption**
 /// (`restore_scenario_state`) rather than a fresh scenario start
@@ -2742,6 +2799,7 @@ unsafe extern "C" fn host_action(
     safe_handle_action(world, rules, action, target, value, result)
 }
 
+#[derive(Debug)]
 struct CoreClrLaunch {
     packs: Vec<String>,
     runtimeconfig: String,
@@ -2752,8 +2810,15 @@ struct CoreClrLaunch {
     /// Complete per-artifact hash coverage (bridge first, then every pack)
     /// from the manifest's `hashes` map. Empty means no hashes were declared.
     hashes: Vec<(PathBuf, String)>,
+    /// Round 64 (D6): `"integrity": "strict"` was declared for this entry, so
+    /// the verified `hashes` above cover the complete load-time artifact
+    /// closure (bridge, every pack, effective runtimeconfig, each pack's
+    /// dependency manifest and the managed runtime assets those manifests
+    /// list), not just the bridge and packs.
+    strict: bool,
 }
 
+#[derive(Debug)]
 struct ManifestPlan {
     paths: Vec<String>,
     expected: Vec<Vec<NativeExtensionsManifestComponent>>,
@@ -2878,7 +2943,7 @@ struct NativeExtensionsManifest {
     runtimes: NativeExtensionsRuntimes,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct NativeExtensionsManifestComponent {
     id: String,
     #[serde(default)]
@@ -2915,6 +2980,13 @@ struct NativeExtensionsManifestRuntime {
     /// path -> 64-hex SHA-256. Must cover the bridge and every pack.
     #[serde(default)]
     hashes: BTreeMap<String, String>,
+    /// Round 64 (D6) integrity policy. Empty, "legacy" or "declared" keeps
+    /// the historical rules (bridge + every pack required when `hashes` is
+    /// declared; runtimeconfig/dependency manifests stay optional and
+    /// unhashed manifests keep loading). "strict" requires the complete
+    /// CoreCLR load-time artifact closure to be covered by `hashes`.
+    #[serde(default)]
+    integrity: String,
 }
 
 fn resolve_manifest_path(base: &Path, raw: &str) -> Result<PathBuf, String> {
@@ -2953,15 +3025,243 @@ fn normalize_manifest_hash(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-/// Resolve the optional `hashes` map of a CoreCLR runtime entry into complete
-/// per-artifact coverage (bridge first, then every pack, in declaration order).
+/// Parse the optional Round 64 `integrity` policy of a runtime entry. The
+/// empty string, `legacy` and `declared` all mean the historical rules (no
+/// policy change); `strict` requires the complete load-time artifact closure.
+fn parse_integrity_policy(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "legacy" | "declared" => Ok(false),
+        "strict" => Ok(true),
+        other => Err(format!(
+            "unsupported integrity policy {other:?} (expected \"strict\" or \"legacy\")"
+        )),
+    }
+}
+
+/// One load-time artifact of a CoreCLR runtime entry, used by the Round 64
+/// (D6) integrity closure. Bridge and every declared pack are always
+/// `required`; runtimeconfig, dependency manifests and managed dependency
+/// assemblies are optional under the legacy policy but `required` under
+/// `"integrity": "strict"`.
+#[derive(Debug, Clone)]
+struct CoreClrArtifact {
+    label: &'static str,
+    path: PathBuf,
+    required: bool,
+}
+
+fn push_unique_artifact(
+    artifacts: &mut Vec<CoreClrArtifact>,
+    label: &'static str,
+    path: PathBuf,
+    required: bool,
+) {
+    if !artifacts
+        .iter()
+        .any(|artifact| same_coreclr_artifact(&artifact.path, &path))
+    {
+        artifacts.push(CoreClrArtifact {
+            label,
+            path,
+            required,
+        });
+    }
+}
+
+/// Managed assembly names listed by one `.deps.json` dependency manifest.
+///
+/// Only the `runtime` and `runtimeTargets` asset tables of the selected
+/// target (or every target when `runtimeTarget.name` is absent/unmatched) are
+/// inspected. Framework assemblies come from the shared runtime selected by
+/// `runtimeconfig.json` and are not listed here; everything listed is expected
+/// beside the pack for the framework-dependent prototype layout.
+fn deps_runtime_assets(text: &str) -> Result<Vec<String>, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| format!("parse dependency manifest: {error}"))?;
+    let targets = parsed
+        .get("targets")
+        .and_then(|value| value.as_object())
+        .ok_or_else(|| "dependency manifest has no 'targets' object".to_string())?;
+    let preferred = parsed
+        .get("runtimeTarget")
+        .and_then(|value| value.get("name"))
+        .and_then(|value| value.as_str());
+    let mut selected: Vec<&serde_json::Map<String, serde_json::Value>> = Vec::new();
+    if let Some(name) = preferred {
+        if let Some(target) = targets.get(name).and_then(|value| value.as_object()) {
+            selected.push(target);
+        }
+    }
+    if selected.is_empty() {
+        for target in targets.values() {
+            if let Some(object) = target.as_object() {
+                selected.push(object);
+            }
+        }
+    }
+    let mut assets: Vec<String> = Vec::new();
+    for target in selected {
+        for library in target.values() {
+            let Some(library) = library.as_object() else {
+                continue;
+            };
+            for key in ["runtime", "runtimeTargets"] {
+                let Some(entries) = library.get(key).and_then(|value| value.as_object()) else {
+                    continue;
+                };
+                for asset in entries.keys() {
+                    if !assets.iter().any(|existing| existing == asset) {
+                        assets.push(asset.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(assets)
+}
+
+/// Resolve one asset key from a pack's dependency manifest relative to that
+/// pack's directory. Absolute paths and parent-directory escapes are rejected.
+fn resolve_dependency_asset(pack_dir: &Path, asset: &str) -> Result<PathBuf, String> {
+    let normalized = asset.replace('\\', "/");
+    let relative = Path::new(&normalized);
+    if relative.is_absolute()
+        || relative.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "dependency manifest asset {asset:?} escapes its pack directory"
+        ));
+    }
+    Ok(pack_dir.join(relative))
+}
+
+/// Round 64 (D6): compute the load-time artifact closure of one CoreCLR
+/// runtime entry in verification order.
+///
+/// Always covered: bridge, then every declared pack. Then the effective
+/// `runtimeconfig.json` (explicit or derived from the first pack), each
+/// pack's `<pack-stem>.deps.json` dependency manifest when present, and every
+/// managed runtime asset those manifests list that resolves beside the pack.
+///
+/// Under `strict`, a missing runtimeconfig, missing/malformed dependency
+/// manifest, missing listed dependency asset or escaping asset path is an
+/// error. Under the legacy policy the closure only advertises the optional
+/// artifacts that actually exist, so old manifests and fixtures are
+/// unaffected.
+fn coreclr_integrity_closure(
+    bridge: &Path,
+    packs: &[PathBuf],
+    runtimeconfig: &Path,
+    strict: bool,
+) -> Result<Vec<CoreClrArtifact>, String> {
+    let mut artifacts: Vec<CoreClrArtifact> = Vec::new();
+    push_unique_artifact(&mut artifacts, "bridge", bridge.to_path_buf(), true);
+    for pack in packs {
+        push_unique_artifact(&mut artifacts, "pack", pack.clone(), true);
+    }
+    push_unique_artifact(
+        &mut artifacts,
+        "runtimeconfig",
+        runtimeconfig.to_path_buf(),
+        strict,
+    );
+    if strict && !runtimeconfig.is_file() {
+        return Err(format!(
+            "integrity strict: runtimeconfig not found: {}",
+            runtimeconfig.display()
+        ));
+    }
+    let mut dependency_manifests: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for pack in packs {
+        let deps = pack.with_extension("deps.json");
+        if deps.is_file() {
+            push_unique_artifact(&mut artifacts, "deps", deps.clone(), strict);
+            dependency_manifests.push((pack.clone(), deps));
+        } else if strict {
+            return Err(format!(
+                "integrity strict: dependency manifest not found for {}: {}",
+                pack.display(),
+                deps.display()
+            ));
+        }
+    }
+    for (pack, deps) in dependency_manifests {
+        let text = match std::fs::read_to_string(&deps) {
+            Ok(text) => text,
+            Err(error) => {
+                if strict {
+                    return Err(format!(
+                        "integrity strict: read dependency manifest {}: {error}",
+                        deps.display()
+                    ));
+                }
+                continue;
+            }
+        };
+        let assets = match deps_runtime_assets(&text) {
+            Ok(assets) => assets,
+            Err(error) => {
+                if strict {
+                    return Err(format!(
+                        "integrity strict: {}: {error}",
+                        deps.display()
+                    ));
+                }
+                continue;
+            }
+        };
+        let pack_dir = pack.parent().unwrap_or_else(|| Path::new("."));
+        for asset in assets {
+            let resolved = match resolve_dependency_asset(pack_dir, &asset) {
+                Ok(path) => path,
+                Err(error) => {
+                    if strict {
+                        return Err(format!(
+                            "integrity strict: {}: {error}",
+                            deps.display()
+                        ));
+                    }
+                    continue;
+                }
+            };
+            if !resolved.is_file() {
+                if strict {
+                    return Err(format!(
+                        "integrity strict: dependency asset {asset:?} listed by {} not found at {}",
+                        deps.display(),
+                        resolved.display()
+                    ));
+                }
+                continue;
+            }
+            push_unique_artifact(&mut artifacts, "dependency", resolved, strict);
+        }
+    }
+    Ok(artifacts)
+}
+
+/// Resolve the optional `hashes` map of a CoreCLR runtime entry into
+/// per-artifact coverage (bridge first, then every pack, then any declared
+/// optional closure artifact, in closure order).
 ///
 /// Rules (D6 hardening):
-/// * Every declared entry must name the bridge or one of the packs; typos and
-///   hashes for unrelated files are rejected instead of silently ignored.
-/// * Coverage is all-or-nothing: as soon as one hash is declared, the bridge
-///   and every pack must have one, so a partially covered multi-pack bundle
-///   cannot silently skip the remaining artifacts.
+/// * Every declared entry must name the bridge, one of the packs, or (Round
+///   64) an optional closure artifact of this runtime; typos and hashes for
+///   unrelated files are rejected instead of silently ignored.
+/// * Coverage is all-or-nothing for the required set: as soon as one hash is
+///   declared, the bridge and every pack must have one, so a partially
+///   covered multi-pack bundle cannot silently skip the remaining artifacts.
+/// * With `strict` (manifest `"integrity": "strict"`), every closure artifact
+///   (runtimeconfig, dependency manifests and their managed assemblies) is
+///   required too; declaring no hashes at all is rejected. Without `strict`
+///   those extra artifacts are optional and only verified when declared.
 /// * Paths that name the same existing file are compared canonically (the
 ///   same `same_coreclr_artifact` rule as `ext_probe`), so a Windows manifest
 ///   may spell a bridge/pack differently in `bridge`, `packs` and the
@@ -2980,17 +3280,18 @@ fn same_coreclr_artifact(left: &Path, right: &Path) -> bool {
 
 fn resolve_coreclr_hashes(
     base: &Path,
-    bridge: &Path,
-    packs: &[PathBuf],
+    artifacts: &[CoreClrArtifact],
     declared: &BTreeMap<String, String>,
+    strict: bool,
 ) -> Result<Vec<(PathBuf, String)>, String> {
     if declared.is_empty() {
+        if strict {
+            return Err(
+                "integrity strict requires 'hashes' covering the bridge, every pack, runtimeconfig, dependency manifests and dependency assemblies"
+                    .to_string(),
+            );
+        }
         return Ok(Vec::new());
-    }
-    let mut required: Vec<(&'static str, PathBuf)> = Vec::with_capacity(packs.len() + 1);
-    required.push(("bridge", bridge.to_path_buf()));
-    for pack in packs {
-        required.push(("pack", pack.clone()));
     }
     let mut normalized: Vec<(PathBuf, String)> = Vec::with_capacity(declared.len());
     for (raw_path, raw_hash) in declared {
@@ -2999,12 +3300,12 @@ fn resolve_coreclr_hashes(
         })?;
         let expected = normalize_manifest_hash(raw_hash)
             .map_err(|error| format!("manifest hash for {raw_path:?} is invalid: {error}"))?;
-        if !required
+        if !artifacts
             .iter()
-            .any(|(_, artifact)| same_coreclr_artifact(artifact, &resolved))
+            .any(|artifact| same_coreclr_artifact(&artifact.path, &resolved))
         {
             return Err(format!(
-                "manifest hashes entry {raw_path:?} does not match the bridge or any declared pack"
+                "manifest hashes entry {raw_path:?} does not match the bridge or any declared pack or integrity artifact of this runtime"
             ));
         }
         if normalized
@@ -3017,20 +3318,28 @@ fn resolve_coreclr_hashes(
         }
         normalized.push((resolved, expected));
     }
-    let mut coverage = Vec::with_capacity(required.len());
+    let mut coverage = Vec::with_capacity(artifacts.len());
     let mut missing = Vec::new();
-    for (label, artifact) in required {
+    for artifact in artifacts {
         match normalized
             .iter()
-            .find(|(path, _)| same_coreclr_artifact(path, &artifact))
+            .find(|(path, _)| same_coreclr_artifact(path, &artifact.path))
         {
-            Some((_, expected)) => coverage.push((artifact, expected.clone())),
-            None => missing.push(format!("{label} {}", artifact.display())),
+            Some((_, expected)) => coverage.push((artifact.path.clone(), expected.clone())),
+            None if artifact.required || strict => {
+                missing.push(format!("{} {}", artifact.label, artifact.path.display()))
+            }
+            None => {}
         }
     }
     if !missing.is_empty() {
+        let suffix = if strict {
+            "(strict integrity requires the bridge, every pack, runtimeconfig, dependency manifests and dependency assemblies to be covered)"
+        } else {
+            "(the bridge and every pack must be covered)"
+        };
         return Err(format!(
-            "manifest hashes incomplete: missing sha256 for {} (the bridge and every pack must be covered)",
+            "manifest hashes incomplete: missing sha256 for {} {suffix}",
             missing.join(", ")
         ));
     }
@@ -3074,6 +3383,7 @@ fn manifest_paths(manifest: &Path) -> Result<ManifestPlan, String> {
                 components: selected.components.clone(),
                 sha256: selected.sha256.clone(),
                 hashes: selected.hashes.clone(),
+                integrity: selected.integrity.clone(),
             }]
         }
     };
@@ -3121,7 +3431,15 @@ fn manifest_paths(manifest: &Path) -> Result<ManifestPlan, String> {
             } else {
                 resolve_manifest_path(base, &runtime.runtimeconfig)?
             };
-            let artifact_hashes = resolve_coreclr_hashes(base, &bridge, &packs, &runtime.hashes)?;
+            let strict = parse_integrity_policy(&runtime.integrity)?;
+            let artifact_hashes = if runtime.hashes.is_empty() && !strict {
+                // Legacy unverified CoreCLR bundle: keep loading it.
+                Vec::new()
+            } else {
+                let closure =
+                    coreclr_integrity_closure(&bridge, &packs, &runtimeconfig, strict)?;
+                resolve_coreclr_hashes(base, &closure, &runtime.hashes, strict)?
+            };
             paths.push(bridge.to_string_lossy().into_owned());
             expected.push(runtime_expected);
             hashes.push(None);
@@ -3133,6 +3451,7 @@ fn manifest_paths(manifest: &Path) -> Result<ManifestPlan, String> {
                 runtimeconfig: runtimeconfig.to_string_lossy().into_owned(),
                 bundled_runtime: bundled_coreclr_runtime(base),
                 hashes: artifact_hashes,
+                strict,
             }));
             continue;
         }
@@ -3155,11 +3474,18 @@ fn manifest_paths(manifest: &Path) -> Result<ManifestPlan, String> {
             return Err("runtime requires a path".to_string());
         }
         let resolved = resolve_manifest_path(base, &runtime.path)?;
+        let strict = parse_integrity_policy(&runtime.integrity)?;
         let hash = if runtime.sha256.trim().is_empty() {
             None
         } else {
             Some(normalize_manifest_hash(&runtime.sha256)?)
         };
+        if strict && hash.is_none() {
+            return Err(format!(
+                "integrity strict: runtime {} requires a sha256 digest",
+                resolved.display()
+            ));
+        }
         paths.push(resolved.to_string_lossy().into_owned());
         expected.push(runtime_expected);
         hashes.push(hash);
@@ -3209,6 +3535,11 @@ fn bundled_coreclr_runtime(base: &Path) -> Option<(String, String)> {
 }
 
 fn with_state<R>(f: impl FnOnce(&NativeState) -> R) -> Option<R> {
+    // Round 64 (D6): after an explicit one-way shutdown every extension entry
+    // point is inert; never re-run discovery/loading behind the caller's back.
+    if RUNTIMES_SHUT_DOWN.load(Ordering::SeqCst) {
+        return None;
+    }
     let plan = enabled_paths();
     if plan.paths.is_empty() {
         return None;
@@ -3266,6 +3597,77 @@ fn with_state<R>(f: impl FnOnce(&NativeState) -> R) -> Option<R> {
     STATE_DEPTH.with(|cell| cell.set(0));
     STATE_PTR.with(|cell| cell.set(std::ptr::null()));
     Some(result)
+}
+
+/// Round 64 (D6): explicit, one-way runtime shutdown/unload.
+///
+/// Unloads every loaded extension runtime and clears all engine-side
+/// extension state owned by this module:
+///
+/// * each runtime's optional `oreo_ext_shutdown` export is invoked once (under
+///   the state lock) before its dynamic library is released; legacy runtimes
+///   without the export are skipped;
+/// * `NativeState::drop` unregisters every runtime's opaque UI mailbox token
+///   (dropping its pending work and quarantine) and the hook capability mask
+///   is reset to `0`, so `hook_capability_mask()` / `runtime_binds_hook()` no
+///   longer schedule extension paths;
+/// * the `RUNTIMES_SHUT_DOWN` latch is one-way: `has_loaded_runtime()`,
+///   `state_bytes()`, all hook dispatchers and `load_state_bytes(non-empty)`
+///   become inert/refused instead of lazily reloading from disk. Calling this
+///   again (or before anything was loaded) is a safe no-op returning `0`.
+///
+/// The process-wide monotonic scenario epoch is deliberately **not** reset:
+/// values are never reused, and with no runtime left to notify it simply
+/// stays at its last value. No ABI, HostApi or descriptor slot changes.
+///
+/// Returns the number of loaded runtimes shut down (`0` when none were
+/// loaded or when called re-entrantly from inside a hook dispatch, which is
+/// refused and logged). Intended for orderly app teardown or tests; not a
+/// hot-reload primitive (a new process is required to load runtimes again).
+pub fn shutdown_runtimes() -> usize {
+    if STATE_DEPTH.with(Cell::get) > 0 {
+        log::error!(
+            target: "oreo_ext",
+            "shutdown_runtimes refused: called from inside an extension dispatch"
+        );
+        return 0;
+    }
+    // Latch before running callbacks: a shutdown callback that re-enters an
+    // extension entry point must not deadlock on STATE or lazily reload.
+    RUNTIMES_SHUT_DOWN.store(true, Ordering::SeqCst);
+    let state_lock = STATE.get_or_init(|| Mutex::new(None));
+    let mut guard = match state_lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log::warn!(
+                target: "oreo_ext",
+                "shutdown_runtimes: recovering extension state from a poisoned lock"
+            );
+            poisoned.into_inner()
+        }
+    };
+    let Some(state) = guard.take() else {
+        RUNTIME_HOOK_MASK.store(0, Ordering::Relaxed);
+        STATE_PTR.with(|cell| cell.set(std::ptr::null()));
+        STATE_DEPTH.with(|cell| cell.set(0));
+        log::info!(target: "oreo_ext", "native extensions shutdown: no runtime loaded");
+        return 0;
+    };
+    let count = state.runtimes.len();
+    // Drop runs while the STATE lock is held: no dispatch can observe a
+    // half-unloaded state or repopulate the capability mask concurrently.
+    // NativeState::drop forgets the mailbox tokens; LoadedRuntime::drop calls
+    // each runtime's optional oreo_ext_shutdown before releasing its library.
+    drop(state);
+    RUNTIME_HOOK_MASK.store(0, Ordering::Relaxed);
+    STATE_PTR.with(|cell| cell.set(std::ptr::null()));
+    STATE_DEPTH.with(|cell| cell.set(0));
+    log::info!(
+        target: "oreo_ext",
+        "native extensions shutdown: {} runtime(s) unloaded",
+        count
+    );
+    count
 }
 
 /// Whether at least one native runtime is loaded. Stock runs have no
@@ -3766,12 +4168,30 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                 if hash_failed {
                     continue;
                 }
-                log::info!(
-                    target: "oreo_ext",
-                    "manifest hashes verified for {}: {} artifact(s) (bridge + all packs)",
-                    path.display(),
-                    verified
-                );
+                let required_artifacts = launch.packs.len() + 1;
+                if !launch.strict && verified == required_artifacts {
+                    // Legacy hashes coverage (bridge + packs only): keep the
+                    // exact historical log line that existing E2E scripts pin.
+                    log::info!(
+                        target: "oreo_ext",
+                        "manifest hashes verified for {}: {} artifact(s) (bridge + all packs)",
+                        path.display(),
+                        verified
+                    );
+                } else {
+                    let policy = if launch.strict {
+                        "strict integrity closure: bridge + packs + runtimeconfig + deps + dependencies"
+                    } else {
+                        "bridge + packs + declared runtimeconfig/deps/dependencies"
+                    };
+                    log::info!(
+                        target: "oreo_ext",
+                        "manifest hashes verified for {}: {} artifact(s) ({})",
+                        path.display(),
+                        verified,
+                        policy
+                    );
+                }
             }
         }
         match unsafe { LoadedRuntime::load(path) } {
@@ -3860,6 +4280,22 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
         };
     }
     RUNTIME_HOOK_MASK.store(capability_mask, Ordering::Relaxed);
+    // Round 64 (D6): concise startup/load status line. Stock runs never reach
+    // `load_state` (empty plan), so their logs stay silent; configured runs
+    // with a bad/missing/incompatible runtime still get the per-runtime error
+    // lines above plus this fail-closed summary. The engine stays fail-open.
+    log::info!(
+        target: "oreo_ext",
+        "native extensions preflight: {} runtime(s) planned, {} loaded, capabilities {:#018x} ({})",
+        plan.paths.len(),
+        runtimes.len(),
+        capability_mask,
+        if runtimes.is_empty() {
+            "fail-open: no runtime active"
+        } else {
+            "active"
+        }
+    );
     NativeState {
         _hosts: hosts,
         runtimes,
@@ -3890,8 +4326,9 @@ pub fn frame_end(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
                 }
             }
         });
-        // `shutdown` is intentionally left to process teardown; NativeAOT
-        // runtimes are not unloaded. The M0 prototype has no unload path.
+        // `frame_end` never unloads runtimes. Round 64's explicit one-way
+        // `shutdown_runtimes()` (or process teardown) owns that lifecycle;
+        // there is no automatic unload or reload here.
     }
 }
 
@@ -9475,6 +9912,11 @@ fn script_categories_auto_host() {
             std::env::set_var("OREO_NATIVE_EXTENSIONS", &packs);
         }
         run_multi_pack_sequential_chain_assertions();
+        // Round 64 (D6): explicit shutdown/unload of the two NativeAOT
+        // runtimes. This only runs in the dedicated env-gated section process
+        // (OREO_EXT_TEST_CHAIN_NATIVE); Pack.All's shared section leaves the
+        // env unset and returns above, so its global runtime is untouched.
+        run_shutdown_unload_assertions();
     }
 
     /// D11: the same sequential chain through the native CoreCLR bridge with
@@ -11420,6 +11862,441 @@ fn script_categories_auto_host() {
                 );
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Round 64 (D6): CoreCLR integrity closure / integrity policy, and the
+    // engine-side one-way runtime shutdown. The manifest tests are pure: they
+    // parse fixture manifests in unique temp dirs and never touch the
+    // process-global loader state, env vars or RUNTIME_HOOK_MASK.
+    // ------------------------------------------------------------------
+
+    use std::path::PathBuf;
+
+    struct IntegrityFixture(PathBuf);
+
+    impl IntegrityFixture {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "oreo-ext-r64-integrity-{}-{name}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create integrity fixture dir");
+            Self(path)
+        }
+
+        fn write(&self, relative: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create integrity fixture parent");
+            }
+            std::fs::write(&path, bytes).expect("write integrity fixture file");
+            path
+        }
+    }
+
+    impl Drop for IntegrityFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const R64_DEPS_MANIFEST: &str = r#"{
+  "runtimeTarget": { "name": ".NETCoreApp,Version=v10.0", "signature": "" },
+  "targets": {
+    ".NETCoreApp,Version=v10.0": {
+      "OreoPack.A/1.0.0": { "runtime": { "OreoPack.A.dll": {} } },
+      "Oreo.Extensions.Sdk/1.0.0": { "runtime": { "Oreo.Extensions.Sdk.dll": {} } },
+      "Oreo.Extensions.Sdk.Raw/1.0.0": { "runtime": { "Oreo.Extensions.Sdk.Raw.dll": {} } },
+      "NativeHelper/1.0.0": { "runtimeTargets": { "runtimes/win-x64/lib/NativeHelper.dll": { "rid": "win-x64", "assetType": "runtime" } } }
+    }
+  }
+}"#;
+
+    /// A minimal framework-dependent CoreCLR pack directory with a deps.json
+    /// runtime graph (two flat managed dependencies + one RID-specific asset).
+    fn write_integrity_bundle(dir: &IntegrityFixture) -> Vec<(&'static str, PathBuf)> {
+        dir.write("bridge/oreo_coreclr_bridge.dll", b"bridge-bytes");
+        let pack = dir.write("packs/a/OreoPack.A.dll", b"pack-a-bytes");
+        let runtimeconfig = dir.write(
+            "packs/a/OreoPack.A.runtimeconfig.json",
+            br#"{"runtimeOptions":{"tfm":"net10.0"}}"#,
+        );
+        let deps = dir.write("packs/a/OreoPack.A.deps.json", R64_DEPS_MANIFEST.as_bytes());
+        let sdk = dir.write("packs/a/Oreo.Extensions.Sdk.dll", b"sdk-bytes");
+        let raw = dir.write("packs/a/Oreo.Extensions.Sdk.Raw.dll", b"raw-bytes");
+        let helper = dir.write(
+            "packs/a/runtimes/win-x64/lib/NativeHelper.dll",
+            b"native-helper-bytes",
+        );
+        vec![
+            ("bridge/oreo_coreclr_bridge.dll", dir.0.join("bridge/oreo_coreclr_bridge.dll")),
+            ("packs/a/OreoPack.A.dll", pack),
+            ("packs/a/OreoPack.A.runtimeconfig.json", runtimeconfig),
+            ("packs/a/OreoPack.A.deps.json", deps),
+            // Dependency order below follows `deps_runtime_assets`: the JSON
+            // object is parsed into a sorted map, so Helper ("NativeHelper")
+            // precedes "Oreo.Extensions.Sdk.Raw.dll" ('.' < '/') which precedes
+            // "Oreo.Extensions.Sdk.dll".
+            ("packs/a/runtimes/win-x64/lib/NativeHelper.dll", helper),
+            ("packs/a/Oreo.Extensions.Sdk.Raw.dll", raw),
+            ("packs/a/Oreo.Extensions.Sdk.dll", sdk),
+        ]
+    }
+
+    fn integrity_hashes(dir: &IntegrityFixture, artifacts: &[(&str, PathBuf)]) -> Vec<(String, String)> {
+        artifacts
+            .iter()
+            .map(|(relative, path)| {
+                (
+                    (*relative).to_string(),
+                    super::sha256_file(path).unwrap_or_else(|error| {
+                        panic!("hash fixture {}: {error}", dir.0.join(relative).display())
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    fn coreclr_integrity_manifest(integrity: &str, hashes: &[(String, String)]) -> String {
+        let entries = hashes
+            .iter()
+            .map(|(path, digest)| format!("\"{path}\": \"{digest}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let policy = if integrity.is_empty() {
+            String::new()
+        } else {
+            format!("\"integrity\": \"{integrity}\",")
+        };
+        format!(
+            r#"{{
+  "schema": 1,
+  "trust": "trusted",
+  "components": [{{ "id": "demo.a", "version": "1.0.0", "schema": 1 }}],
+  "runtimes": [
+    {{
+      "kind": "coreclr",
+      "bridge": "bridge/oreo_coreclr_bridge.dll",
+      "packs": ["packs/a/OreoPack.A.dll"],
+      "runtimeconfig": "packs/a/OreoPack.A.runtimeconfig.json",
+      {policy}
+      "hashes": {{ {entries} }}
+    }}
+  ]
+}}"#
+        )
+    }
+
+    /// Round 64 D6: `"integrity": "strict"` requires the full closure
+    /// (bridge + every pack + effective runtimeconfig + each pack's deps.json
+    /// + every managed runtime asset the deps manifest lists beside the pack).
+    #[test]
+    fn strict_integrity_requires_the_complete_coreclr_closure() {
+        let dir = IntegrityFixture::new("strict-full");
+        let artifacts = write_integrity_bundle(&dir);
+        let manifest = dir.write("manifest.json", b"");
+        let full = integrity_hashes(&dir, &artifacts);
+
+        // Complete strict coverage is accepted; coverage order is bridge,
+        // pack, runtimeconfig, deps.json, then deps-listed assets in manifest
+        // order (the pack's own DLL is already covered as the pack artifact;
+        // serde_json's sorted map visits NativeHelper, Sdk.Raw, Sdk).
+        std::fs::write(&manifest, coreclr_integrity_manifest("strict", &full)).unwrap();
+        let plan = super::manifest_paths(&manifest).expect("complete strict closure must load");
+        assert_eq!(plan.paths.len(), 1);
+        assert!(plan.hashes[0].is_none(), "coreclr hashes live in the launch plan");
+        let launch = plan.coreclr[0].as_ref().expect("coreclr launch");
+        assert!(launch.strict, "strict policy recorded");
+        assert_eq!(launch.hashes.len(), 7, "bridge+pack+runtimeconfig+deps+3 assets");
+        for ((path, actual), (relative, digest)) in launch.hashes.iter().zip(full.iter()) {
+            assert_eq!(path, &dir.0.join(relative), "closure order for {relative}");
+            assert_eq!(actual, digest, "digest for {relative}");
+        }
+
+        // Missing runtimeconfig coverage is incomplete under strict.
+        let without_runtimeconfig: Vec<_> = full
+            .iter()
+            .filter(|(path, _)| !path.ends_with("runtimeconfig.json"))
+            .cloned()
+            .collect();
+        std::fs::write(
+            &manifest,
+            coreclr_integrity_manifest("strict", &without_runtimeconfig),
+        )
+        .unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("missing runtimeconfig hash");
+        assert!(error.contains("manifest hashes incomplete"), "{error}");
+        assert!(error.contains("missing sha256 for runtimeconfig"), "{error}");
+
+        // Missing dependency-manifest coverage is incomplete under strict.
+        let without_deps: Vec<_> = full
+            .iter()
+            .filter(|(path, _)| !path.ends_with(".deps.json"))
+            .cloned()
+            .collect();
+        std::fs::write(&manifest, coreclr_integrity_manifest("strict", &without_deps)).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("missing deps hash");
+        assert!(error.contains("manifest hashes incomplete"), "{error}");
+        assert!(error.contains("missing sha256 for deps"), "{error}");
+
+        // Missing managed-dependency coverage is incomplete under strict.
+        let without_sdk: Vec<_> = full
+            .iter()
+            .filter(|(path, _)| !path.ends_with("Oreo.Extensions.Sdk.dll"))
+            .cloned()
+            .collect();
+        std::fs::write(&manifest, coreclr_integrity_manifest("strict", &without_sdk)).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("missing sdk hash");
+        assert!(error.contains("manifest hashes incomplete"), "{error}");
+        assert!(error.contains("missing sha256 for dependency"), "{error}");
+        assert!(error.contains("Oreo.Extensions.Sdk.dll"), "{error}");
+
+        // RID-specific runtimeTargets assets are part of the closure too.
+        let without_helper: Vec<_> = full
+            .iter()
+            .filter(|(path, _)| !path.ends_with("NativeHelper.dll"))
+            .cloned()
+            .collect();
+        std::fs::write(&manifest, coreclr_integrity_manifest("strict", &without_helper)).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("missing helper hash");
+        assert!(error.contains("manifest hashes incomplete"), "{error}");
+        assert!(error.contains("NativeHelper.dll"), "{error}");
+
+        // Strict without any `hashes` is rejected, not silently unverified.
+        std::fs::write(&manifest, coreclr_integrity_manifest("strict", &[])).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("strict requires hashes");
+        assert!(error.contains("integrity strict requires 'hashes'"), "{error}");
+
+        // Hashes for artifacts outside the closure are still rejected.
+        let mut extra = full.clone();
+        extra.push(("unrelated.dll".to_string(), "a".repeat(64)));
+        std::fs::write(&manifest, coreclr_integrity_manifest("strict", &extra)).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("unknown artifact under strict");
+        assert!(
+            error.contains("does not match the bridge or any declared pack"),
+            "{error}"
+        );
+
+        let unknown_policy = coreclr_integrity_manifest("permissive", &full);
+        std::fs::write(&manifest, unknown_policy).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("unknown integrity policy");
+        assert!(error.contains("unsupported integrity policy"), "{error}");
+    }
+
+    /// Round 64 D6 compatibility: legacy manifests keep their exact rules.
+    /// Bridge + packs only stays valid under `hashes` even when runtimeconfig,
+    /// deps.json and dependency assemblies exist beside the pack; runtimeconfig
+    /// may be added to `hashes` without strict; unhashed manifests stay
+    /// accepted; `"integrity": "legacy"`/`"declared"` are the same as omitted.
+    #[test]
+    fn legacy_coreclr_hash_policy_is_unchanged() {
+        let dir = IntegrityFixture::new("legacy");
+        let artifacts = write_integrity_bundle(&dir);
+        let manifest = dir.write("manifest.json", b"");
+        let all = integrity_hashes(&dir, &artifacts);
+
+        // Historical shape: only bridge + pack hashed. Optional artifacts are
+        // present on disk but neither required nor added to coverage.
+        let bridge_and_pack: Vec<_> = all[..2].to_vec();
+        for policy in ["", "legacy", "declared"] {
+            std::fs::write(
+                &manifest,
+                coreclr_integrity_manifest(policy, &bridge_and_pack),
+            )
+            .unwrap();
+            let plan = super::manifest_paths(&manifest)
+                .unwrap_or_else(|error| panic!("legacy policy {policy:?}: {error}"));
+            let launch = plan.coreclr[0].as_ref().expect("coreclr launch");
+            assert!(!launch.strict, "policy {policy:?} is legacy");
+            assert_eq!(
+                launch.hashes,
+                vec![
+                    (dir.0.join("bridge/oreo_coreclr_bridge.dll"), all[0].1.clone()),
+                    (dir.0.join("packs/a/OreoPack.A.dll"), all[1].1.clone()),
+                ],
+                "policy {policy:?}: legacy coverage/order unchanged"
+            );
+        }
+
+        // Optional runtimeconfig can be opted into coverage without strict.
+        let with_runtimeconfig: Vec<_> = all[..3].to_vec();
+        std::fs::write(
+            &manifest,
+            coreclr_integrity_manifest("", &with_runtimeconfig),
+        )
+        .unwrap();
+        let plan = super::manifest_paths(&manifest).expect("runtimeconfig opt-in");
+        let launch = plan.coreclr[0].as_ref().expect("coreclr launch");
+        assert!(!launch.strict);
+        assert_eq!(
+            launch.hashes,
+            vec![
+                (dir.0.join("bridge/oreo_coreclr_bridge.dll"), all[0].1.clone()),
+                (dir.0.join("packs/a/OreoPack.A.dll"), all[1].1.clone()),
+                (
+                    dir.0.join("packs/a/OreoPack.A.runtimeconfig.json"),
+                    all[2].1.clone()
+                ),
+            ],
+            "declared optional artifact is verified after bridge+packs"
+        );
+
+        // No hashes at all: legacy unverified manifest still parses.
+        std::fs::write(&manifest, coreclr_integrity_manifest("", &[])).unwrap();
+        let plan = super::manifest_paths(&manifest).expect("unhashed legacy manifest");
+        let launch = plan.coreclr[0].as_ref().expect("coreclr launch");
+        assert!(!launch.strict);
+        assert!(launch.hashes.is_empty());
+
+        // Partial legacy coverage is still rejected as before.
+        std::fs::write(&manifest, coreclr_integrity_manifest("", &all[..1])).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("bridge-only legacy hashes");
+        assert!(error.contains("manifest hashes incomplete"), "{error}");
+        assert!(error.contains("missing sha256 for pack"), "{error}");
+    }
+
+    /// Round 64 D6 fail-closed preflight: strict mode reports missing or
+    /// malformed runtimeconfig/deps/dependency assets at manifest-plan time,
+    /// before any DLL is loaded. Legacy manifests without hashes never run
+    /// dependency discovery and stay accepted.
+    #[test]
+    fn strict_integrity_rejects_missing_malformed_or_escaping_dependencies() {
+        // Missing runtimeconfig file.
+        let dir = IntegrityFixture::new("strict-missing-runtimeconfig");
+        dir.write("bridge/oreo_coreclr_bridge.dll", b"bridge-bytes");
+        dir.write("packs/a/OreoPack.A.dll", b"pack-a-bytes");
+        dir.write("packs/a/OreoPack.A.deps.json", R64_DEPS_MANIFEST.as_bytes());
+        dir.write("packs/a/Oreo.Extensions.Sdk.dll", b"sdk-bytes");
+        dir.write("packs/a/Oreo.Extensions.Sdk.Raw.dll", b"raw-bytes");
+        dir.write("packs/a/runtimes/win-x64/lib/NativeHelper.dll", b"helper");
+        let manifest = dir.write("manifest.json", b"");
+        std::fs::write(&manifest, coreclr_integrity_manifest("strict", &[])).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("missing runtimeconfig file");
+        assert!(error.contains("integrity strict: runtimeconfig not found"), "{error}");
+
+        // Missing deps.json beside the pack.
+        let dir = IntegrityFixture::new("strict-missing-deps");
+        dir.write("bridge/oreo_coreclr_bridge.dll", b"bridge-bytes");
+        dir.write("packs/a/OreoPack.A.dll", b"pack-a-bytes");
+        dir.write("packs/a/OreoPack.A.runtimeconfig.json", b"{}");
+        let manifest = dir.write("manifest.json", b"");
+        std::fs::write(&manifest, coreclr_integrity_manifest("strict", &[])).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("missing deps file");
+        assert!(error.contains("integrity strict: dependency manifest not found"), "{error}");
+        assert!(error.contains("OreoPack.A.deps.json"), "{error}");
+
+        // Malformed deps.json.
+        let dir = IntegrityFixture::new("strict-malformed-deps");
+        dir.write("bridge/oreo_coreclr_bridge.dll", b"bridge-bytes");
+        dir.write("packs/a/OreoPack.A.dll", b"pack-a-bytes");
+        dir.write("packs/a/OreoPack.A.runtimeconfig.json", b"{}");
+        dir.write("packs/a/OreoPack.A.deps.json", b"{ not json");
+        let manifest = dir.write("manifest.json", b"");
+        std::fs::write(&manifest, coreclr_integrity_manifest("strict", &[])).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("malformed deps");
+        assert!(error.contains("integrity strict"), "{error}");
+        assert!(error.contains("parse dependency manifest"), "{error}");
+
+        // deps.json lists an asset that is not present beside the pack.
+        let dir = IntegrityFixture::new("strict-missing-asset");
+        let artifacts = write_integrity_bundle(&dir);
+        std::fs::remove_file(dir.0.join("packs/a/Oreo.Extensions.Sdk.Raw.dll")).unwrap();
+        let manifest = dir.write("manifest.json", b"");
+        // Hashes still name every expected artifact; discovery must fail on the
+        // missing listed asset before comparing digests.
+        let listed = integrity_hashes(&dir, &artifacts[..5]);
+        std::fs::write(&manifest, coreclr_integrity_manifest("strict", &listed)).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("missing listed asset");
+        assert!(error.contains("integrity strict: dependency asset"), "{error}");
+        assert!(error.contains("Oreo.Extensions.Sdk.Raw.dll"), "{error}");
+        assert!(error.contains("not found at"), "{error}");
+
+        // deps.json runtime asset path escaping the pack directory.
+        let dir = IntegrityFixture::new("strict-escaping-asset");
+        dir.write("bridge/oreo_coreclr_bridge.dll", b"bridge-bytes");
+        dir.write("packs/a/OreoPack.A.dll", b"pack-a-bytes");
+        dir.write("packs/a/OreoPack.A.runtimeconfig.json", b"{}");
+        dir.write(
+            "packs/a/OreoPack.A.deps.json",
+            br#"{"runtimeTarget":{"name":"t"},"targets":{"t":{"Escape/1.0.0":{"runtime":{"../outside.dll":{}}}}}}"#,
+        );
+        let manifest = dir.write("manifest.json", b"");
+        std::fs::write(&manifest, coreclr_integrity_manifest("strict", &[])).unwrap();
+        let error = super::manifest_paths(&manifest).expect_err("escaping dependency asset");
+        assert!(error.contains("escapes its pack directory"), "{error}");
+
+        // Legacy (non-strict) manifest with no hashes ignores deps problems.
+        dir.write("packs/a/OreoPack.A.deps.json", b"{ not json");
+        std::fs::write(&manifest, coreclr_integrity_manifest("", &[])).unwrap();
+        let plan = super::manifest_paths(&manifest).expect("legacy unhashed manifest stays accepted");
+        assert!(plan.coreclr[0].as_ref().expect("coreclr launch").hashes.is_empty());
+
+        // Strict NativeAOT requires its sha256 digest; valid legacy stays valid.
+        let dir = IntegrityFixture::new("strict-nativeaot");
+        let manifest = dir.write(
+            "manifest.json",
+            br#"{"schema":1,"trust":"trusted","runtimes":[{"kind":"nativeaot-pack","path":"win-x64/Pack.dll","integrity":"strict"}]}"#,
+        );
+        let error = super::manifest_paths(&manifest).expect_err("strict nativeaot without sha256");
+        assert!(error.contains("integrity strict"), "{error}");
+        assert!(error.contains("requires a sha256 digest"), "{error}");
+        let digest = "a".repeat(64);
+        let text = format!(
+            r#"{{"schema":1,"trust":"trusted","runtimes":[{{"kind":"nativeaot-pack","path":"win-x64/Pack.dll","integrity":"strict","sha256":"{digest}"}}]}}"#
+        );
+        std::fs::write(&manifest, text).unwrap();
+        let plan = super::manifest_paths(&manifest).expect("strict nativeaot with sha256");
+        assert_eq!(plan.hashes[0].as_deref(), Some(digest.as_str()));
+    }
+
+    /// Round 64 (D6): one-way shutdown semantics. Only called from the
+    /// env-gated native chain test, i.e. its own test-engine section process,
+    /// so it can never unload the runtime of the shared Pack.All section.
+    fn run_shutdown_unload_assertions() {
+        assert!(super::has_loaded_runtime(), "precondition: runtimes loaded");
+        assert_ne!(super::hook_capability_mask(), 0, "precondition: capability mask set");
+        assert!(super::state_bytes().is_some(), "precondition: state exported");
+        let epoch_before = super::current_scenario_epoch();
+
+        let unloaded = super::shutdown_runtimes();
+        assert_eq!(unloaded, 2, "both NativeAOT runtimes in the chain plan are shut down");
+        assert!(!super::has_loaded_runtime(), "no runtime remains loaded");
+        assert_eq!(super::hook_capability_mask(), 0, "capability mask cleared");
+        assert!(!super::runtime_binds_hook(1), "FrameEnd no longer scheduled");
+        assert!(!super::runtime_binds_hook(6), "TechnoUpdate no longer scheduled");
+        assert!(super::state_bytes().is_none(), "no extension state after unload");
+        assert_eq!(
+            super::current_scenario_epoch(),
+            epoch_before,
+            "the monotonic epoch is retained, never reused or reset"
+        );
+        assert_eq!(
+            crate::util::ext_ui_mailbox::mailbox().owner(),
+            None,
+            "NativeState::drop unregisters UI tokens/ownership"
+        );
+        assert_eq!(
+            crate::util::ext_ui_mailbox::mailbox().pending_requests(),
+            0,
+            "pending UI work dropped with the unloaded state"
+        );
+        assert!(!crate::util::ext_ui_mailbox::mailbox().is_quarantined());
+
+        // Idempotent and one-way: late entry points stay inert and never
+        // lazily reload the cached plan.
+        assert_eq!(super::shutdown_runtimes(), 0, "second shutdown is a no-op");
+        let mut sim = crate::sim::world::Simulation::new();
+        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+        super::frame_end(&mut sim, rules, 1);
+        assert!(!super::has_loaded_runtime(), "no lazy reload after shutdown");
+        assert!(super::state_bytes().is_none());
+        assert_eq!(super::hook_capability_mask(), 0);
+        assert_eq!(super::load_state_bytes(&[0u8; 8]).is_err(), true, "non-empty restore refused");
+        assert!(super::restore_scenario_state(&[0u8; 8]).is_err());
+        // Empty restores remain the documented no-op shape.
+        assert!(super::load_state_bytes(&[]).is_ok());
     }
 
 }

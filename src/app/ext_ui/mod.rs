@@ -224,6 +224,36 @@ fn ext_key(logical: &Key, shift: bool) -> Option<ExtUiKey> {
     }
 }
 
+/// Whether the overlay's surface is live and the host holds extension
+/// keyboard mode on a focused node.
+///
+/// The live surface check is the same [`overlay_active`] gate that drives
+/// `surface_active`; reading it here keeps an Escape/pause/menu transition
+/// that has not rendered its inactive frame yet from being preempted.
+pub(crate) fn keyboard_focus_held(state: &AppState) -> bool {
+    let ext_ui = &state.match_state.ext_ui;
+    ext_ui.keyboard_active() && ext_ui.focused().is_some() && overlay_active(state)
+}
+
+/// Whether an in-game Enter edge belongs to the extension overlay before
+/// stock chat sees it.
+///
+/// Stock chat's pre-hook answers an unmodified Enter (and, in a network
+/// match, Enter with Ctrl/Alt) by opening its edit when none is open; it runs
+/// before the overlay in the in-game keyboard route. While extension keyboard
+/// focus is held and no chat edit is already open, Enter is the focused
+/// button's activation key instead. An editing chat keeps Enter (send line),
+/// and without extension keyboard focus stock chat keeps it unchanged. Only
+/// Enter is arbitrated here: Tab/BackTab/Escape/typed keys and every other
+/// chat key keep their existing order.
+pub(crate) fn enter_preempts_chat(
+    logical: &Key,
+    chat_editing: bool,
+    keyboard_focus_held: bool,
+) -> bool {
+    matches!(logical, Key::Named(NamedKey::Enter)) && !chat_editing && keyboard_focus_held
+}
+
 /// Keyboard edge from the real in-match route after chat/pause filters and
 /// before game hotkeys. Maps only Tab/BackTab/Enter/Escape; the host consumes
 /// them only while extension keyboard focus is held. A consumed key's

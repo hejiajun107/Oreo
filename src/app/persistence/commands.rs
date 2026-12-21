@@ -541,6 +541,10 @@ pub(crate) fn request_saved_game_load(
 
 /// Called before ordinary frame service; the retained browser owns failure UI.
 pub(crate) fn pump_saved_game_load(state: &mut AppState) -> Option<bool> {
+    // Round 64 (G4/G5): test-only, inert unless VERA20K_SAVE_LOAD_PROBE_DIR
+    // is set. Drives only the production save/load entry points below.
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    super::probe::poll(state);
     let mut pending = state.persistence.pending_load.take()?;
     let Some(path) = pending.advance(|| {
         let rules_source = crate::app::shell_rules::RulesSource::of(

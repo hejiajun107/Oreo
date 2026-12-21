@@ -1,7 +1,7 @@
 //! Headless Phase B1 host tests against the real `Gui`/`HudPaint`/`BitFont`
 //! types (CPU only: no GPU, window or audio).
 
-use super::{ExtUiHost, ExtUiKey};
+use super::{ExtUiHost, ExtUiKey, enter_preempts_chat};
 use crate::render::bit_font::BitFont;
 use crate::render::bit_font::tests::make_test_font;
 use crate::render::hud_paint::{HudPaint, HudSpace, Material, NodeDraw};
@@ -1505,4 +1505,100 @@ fn host_and_mailbox_public_constants_and_status_shapes() {
     assert_eq!(gui.revision(), revision);
     assert_eq!(host.revision(), 0);
     let _ = HudPaint::default();
+}
+
+/// Round 64 keyboard priority: Enter with extension keyboard focus held is
+/// the overlay's focused-button activation, not stock chat's open-edit key.
+/// Chat that is already editing keeps Enter; no extension focus leaves stock
+/// chat untouched; every key other than Enter keeps the existing order.
+#[test]
+fn enter_preempts_chat_only_with_focus_held_and_no_open_chat_edit() {
+    use winit::keyboard::{Key, NamedKey};
+    let enter = Key::Named(NamedKey::Enter);
+    // The real R63 gap: pointer click established focus serial=3, chat was
+    // not editing, and Enter was still sent to chat before ext_ui.
+    assert!(enter_preempts_chat(&enter, false, true));
+    // Chat already capturing input (an open edit, IME target InGameChat)
+    // keeps Enter: it sends the line, and the overlay does not click.
+    assert!(!enter_preempts_chat(&enter, true, true));
+    // Initial/stock state: no extension keyboard focus, chat keeps Enter.
+    assert!(!enter_preempts_chat(&enter, false, false));
+    assert!(!enter_preempts_chat(&enter, true, false));
+    // Only Enter is reordered; chat's other openers, the overlay's other
+    // keys and typed characters are not preempted by this rule.
+    for key in [
+        Key::Named(NamedKey::Tab),
+        Key::Named(NamedKey::Escape),
+        Key::Named(NamedKey::Backspace),
+        Key::Named(NamedKey::Home),
+        Key::Named(NamedKey::End),
+        Key::Character("/".into()),
+        Key::Character("\\".into()),
+        Key::Character("x".into()),
+    ] {
+        assert!(!enter_preempts_chat(&key, false, true), "{key:?}");
+        assert!(!enter_preempts_chat(&key, false, false), "{key:?}");
+    }
+}
+
+/// The host side of Enter activation on the Toggle that a real pointer press
+/// focused: one Click on press, the matching release owned once, then the
+/// next press activates again. Escape still releases focus and keyboard mode.
+#[test]
+fn enter_activates_the_pointer_focused_toggle_once_per_press_and_owns_its_release() {
+    let font = test_font();
+    let (mailbox, mut host, mut gui) = setup();
+    render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!(mailbox.ui_submit(TOKEN, MULTI), UI_STATUS_OK);
+    render(&mut host, &mut gui, &font, &mailbox);
+
+    // Before pointer focus is held, Enter is declined by the overlay (the
+    // stock route's chat path is then free to handle it).
+    assert!(!host.key_edge(&mut gui, ExtUiKey::Enter, &mailbox));
+    assert_eq!(host.focused(), None);
+    assert!(!host.keyboard_active());
+    assert!(poll(&mailbox, TOKEN).is_empty());
+
+    // Real pointer press on Toggle (30,60): hover enter, focus serial 3 and
+    // extension keyboard mode; release-inside clicks once.
+    assert!(host.pointer_button(&mut gui, 30, 60, true, &mailbox));
+    assert_eq!(host.focused(), Some(3));
+    assert!(host.keyboard_active());
+    assert_eq!(
+        poll(&mailbox, TOKEN),
+        vec![UiClientEvent::hover(3, 1), UiClientEvent::focus_changed(Some(3))]
+    );
+    assert!(host.pointer_button(&mut gui, 30, 60, false, &mailbox));
+    assert_eq!(poll(&mailbox, TOKEN), vec![UiClientEvent::click(3)]);
+
+    // Real Enter press: one Click on the still-focused Toggle, no focus change.
+    assert!(host.key_edge(&mut gui, ExtUiKey::Enter, &mailbox));
+    assert_eq!(host.focused(), Some(3));
+    assert!(host.keyboard_active());
+    assert_eq!(poll(&mailbox, TOKEN), vec![UiClientEvent::click(3)]);
+    assert!(host.key_owned(ExtUiKey::Enter));
+
+    // The matching Enter release is consumed exactly once and emits nothing.
+    assert!(host.key_release(ExtUiKey::Enter));
+    assert!(!host.key_release(ExtUiKey::Enter));
+    assert!(!host.key_owned(ExtUiKey::Enter));
+    assert!(poll(&mailbox, TOKEN).is_empty());
+
+    // A second Enter press activates again, then its release is owned too.
+    assert!(host.key_edge(&mut gui, ExtUiKey::Enter, &mailbox));
+    assert_eq!(poll(&mailbox, TOKEN), vec![UiClientEvent::click(3)]);
+    assert!(host.key_release(ExtUiKey::Enter));
+
+    // Enter never released focus. Escape still does, and then Enter is
+    // declined again without any Click.
+    assert_eq!(host.focused(), Some(3));
+    assert!(host.key_edge(&mut gui, ExtUiKey::Escape, &mailbox));
+    assert_eq!(host.focused(), None);
+    assert!(!host.keyboard_active());
+    assert_eq!(
+        poll(&mailbox, TOKEN),
+        vec![UiClientEvent::focus_changed(None)]
+    );
+    assert!(!host.key_edge(&mut gui, ExtUiKey::Enter, &mailbox));
+    assert!(poll(&mailbox, TOKEN).is_empty());
 }

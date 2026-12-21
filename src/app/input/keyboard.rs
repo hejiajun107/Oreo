@@ -98,6 +98,19 @@ pub(crate) fn in_game_key_edge(
             state.match_state.input.keys_held.remove(&scroll_key);
         }
     }
+    // Extension keyboard focus owns Enter while stock chat is not already
+    // editing: the overlay consumes the press (activates its focused button)
+    // and its matching release instead of chat opening a new edit. With an
+    // open chat edit, or no overlay keyboard focus, the stock order below is
+    // unchanged. Every other key keeps that order too.
+    let ext_enter_first = crate::app::ext_ui::enter_preempts_chat(
+        edge.logical,
+        state.match_state.match_presentation.message_list.editing(),
+        crate::app::ext_ui::keyboard_focus_held(state),
+    );
+    if ext_enter_first && crate::app::ext_ui::key_edge(state, &edge) {
+        return;
+    }
     // Native chat owns its edit keys before game-local chords or hotkeys.
     if crate::app::input::chat::key_edge(state, &edge) {
         if !edge.state.is_pressed() {
@@ -117,8 +130,9 @@ pub(crate) fn in_game_key_edge(
     // Tab/BackTab/Enter/Escape while extension keyboard focus is held; the
     // host consumes them (and their matching releases) before game hotkeys.
     // Every other key, and any of these without extension focus, falls
-    // through to stock handling unchanged.
-    if crate::app::ext_ui::key_edge(state, &edge) {
+    // through to stock handling unchanged. An Enter edge already offered
+    // above is not offered twice when the overlay declined it.
+    if !ext_enter_first && crate::app::ext_ui::key_edge(state, &edge) {
         return;
     }
     let is_escape = matches!(edge.logical, Key::Named(NamedKey::Escape));

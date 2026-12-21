@@ -748,20 +748,21 @@ pub(crate) fn techno_effect_light_without_tint(
 pub(crate) fn phobos_deploying_anim_unit<'a>(
     anim: &crate::sim::anim_class::AnimObject,
     frame: &'a crate::app::presentation::frame::PresentationFrame,
-    sim: &Simulation,
     rules: &RuleSet,
 ) -> Option<&'a crate::app::presentation::frame::ObjectRecord> {
     if !rules.phobos() {
         return None;
     }
     let owner = anim.owner_entity()?;
-    let unit = sim.entities().get(owner)?;
+    // The draw holds a presentation copy whose live entity store is detached;
+    // the frame's record answers both queries from the same committed state.
+    let unit = frame.object(owner)?;
     if unit.category() != crate::map::entities::EntityCategory::Unit
         || unit.deploy_anim() != Some(anim.stable_id())
     {
         return None;
     }
-    frame.object(owner)
+    Some(unit)
 }
 
 /// `GetDeployingAnimIntensity` (`Hooks.Tint.cpp`): a deployment animation

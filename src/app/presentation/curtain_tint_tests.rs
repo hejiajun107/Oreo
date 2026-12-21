@@ -1126,7 +1126,7 @@ fn phobos_only_the_units_deploy_anim_takes_its_tint_word() {
         .retain_deploy_anim_for_test(anim);
     let frame = PresentationFrame::of_test(&sim, &rules);
     let object = sim.anim(anim).unwrap();
-    let unit_record = phobos_deploying_anim_unit(object, &frame, &sim, &rules)
+    let unit_record = phobos_deploying_anim_unit(object, &frame, &rules)
         .expect("the retained DeployAnim is the Unit's");
     assert_eq!(
         shp_colour_word(unit_record, &sim, &rules, || false),
@@ -1149,10 +1149,28 @@ fn phobos_only_the_units_deploy_anim_takes_its_tint_word() {
             },
         )
         .unwrap();
-    assert!(phobos_deploying_anim_unit(sim.anim(other).unwrap(), &frame, &sim, &rules).is_none());
+    assert!(phobos_deploying_anim_unit(sim.anim(other).unwrap(), &frame, &rules).is_none());
+
+    // Drawing holds a presentation copy whose entity store is detached. The
+    // deploy branch and the rejection of an ordinary owned anim (the class a
+    // firing Unit's muzzle flash belongs to) must both read the frame record.
+    let presentation = sim.presentation_copy(None, None);
+    let presented_deploy =
+        phobos_deploying_anim_unit(presentation.anim(anim).unwrap(), &frame, &rules)
+            .expect("the retained DeployAnim is the presented Unit's");
+    assert_eq!(presented_deploy.stable_id(), 1);
+    assert_eq!(
+        shp_colour_word(presented_deploy, &presentation, &rules, || false),
+        rules.color_add.phobos_word(1, false) | rules.color_add.phobos_word(4, false)
+    );
+    assert!(
+        phobos_deploying_anim_unit(presentation.anim(other).unwrap(), &frame, &rules).is_none(),
+        "an ordinary Unit-owned anim (e.g. a muzzle flash) is not the DeployAnim"
+    );
+
     rules.set_phobos_for_test(false);
     assert!(
-        phobos_deploying_anim_unit(sim.anim(anim).unwrap(), &frame, &sim, &rules).is_none(),
+        phobos_deploying_anim_unit(sim.anim(anim).unwrap(), &frame, &rules).is_none(),
         "stock does not enter the Phobos Unit deployment branch"
     );
 }

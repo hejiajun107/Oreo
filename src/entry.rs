@@ -390,9 +390,29 @@ fn run_with(
             std::panic::resume_unwind(panic);
         }
     }
+    // Residual (Round 66 D6): the `result?` above returns early when
+    // `event_loop.run_app` itself fails, and the panic arm unwinds, so those
+    // two exits leave before the explicit extension teardown below. Process
+    // teardown still reclaims the runtimes as before.
     // Written for failed launches too, before the failure returns below.
     let spawn_status = app.finish_spawn_launch();
-    let restart = app.finish_run()?;
+    // Round 66 (D6): explicit, one-way extension runtime teardown. Hold
+    // `finish_run`'s result so its Ok and Err paths both pass through the
+    // shutdown below exactly once, then propagate that result unchanged
+    // (status, replay and error-exit behavior are preserved).
+    let finished = app.finish_run();
+    // `shutdown_runtimes()` logs an `oreo_ext` line even for a no-op; stock
+    // runs must stay silent on that target for the E2E control checks, so
+    // only invoke it when a runtime actually loaded. The capability mask is
+    // set by `load_state` for every loaded runtime and is zero otherwise; it
+    // also avoids lazily loading a configured-but-never-used runtime here.
+    let runtimes_shut_down = if crate::sim::ext_native::hook_capability_mask() != 0 {
+        crate::sim::ext_native::shutdown_runtimes()
+    } else {
+        0
+    };
+    log::info!("VERA20k extension runtimes shut down: {runtimes_shut_down}");
+    let restart = finished?;
 
     log::info!("VERA20k shut down cleanly");
     Ok(RunEnd {

@@ -448,6 +448,19 @@ fn passed_by_effect_plans_nothing(
     scratch.is_empty()
 }
 
+/// Whether `owner` is cloaked (state 1..3), from the presentation frame's
+/// copied record. A draw must not ask the presentation copy's detached entity
+/// store; `ObjectRecord::cloak` is the same state `GameEntity::cloak` exposes.
+fn owner_is_cloaked_in_frame(
+    frame: &crate::app::presentation::frame::PresentationFrame,
+    owner: Option<u64>,
+) -> bool {
+    owner
+        .and_then(|id| frame.object(id))
+        .and_then(|entity| entity.cloak)
+        .is_some_and(|cloak| cloak.state() != 0)
+}
+
 /// Traverse dynamic effect bodies in actual Display order. Anim and particle
 /// consumers share the mutative55AF60 FPS latch; grouping them by class changes
 /// native admission when the unsigned minimum/buffer arithmetic wraps.
@@ -575,9 +588,7 @@ pub(crate) fn build_display_effect_instances_with_stats(
         .any(|ring| ring.eq_ignore_ascii_case(type_name));
         if input.rules.npatch_fixes()
             && is_control_ring
-            && anim
-                .owner_entity()
-                .is_some_and(|owner| sim.is_object_cloaked(owner))
+            && owner_is_cloaked_in_frame(input.frame, anim.owner_entity())
         {
             continue;
         }
@@ -713,7 +724,6 @@ pub(crate) fn build_display_effect_instances_with_stats(
         let deploy_unit = crate::app::presentation::lighting::phobos_deploying_anim_unit(
             anim,
             input.frame,
-            sim,
             input.rules,
         );
         let palette_light = match deploy_unit {
@@ -1817,6 +1827,48 @@ mod terrain_render_tests;
 
 #[cfg(all(test, tests_app_presentation_instances))]
 mod tests {
+    /// The NPatch control-ring gate reads cloak state from the presentation
+    /// frame's record (`PresentationFrame::of_test`), never from the detached
+    /// entity store of the copy a draw actually holds.
+    #[test]
+    fn control_ring_cloak_gate_reads_presentation_frame_record() {
+        use crate::app::presentation::frame::PresentationFrame;
+        use crate::map::entities::EntityCategory;
+        use crate::sim::game_entity::GameEntity;
+        use crate::sim::world::Simulation;
+
+        let rules = RuleSet::from_ini(&IniFile::from_str("[General]\n")).unwrap();
+        let mut sim = Simulation::new();
+        let unit =
+            GameEntity::test_default_of_category(1, "MTNK", "Americans", 10, 10, EntityCategory::Unit);
+        sim.entities_mut_for_test().insert(unit);
+        let frame = PresentationFrame::of_test(&sim, &rules);
+        assert!(!super::owner_is_cloaked_in_frame(&frame, None));
+        assert!(!super::owner_is_cloaked_in_frame(&frame, Some(1)));
+        assert!(!super::owner_is_cloaked_in_frame(&frame, Some(404)));
+
+        for state in [1, 2, 3] {
+            let mut cloak = crate::sim::cloak_disguise::CloakRuntime::new(0);
+            cloak.set_state_for_test(state);
+            sim.entities_mut_for_test()
+                .get_mut_for_test(1)
+                .unwrap()
+                .set_cloak_for_test(Some(Box::new(cloak)));
+            let frame = PresentationFrame::of_test(&sim, &rules);
+            assert!(
+                super::owner_is_cloaked_in_frame(&frame, Some(1)),
+                "state {state} is active cloak"
+            );
+        }
+
+        sim.entities_mut_for_test()
+            .get_mut_for_test(1)
+            .unwrap()
+            .set_cloak_for_test(None);
+        let frame = PresentationFrame::of_test(&sim, &rules);
+        assert!(!super::owner_is_cloaked_in_frame(&frame, Some(1)));
+    }
+
     /// Phobos `UpdateConditionalAnimDrawingLogic` accumulates every
     /// `Animation.DrawOffsetN` rule whose `RequiredTypes` is satisfied; the
     /// renderer adds that offset only to an attach-effect animation.

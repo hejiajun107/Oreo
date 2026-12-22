@@ -45,12 +45,13 @@ pub use host::{ExtNodeInfo, ExtUiFrameReport, ExtUiHost, ExtUiKey};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use vera20k_gui::Gui;
 use winit::event::{ElementState, MouseButton};
 use winit::keyboard::{Key, NamedKey};
 
 use crate::app::AppState;
 use crate::app::match_runtime::state::MatchState;
-use crate::util::ext_ui_mailbox::mailbox;
+use crate::util::ext_ui_mailbox::{ExtUiMailbox, mailbox};
 
 #[cfg(all(test, tests_app))]
 mod tests;
@@ -170,9 +171,55 @@ pub(crate) fn teardown(match_state: &mut MatchState) {
     }
 }
 
+/// Route pointer motion to the extension overlay unless an in-game chat edit
+/// owns the pointer. `chat_editing` is the canonical
+/// `MessageList::editing()` state (in a network match that open edit is the
+/// `InGameChat` IME target); while it is set the overlay yields any transient
+/// hover/press/focus state and is not driven, and `false` is returned so the
+/// stock/wasm paths keep their normal order. Once the edit closes, the next
+/// move resumes normal overlay hover.
+pub(super) fn route_pointer_moved(
+    ext_ui: &mut ExtUiHost,
+    gui: &mut Gui,
+    x: i32,
+    y: i32,
+    chat_editing: bool,
+    mailbox: &ExtUiMailbox,
+) -> bool {
+    if chat_editing {
+        let _ = ext_ui.suspend_pointer(gui, x, y, mailbox);
+        return false;
+    }
+    ext_ui.pointer_moved(gui, x, y, mailbox)
+}
+
+/// Route a left pointer button edge to the extension overlay unless an
+/// in-game chat edit owns the pointer. While `chat_editing` is set both press
+/// and release return `false` without pressing, clicking or focusing overlay
+/// nodes; any press the overlay had captured before the edit is cancelled so
+/// no stale capture survives to click on a later release. The next press
+/// after the edit closes is handled normally.
+pub(super) fn route_pointer_button(
+    ext_ui: &mut ExtUiHost,
+    gui: &mut Gui,
+    x: i32,
+    y: i32,
+    pressed: bool,
+    chat_editing: bool,
+    mailbox: &ExtUiMailbox,
+) -> bool {
+    if chat_editing {
+        let _ = ext_ui.suspend_pointer(gui, x, y, mailbox);
+        return false;
+    }
+    ext_ui.pointer_button(gui, x, y, pressed, mailbox)
+}
+
 /// Pointer motion over the match at the current frame-pixel cursor. Returns
 /// whether an interactive extension node lies under the pointer (the wasm
 /// module hover is then skipped so it does not highlight through the overlay).
+/// While stock in-game chat is editing pointer input belongs to the chat
+/// edit, so the overlay neither hovers nor holds captured pointer state.
 pub(crate) fn pointer_moved(state: &mut AppState) -> bool {
     let (x, y) = state.match_state.input.cursor_position();
     let (x, y) = (pixel(x), pixel(y));
@@ -183,14 +230,17 @@ pub(crate) fn pointer_moved(state: &mut AppState) -> bool {
         match_presentation,
         ..
     } = match_state;
+    let chat_editing = match_presentation.message_list.editing();
     let gui = match_presentation.dialog_ui.gui_mut();
-    ext_ui.pointer_moved(gui, x, y, mailbox)
+    route_pointer_moved(ext_ui, gui, x, y, chat_editing, mailbox)
 }
 
 /// Left button edge at the current frame-pixel cursor. Only the left button
 /// reaches the overlay; right/middle/wheel pass through untouched. Returns
 /// whether the overlay consumed the edge (a clickable press, or the release
-/// of a press it captured).
+/// of a press it captured). While stock in-game chat is editing pointer input
+/// belongs to the chat edit: press and release both return `false` and any
+/// captured press is cancelled rather than left stuck.
 pub(crate) fn pointer_button(state: &mut AppState, button: MouseButton, pressed: bool) -> bool {
     if button != MouseButton::Left {
         return false;
@@ -204,8 +254,9 @@ pub(crate) fn pointer_button(state: &mut AppState, button: MouseButton, pressed:
         match_presentation,
         ..
     } = match_state;
+    let chat_editing = match_presentation.message_list.editing();
     let gui = match_presentation.dialog_ui.gui_mut();
-    ext_ui.pointer_button(gui, x, y, pressed, mailbox)
+    route_pointer_button(ext_ui, gui, x, y, pressed, chat_editing, mailbox)
 }
 
 /// Only these four named keys can ever reach the extension overlay.

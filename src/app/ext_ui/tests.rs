@@ -1,7 +1,9 @@
 //! Headless Phase B1 host tests against the real `Gui`/`HudPaint`/`BitFont`
 //! types (CPU only: no GPU, window or audio).
 
-use super::{ExtUiHost, ExtUiKey, enter_preempts_chat};
+use super::{
+    ExtUiHost, ExtUiKey, enter_preempts_chat, route_pointer_button, route_pointer_moved,
+};
 use crate::render::bit_font::BitFont;
 use crate::render::bit_font::tests::make_test_font;
 use crate::render::hud_paint::{HudPaint, HudSpace, Material, NodeDraw};
@@ -1601,4 +1603,162 @@ fn enter_activates_the_pointer_focused_toggle_once_per_press_and_owns_its_releas
     );
     assert!(!host.key_edge(&mut gui, ExtUiKey::Enter, &mailbox));
     assert!(poll(&mailbox, TOKEN).is_empty());
+}
+
+/// R85 real-lifecycle fix (§26.4 ChatClick): an open in-game chat edit
+/// (`MessageList::editing()`, IME target `InGameChat` in a network match) owns
+/// pointer input. Motion and both left-button edges over the overlay button
+/// while editing do not hover, capture, focus or click it; once the edit
+/// closes, the same coordinates hover/press/release and Click once.
+#[test]
+fn chat_editing_owns_pointer_and_overlay_resumes_after_edit_closes() {
+    let font = test_font();
+    let (mailbox, mut host, mut gui) = setup();
+    render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!(mailbox.ui_submit(TOKEN, INITIAL), UI_STATUS_OK);
+    render(&mut host, &mut gui, &font, &mailbox);
+    let button = host.node_info(3).expect("button serial");
+    assert_eq!(button.kind, UiNodeKind::Button);
+    assert!(button.clickable && button.hoverable && button.focusable);
+
+    // Chat edit open: motion over the button center (30,60) is not driven.
+    assert!(!route_pointer_moved(
+        &mut host, &mut gui, 30, 60, true, &mailbox
+    ));
+    assert_eq!(host.hovered(), None);
+    // Left press/release while editing are declined by the overlay: no
+    // capture, focus, keyboard mode or Click event reaches managed code.
+    assert!(!route_pointer_button(
+        &mut host, &mut gui, 30, 60, true, true, &mailbox
+    ));
+    assert_eq!(host.pressed(), None);
+    assert_eq!(host.focused(), None);
+    assert!(!host.keyboard_active());
+    assert!(!route_pointer_button(
+        &mut host, &mut gui, 30, 60, false, true, &mailbox
+    ));
+    assert_eq!(host.pressed(), None);
+    assert!(poll(&mailbox, TOKEN).is_empty());
+
+    // Escape closed chat: normal overlay hover, press and release resume and
+    // emit exactly one Click for the button.
+    assert!(route_pointer_moved(
+        &mut host, &mut gui, 30, 60, false, &mailbox
+    ));
+    assert_eq!(host.hovered(), Some(3));
+    assert!(route_pointer_button(
+        &mut host, &mut gui, 30, 60, true, false, &mailbox
+    ));
+    assert_eq!(host.pressed(), Some(3));
+    assert_eq!(host.focused(), Some(3));
+    assert!(host.keyboard_active());
+    assert!(route_pointer_button(
+        &mut host, &mut gui, 30, 60, false, false, &mailbox
+    ));
+    assert_eq!(host.pressed(), None);
+    let events = poll(&mailbox, TOKEN);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == UiClientEvent::click(3))
+            .count(),
+        1
+    );
+    assert_eq!(events.last(), Some(&UiClientEvent::click(3)));
+}
+
+/// R85 real-lifecycle fix (§26.4 ChatClick): if the overlay captured a press
+/// before chat started editing, the release while editing is not routed to
+/// the overlay and must not leave a stuck capture/focus or a stale Click for
+/// a later release. Hover/focus are yielded once and keyboard focus returns
+/// to normal after the edit closes.
+#[test]
+fn chat_editing_cancels_captured_overlay_press_and_focus_without_stale_click() {
+    let font = test_font();
+    let (mailbox, mut host, mut gui) = setup();
+    render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!(mailbox.ui_submit(TOKEN, INITIAL), UI_STATUS_OK);
+    render(&mut host, &mut gui, &font, &mailbox);
+
+    // Overlay press captured before chat opens (for example Backspace opens
+    // the edit while the left button is still held on the button).
+    assert!(route_pointer_moved(
+        &mut host, &mut gui, 30, 60, false, &mailbox
+    ));
+    assert!(route_pointer_button(
+        &mut host, &mut gui, 30, 60, true, false, &mailbox
+    ));
+    assert_eq!(host.hovered(), Some(3));
+    assert_eq!(host.pressed(), Some(3));
+    assert_eq!(host.focused(), Some(3));
+    assert!(host.keyboard_active());
+    let _ = poll(&mailbox, TOKEN);
+
+    // Release while editing: the press is cancelled silently, the held hover
+    // and focus/keyboard mode are yielded, and no Click is emitted.
+    assert!(!route_pointer_button(
+        &mut host, &mut gui, 30, 60, false, true, &mailbox
+    ));
+    assert_eq!(host.hovered(), None);
+    assert_eq!(host.pressed(), None);
+    assert_eq!(host.focused(), None);
+    assert!(!host.keyboard_active());
+    let events = poll(&mailbox, TOKEN);
+    assert_eq!(
+        events,
+        vec![
+            UiClientEvent::hover(3, 0),
+            UiClientEvent::focus_changed(None),
+        ]
+    );
+    assert!(!events.contains(&UiClientEvent::click(3)));
+
+    // Escape closes chat. A stale release has no capture to complete: it only
+    // re-hovers and emits no Click. A fresh press/release clicks once.
+    assert!(!route_pointer_button(
+        &mut host, &mut gui, 30, 60, false, false, &mailbox
+    ));
+    assert_eq!(host.pressed(), None);
+    assert_eq!(
+        poll(&mailbox, TOKEN),
+        vec![UiClientEvent::hover(3, 1)]
+    );
+    assert!(route_pointer_button(
+        &mut host, &mut gui, 30, 60, true, false, &mailbox
+    ));
+    assert_eq!(host.pressed(), Some(3));
+    assert_eq!(host.focused(), Some(3));
+    assert!(route_pointer_button(
+        &mut host, &mut gui, 30, 60, false, false, &mailbox
+    ));
+    let events = poll(&mailbox, TOKEN);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == UiClientEvent::click(3))
+            .count(),
+        1
+    );
+    assert_eq!(events.last(), Some(&UiClientEvent::click(3)));
+
+    // R63 keyboard activation held before chat opened is also yielded by a
+    // pointer event while editing: the owned Enter and focus do not survive,
+    // and after the edit closes a new Enter press is not preempted.
+    assert!(host.key_edge(&mut gui, ExtUiKey::Enter, &mailbox));
+    assert!(host.key_owned(ExtUiKey::Enter));
+    let _ = poll(&mailbox, TOKEN);
+    assert!(!route_pointer_moved(
+        &mut host, &mut gui, 30, 60, true, &mailbox
+    ));
+    assert!(!host.key_owned(ExtUiKey::Enter));
+    assert!(!host.keyboard_active());
+    assert!(!host.key_release(ExtUiKey::Enter));
+    assert!(!host.key_edge(&mut gui, ExtUiKey::Enter, &mailbox));
+    assert_eq!(
+        poll(&mailbox, TOKEN),
+        vec![
+            UiClientEvent::hover(3, 0),
+            UiClientEvent::focus_changed(None),
+        ]
+    );
 }

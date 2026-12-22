@@ -16,7 +16,7 @@ use super::event_packet::{
 use super::lan_messages::SessionScope;
 use super::reliable::{CONNECTION_HEADER_LEN, Delivery, LAN_PRODUCT_ID, sequence, udp_checksum};
 use super::udp::{CHECKSUM_LEN, LAN_SCOPE_HEADER_LEN, LAN_SCOPE_MAGIC, UDP_DATAGRAM_CAPACITY};
-use crate::sim::command::{COMMAND_RECORD_LEN, CommandRecord};
+use crate::sim::command::{COMMAND_RECORD_LEN, CommandRecord, event_body_len};
 use crate::sim::command_queue::FrameInfo;
 
 const CONNECTION_START: usize = LAN_SCOPE_HEADER_LEN + CHECKSUM_LEN;
@@ -73,6 +73,20 @@ pub enum Notice {
         received_at: SocketAddrV4,
         forwarded_from: SocketAddrV4,
         destination: SocketAddrV4,
+    },
+    /// One test-only D21 wire injection sent to the guest from an admitted
+    /// proxy socket (or from a fresh, unadmitted third socket for
+    /// `forged_source_third_socket`). Emitted only after the send succeeded.
+    Injected {
+        case: String,
+        target: &'static str,
+        from_third_socket: bool,
+        unreliable_sequence: Option<u32>,
+        authentic_frame: i32,
+        authentic_house: i8,
+        payload_offset: usize,
+        payload_bytes: usize,
+        datagram_bytes: usize,
     },
     Stopped {
         corrupted_directions: usize,
@@ -207,6 +221,238 @@ impl PacketFault {
     }
 }
 
+/// D21 wire-fault cases. Every case is triggered once, immediately after the
+/// proxy has forwarded the first authentic reliable host-to-guest event packet
+/// that carries a `0x37` record. The authentic packet itself is never changed
+/// in this mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireInjection {
+    /// Re-send the authentic 0x37 record (same header, frame, source, sequence)
+    /// to the guest in one standalone unreliable private frame.
+    Duplicate,
+    /// Send seven standalone unreliable frames whose 0x37 record has one
+    /// non-canonical body: wrong namespace/schema/action/amount=0/amount=501/
+    /// flags=1, and a 23-byte truncated body.
+    Invalid,
+    /// Send one standalone unreliable frame whose FRAMEINFO header claims the
+    /// other registered House (0 when the authentic source is not 0, else 1).
+    ForgedHouse,
+    /// Send the authentic reliable datagram from a fresh unadmitted loopback
+    /// UDP socket, so endpoint authentication must reject it as UnknownPeer.
+    ForgedSource,
+}
+
+/// Parse the `--inject` list (`dup`, `invalid`, `house`, `junk`; comma
+/// separated). Unknown or empty lists are refused.
+pub fn parse_injections(spec: &str) -> io::Result<Vec<WireInjection>> {
+    let mut injections = Vec::new();
+    for raw in spec.split(',') {
+        let token = raw.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        let injection = match token.as_str() {
+            "dup" | "duplicate" => WireInjection::Duplicate,
+            "invalid" | "malformed" => WireInjection::Invalid,
+            "house" | "forged-house" => WireInjection::ForgedHouse,
+            "junk" | "forged-source" => WireInjection::ForgedSource,
+            _ => return Err(invalid("unknown wire injection")),
+        };
+        if !injections.contains(&injection) {
+            injections.push(injection);
+        }
+    }
+    if injections.is_empty() {
+        return Err(invalid("wire injection list is empty"));
+    }
+    Ok(injections)
+}
+
+const VERA_UI_COMMAND_OPCODE: u8 = 0x37;
+const VERA_UI_COMMAND_WIRE_LEN: usize = 1 + 24;
+const D21_FIRST_RECORD: usize = LIVE_EVENT_PREFIX_LEN + EVENT_PACKET_HEADER_LEN;
+const D21_HOUSE_OFFSET: usize = LIVE_EVENT_PREFIX_LEN + 2;
+const D21_NEXT_UNRELIABLE: u32 = 0x4000_0000;
+
+/// Offset of the first complete 0x37 record inside a VERA event payload, or
+/// None for anything that is not a simple live VERA packet. Variable-length
+/// MEGAMISSION runs and nested headers are deliberately not walked.
+fn d21_ui_record(payload: &[u8]) -> Option<usize> {
+    live_command_frontier(payload)?;
+    let mut at = D21_FIRST_RECORD;
+    while at < payload.len() {
+        let opcode = payload[at];
+        if opcode == VERA_UI_COMMAND_OPCODE {
+            return (payload.len() - at >= VERA_UI_COMMAND_WIRE_LEN).then_some(at);
+        }
+        if matches!(opcode, 0x04 | 0x19 | 0x1c) {
+            return None;
+        }
+        at = at.checked_add(1 + usize::from(event_body_len(opcode)?))?;
+    }
+    None
+}
+
+/// One standalone unreliable private frame inside a LAN-scoped UDP datagram.
+/// The 14-byte connection header is `[product u16 LE][kind=1][0][seq u32 LE]
+/// [0;6]`; the scope bytes and event payload are ordinary production bytes.
+fn d21_unreliable_datagram(scope: &[u8], payload: &[u8], sequence: u32) -> Vec<u8> {
+    let mut frame = vec![0u8; CONNECTION_HEADER_LEN + payload.len()];
+    frame[..2].copy_from_slice(&LAN_PRODUCT_ID.to_le_bytes());
+    frame[2] = 1;
+    frame[4..8].copy_from_slice(&sequence.to_le_bytes());
+    frame[CONNECTION_HEADER_LEN..].copy_from_slice(payload);
+    let checksum = udp_checksum(&frame);
+    let mut datagram = Vec::with_capacity(scope.len() + CHECKSUM_LEN + frame.len());
+    datagram.extend_from_slice(scope);
+    datagram.extend_from_slice(&checksum.to_le_bytes());
+    datagram.extend_from_slice(&frame);
+    datagram
+}
+
+struct WireInjector {
+    remaining: Vec<WireInjection>,
+    next_unreliable: u32,
+    third: Option<UdpSocket>,
+}
+
+impl WireInjector {
+    fn new(injections: &[WireInjection]) -> Self {
+        Self {
+            remaining: injections.to_vec(),
+            next_unreliable: D21_NEXT_UNRELIABLE,
+            third: None,
+        }
+    }
+
+    fn active(&self) -> bool {
+        !self.remaining.is_empty()
+    }
+
+    /// Called after the authentic host-to-guest datagram was forwarded
+    /// unchanged. Builds the configured cases from that authentic packet and
+    /// sends each from `guest_side` (the socket the guest already admits as its
+    /// host peer), or from a fresh unadmitted socket for ForgedSource.
+    fn after_forward(
+        &mut self,
+        guest_side: &UdpSocket,
+        guest: SocketAddrV4,
+        packet: &[u8],
+        notify: &mut impl FnMut(Notice) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.remaining.is_empty()
+            || packet.len() <= EVENT_START
+            || !packet.starts_with(LAN_SCOPE_MAGIC)
+            || packet[EVENT_START..].len() < LIVE_EVENT_PREFIX_LEN + EVENT_PACKET_HEADER_LEN
+        {
+            return Ok(());
+        }
+        let payload = &packet[EVENT_START..];
+        let Some(record_start) = d21_ui_record(payload) else {
+            return Ok(());
+        };
+        let Some(info) = decode_frame_info(payload) else {
+            return Ok(());
+        };
+        let authentic_frame = info.event_frame;
+        let authentic_house = info.house_id;
+        let scope = &packet[..LAN_SCOPE_HEADER_LEN];
+        // The authentic prefix (VCM marker/frontier + FRAMEINFO header) and
+        // the one complete 0x37 wire record: opcode + 24-byte body.
+        let base = &payload[..record_start + VERA_UI_COMMAND_WIRE_LEN];
+        let body = record_start + 1;
+        let mut pending: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        for injection in std::mem::take(&mut self.remaining) {
+            match injection {
+                WireInjection::Duplicate => {
+                    pending.push(("duplicate_authentic_0x37".to_owned(), base.to_vec(), false));
+                }
+                WireInjection::Invalid => {
+                    // Wrong namespace: flip the low bit of the authentic id.
+                    let mut forged = base.to_vec();
+                    forged[body + 16] ^= 1;
+                    pending.push(("forged_namespace".to_owned(), forged, false));
+                    // Wrong schema version (u16 LE at body+0).
+                    let mut forged = base.to_vec();
+                    forged[body..body + 2].copy_from_slice(&2u16.to_le_bytes());
+                    pending.push(("forged_schema_2".to_owned(), forged, false));
+                    // Wrong action id (u16 LE at body+2).
+                    let mut forged = base.to_vec();
+                    forged[body + 2..body + 4].copy_from_slice(&2u16.to_le_bytes());
+                    pending.push(("forged_action_2".to_owned(), forged, false));
+                    // Amount zero (u16 LE at body+4).
+                    let mut forged = base.to_vec();
+                    forged[body + 4..body + 6].copy_from_slice(&0u16.to_le_bytes());
+                    pending.push(("forged_amount_0".to_owned(), forged, false));
+                    // Amount above the 500 maximum.
+                    let mut forged = base.to_vec();
+                    forged[body + 4..body + 6].copy_from_slice(&501u16.to_le_bytes());
+                    pending.push(("forged_amount_501".to_owned(), forged, false));
+                    // Nonzero flags (u16 LE at body+6).
+                    let mut forged = base.to_vec();
+                    forged[body + 6..body + 8].copy_from_slice(&1u16.to_le_bytes());
+                    pending.push(("forged_flags_1".to_owned(), forged, false));
+                    // 0x37 plus only 23 of its 24 body bytes: the codec must
+                    // admit only the leading header and stop at the short tail.
+                    let mut forged = base.to_vec();
+                    forged.truncate(body + 23);
+                    pending.push(("truncated_body_23".to_owned(), forged, false));
+                }
+                WireInjection::ForgedHouse => {
+                    let mut forged = base.to_vec();
+                    forged[D21_HOUSE_OFFSET] = if authentic_house == 0 { 1 } else { 0 };
+                    pending.push(("forged_house_header".to_owned(), forged, false));
+                }
+                WireInjection::ForgedSource => {
+                    pending.push(("forged_source_third_socket".to_owned(), packet.to_vec(), true));
+                }
+            }
+        }
+        for (case, bytes, third_party) in pending {
+            let (datagram, sequence) = if third_party {
+                (bytes, None)
+            } else {
+                let sequence = self.next_unreliable;
+                self.next_unreliable = self.next_unreliable.wrapping_add(1);
+                (
+                    d21_unreliable_datagram(scope, &bytes, sequence),
+                    Some(sequence),
+                )
+            };
+            let sent = if third_party {
+                if self.third.is_none() {
+                    self.third =
+                        Some(UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?);
+                }
+                self.third
+                    .as_ref()
+                    .expect("third socket was bound")
+                    .send_to(&datagram, guest)?
+            } else {
+                guest_side.send_to(&datagram, guest)?
+            };
+            if sent != datagram.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "injected datagram was truncated",
+                ));
+            }
+            notify(Notice::Injected {
+                case,
+                target: "guest",
+                from_third_socket: third_party,
+                unreliable_sequence: sequence,
+                authentic_frame,
+                authentic_house,
+                payload_offset: record_start,
+                payload_bytes: datagram.len() - LAN_SCOPE_HEADER_LEN - CHECKSUM_LEN - CONNECTION_HEADER_LEN,
+                datagram_bytes: datagram.len(),
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Two distinct admitted peer identities. Guest sends to HostP1, host sends
 /// to GuestP2. Forwarding must leave the opposite socket so snapshot/ACK source
 /// checks see the same distinct identities throughout setup and gameplay.
@@ -244,18 +490,39 @@ pub fn run(
     controls: Receiver<Control>,
     notify: impl FnMut(Notice) -> io::Result<()>,
 ) -> io::Result<()> {
+    run_with_injections(config, controls, &[], notify)
+}
+
+/// Same proxy and checksum-corruption path as [`run`], plus optional one-shot
+/// D21 wire injections triggered by the first authentic host-to-guest 0x37.
+pub fn run_with_injections(
+    config: Config,
+    controls: Receiver<Control>,
+    injections: &[WireInjection],
+    notify: impl FnMut(Notice) -> io::Result<()>,
+) -> io::Result<()> {
     config.validate()?;
     let sockets = [
         UdpSocket::bind(config.host_proxy)?,
         UdpSocket::bind(config.guest_proxy)?,
     ];
-    run_sockets(config, sockets, controls, notify)
+    run_loop(config, sockets, controls, injections, notify)
 }
 
 fn run_sockets(
     config: Config,
     sockets: [UdpSocket; 2],
     controls: Receiver<Control>,
+    notify: impl FnMut(Notice) -> io::Result<()>,
+) -> io::Result<()> {
+    run_loop(config, sockets, controls, &[], notify)
+}
+
+fn run_loop(
+    config: Config,
+    sockets: [UdpSocket; 2],
+    controls: Receiver<Control>,
+    injections: &[WireInjection],
     mut notify: impl FnMut(Notice) -> io::Result<()>,
 ) -> io::Result<()> {
     for socket in &sockets {
@@ -263,6 +530,7 @@ fn run_sockets(
     }
     let deadline = Instant::now() + config.timeout;
     let mut fault = PacketFault::new(300)?;
+    let mut injector = WireInjector::new(injections);
     let mut buffer = [0; UDP_DATAGRAM_CAPACITY + 1];
     let (mut forwarded, mut rejected_sources) = (0, 0);
     notify(Notice::Ready {
@@ -338,6 +606,11 @@ fn run_sockets(
                         forwarded_from,
                         destination: target,
                     })?;
+                }
+                // D21 injection observes the authentic host-to-guest packet
+                // only after that packet was forwarded unchanged.
+                if incoming == 1 && injector.active() {
+                    injector.after_forward(&sockets[outgoing], target, &buffer[..length], &mut notify)?;
                 }
             }
         }

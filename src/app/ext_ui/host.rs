@@ -702,6 +702,46 @@ impl ExtUiHost {
         true
     }
 
+    /// Yields transient pointer interaction while stock in-game chat editing
+    /// owns input: emits the hover leave and focus release for state the
+    /// overlay actually held, silently drops any captured press (never a
+    /// `Click`) and clears any owned key release. No-op while the surface is
+    /// inactive. Returns whether any interaction state was held.
+    pub fn suspend_pointer(
+        &mut self,
+        gui: &mut Gui,
+        x: i32,
+        y: i32,
+        mailbox: &ExtUiMailbox,
+    ) -> bool {
+        if !self.surface_active {
+            return false;
+        }
+        let mut suspended = false;
+        if let Some(old) = self.hovered.take() {
+            self.emit(mailbox, UiClientEvent::hover(old, 0));
+            log::info!(target: "oreo_ext_ui", "ui pointer hover serial={old} enter=0 x={x} y={y}");
+            suspended = true;
+        }
+        if self.pressed.take().is_some() {
+            suspended = true;
+        }
+        let had_focus = self.focus.take().is_some();
+        let was_active = std::mem::take(&mut self.ext_keyboard_active);
+        if had_focus || was_active {
+            self.emit(mailbox, UiClientEvent::focus_changed(None));
+            log::info!(target: "oreo_ext_ui", "ui focus serial=none");
+            suspended = true;
+        }
+        if self.owned_key.take().is_some() {
+            suspended = true;
+        }
+        if suspended {
+            self.refresh_looks(gui);
+        }
+        suspended
+    }
+
     /// Keyboard edge while extension keyboard focus is held: only `Tab`
     /// (next focus stop, wrapping), `BackTab` (previous, wrapping), `Enter`
     /// (Click the focused button when still shown/enabled/clickable) and

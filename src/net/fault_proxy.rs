@@ -579,6 +579,11 @@ fn run_loop(
                 let (length, source) = match sockets[incoming].recv_from(&mut buffer) {
                     Ok(value) => value,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    // Windows reports ICMP port-unreachable from an earlier send to a
+                    // peer that had not bound yet as WSAECONNRESET on a later UDP recv.
+                    // Startup packets can race the two clients; drop that datagram and
+                    // keep forwarding instead of failing the whole proxy.
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => break,
                     Err(error) => return Err(error),
                 };
                 received_any = true;

@@ -8,8 +8,12 @@
 //!
 //! The first and only whitelisted action is the engine-owned `GrantCredits`
 //! for the `OreoPack.UiGrantDemo` test namespace: amount `1..=500`, cumulative
-//! per issuing source at most `1000` credits per match, checked `i32` addition
+//! per owning House at most `1000` credits per match, checked `i32` addition
 //! and at-most-once delivery through a per-source sliding sequence window.
+//! Sequence uniqueness/dedupe is keyed by wire `source` (shared control lets
+//! several sources issue the same sequence number), while the cumulative cap
+//! is keyed by the resolved owner House index: two sources controlling one
+//! House share that House's single cap.
 //! The issuer is the record header's authenticated source, resolved to its
 //! owning House by `command_sender_owner`; the body names no target House.
 //! Arbitrary pack-registered handlers and the optional ABI belong to Gate 2.
@@ -40,7 +44,8 @@ pub(crate) const UI_ACTION_GRANT_CREDITS: u16 = 1;
 pub(crate) const GRANT_CREDITS_MIN_AMOUNT: u16 = 1;
 /// Largest single `GrantCredits` amount.
 pub(crate) const GRANT_CREDITS_MAX_AMOUNT: u16 = 500;
-/// Cumulative `GrantCredits` total one source may commit in one match.
+/// Cumulative `GrantCredits` total one owning House may receive in one match.
+/// Enforced across every source that controls that House.
 pub(crate) const GRANT_CREDITS_PER_SOURCE_MATCH_CAP: u32 = 1_000;
 
 /// The generator's runtime id for the test-only pack: `oreo-pack:<AssemblyName>`
@@ -62,6 +67,7 @@ pub(crate) struct GameplayActionSpec {
     pub(crate) schema: u16,
     pub(crate) min_amount: u32,
     pub(crate) max_amount: u32,
+    /// Match-wide cumulative cap, keyed by resolved owner House index.
     pub(crate) per_source_cap: u32,
     pub(crate) allowed_namespaces: &'static [u64],
 }
@@ -222,7 +228,10 @@ pub(crate) enum UiCommandRefusal {
     UnsupportedNamespace { namespace_id: u64 },
     /// The authenticated source maps to no registered House.
     MissingOwner,
-    /// This source's cumulative committed grants would exceed the action cap.
+    /// The owning House's registration index does not fit the serialized `i8`
+    /// cap-key domain (a corrupt/oversized roster; real rosters are tiny).
+    OwnerIndexOutOfRange,
+    /// The owning House's cumulative committed grants would exceed the action cap.
     CapReached,
     /// `credits + amount` would overflow `i32`; no wrapping or clamping occurs.
     Overflow,
@@ -236,6 +245,7 @@ fn refusal_reason(refusal: UiCommandRefusal) -> &'static str {
         UiCommandRefusal::InvalidAmount { .. } => "invalid_amount",
         UiCommandRefusal::UnsupportedNamespace { .. } => "unsupported_namespace",
         UiCommandRefusal::MissingOwner => "missing_owner",
+        UiCommandRefusal::OwnerIndexOutOfRange => "owner_index_out_of_range",
         UiCommandRefusal::CapReached => "cap_reached",
         UiCommandRefusal::Overflow => "overflow",
     }
@@ -287,7 +297,10 @@ pub(crate) struct ExtensionCommandState {
     next_issue: BTreeMap<i8, u32>,
     /// `source -> sliding receipt window` for at-most-once execution.
     seen: BTreeMap<i8, SeenSequences>,
-    /// `source -> cumulative GrantCredits committed this match`.
+    /// `resolved owner House index (as i8) -> cumulative GrantCredits committed
+    /// this match`. The map stays keyed by `i8` so the serialized shape and
+    /// snapshot layout digest are unchanged; the key is the House's stable
+    /// registration index (`Houses::index_of`), not the wire source byte.
     granted: BTreeMap<i8, u32>,
 }
 
@@ -327,9 +340,10 @@ impl ExtensionCommandState {
         true
     }
 
-    /// Cumulative credits committed by `source` this match.
-    pub(crate) fn granted_to(&self, source: i8) -> u32 {
-        self.granted.get(&source).copied().unwrap_or(0)
+    /// Cumulative credits committed to the owning House at `owner_key`
+    /// (`grant_cap_owner_key(houses, owner)`) this match.
+    pub(crate) fn granted_to(&self, owner_key: i8) -> u32 {
+        self.granted.get(&owner_key).copied().unwrap_or(0)
     }
 
     /// Sliding-window receipt check. `true` means this delivery is the first
@@ -407,9 +421,22 @@ impl ExtensionCommandState {
         }
     }
 
-    fn commit_granted(&mut self, source: i8, total: u32) {
-        self.granted.insert(source, total);
+    fn commit_granted(&mut self, owner_key: i8, total: u32) {
+        self.granted.insert(owner_key, total);
     }
+}
+
+/// The cap-accounting key for an owning House: its stable native registration
+/// index (`Houses::index_of`), if that index fits the serialized `i8` map key.
+///
+/// House registration order is fixed for a match and serialized with the
+/// Houses, so the same owning House maps to the same key on every peer and
+/// across save/restore. Under shared control/custom grants several wire
+/// sources can resolve to one owner and therefore share this one key. The
+/// source-keyed `seen`/`next_issue` maps are deliberately not changed.
+pub(crate) fn grant_cap_owner_key(houses: &Houses, owner: InternedId) -> Option<i8> {
+    let index = houses.index_of(owner)?;
+    i8::try_from(index).ok()
 }
 
 /// Execute one decoded synchronized UI gameplay record inside deterministic
@@ -419,7 +446,8 @@ impl ExtensionCommandState {
 /// record header via `command_sender_owner`; `source` is that same header byte.
 /// The handler never reads a target House from the body, never draws RNG, and
 /// never invokes a pack callback. Checks run in a fixed order: decode policy,
-/// receipt window, owner existence, cumulative cap, checked credit addition.
+/// receipt window, owner existence/key, owner-keyed cumulative cap, checked
+/// credit addition.
 /// Committed credits and a seen sequence are never rolled back by a later
 /// refusal; duplicate/stale deliveries return `Ok(())` with no state change.
 pub(crate) fn apply_synchronized_command(
@@ -455,6 +483,11 @@ pub(crate) fn apply_synchronized_command(
         }
     };
     let outcome = state.observe_sequence_detail(source, decoded.sequence);
+    // Local-only Gate 2 in-flight ledger: this source/sequence has reached its
+    // deterministic resolution (applied, refused, duplicate or stale), so it
+    // stops counting against the owner's tentative cap precheck. No-op when no
+    // local intent was issued (stock/core tests and remote records).
+    crate::sim::ext_native::retire_ui_command_inflight(source, decoded.sequence);
     match outcome {
         ObserveOutcome::Zero => {
             // `validate_detailed` already rejects zero; keep this defensive arm
@@ -497,11 +530,31 @@ pub(crate) fn apply_synchronized_command(
         );
         return Err(UiCommandRefusal::MissingOwner);
     };
+    let Some(owner_index) = houses.index_of(owner) else {
+        log_refused(
+            binary_frame,
+            source,
+            opcode,
+            Some(decoded.sequence),
+            UiCommandRefusal::MissingOwner,
+        );
+        return Err(UiCommandRefusal::MissingOwner);
+    };
+    let Ok(owner_key) = i8::try_from(owner_index) else {
+        log_refused(
+            binary_frame,
+            source,
+            opcode,
+            Some(decoded.sequence),
+            UiCommandRefusal::OwnerIndexOutOfRange,
+        );
+        return Err(UiCommandRefusal::OwnerIndexOutOfRange);
+    };
     let credits_before = house.economy().credits();
     let amount = u32::from(decoded.amount);
-    let granted = state.granted_to(source);
-    // The cumulative cap is checked in u32 before any wallet write. A corrupted
-    // total that cannot add is refused the same way as exceeding the cap.
+    let granted = state.granted_to(owner_key);
+    // The owner-keyed cumulative cap is checked in u32 before any wallet
+    // write. A corrupted total that cannot add is refused like exceeding it.
     let next_granted = match granted.checked_add(amount) {
         Some(next) if next <= spec.per_source_cap => next,
         _ => {
@@ -532,8 +585,7 @@ pub(crate) fn apply_synchronized_command(
     // adds exactly `amount` now that overflow has been excluded. It writes only
     // the balance (no score/spent/scenario credits).
     crate::sim::credit_income::add_credits(houses, owner, amount_i32);
-    state.commit_granted(source, next_granted);
-    let owner_index = houses.index_of(owner).unwrap_or(usize::MAX);
+    state.commit_granted(owner_key, next_granted);
     log::info!(
         target: "oreo_ext",
         "[UI-CMD] applied frame={binary_frame} source={source} owner_index={owner_index} seq={} amount={} credits_before={credits_before} credits_after={credits_after}",
@@ -1081,6 +1133,174 @@ mod tests {
         assert_eq!(credits(&houses, british), 6_000);
         assert_eq!(state.granted_to(1), 1_000);
         assert_eq!(credits(&houses, americans), 11_000);
+    }
+
+    #[test]
+    fn two_sources_controlling_one_house_share_the_owner_cap() {
+        let (mut houses, americans, british) = houses_fixture();
+        let mut state = ExtensionCommandState::default();
+        let send = |state: &mut ExtensionCommandState,
+                    houses: &mut Houses,
+                    source: i8,
+                    owner: InternedId,
+                    sequence: u32,
+                    amount: u16| {
+            apply_synchronized_command(
+                state,
+                houses,
+                owner,
+                &valid_record(source, 0, sequence, amount),
+                0,
+            )
+        };
+
+        // Source 0 and source 1 both control Americans (owner index 0) under
+        // shared control/custom grants. Each may use its own sequence 1, and
+        // together they reach the one House cap of 1000.
+        assert_eq!(send(&mut state, &mut houses, 0, americans, 1, 500), Ok(()));
+        assert_eq!(send(&mut state, &mut houses, 1, americans, 1, 500), Ok(()));
+        assert_eq!(credits(&houses, americans), 11_000);
+        assert_eq!(credits(&houses, british), 5_000);
+        assert_eq!(state.granted_to(0), 1_000, "owner key 0 holds both sources");
+        assert_eq!(state.granted_to(1), 0);
+        assert_eq!(state.granted.len(), 1);
+        // Dedupe/sequence counters remain source-keyed: both sources accepted
+        // their own sequence 1 and have independent windows.
+        assert_eq!(state.seen.get(&0).map(|seen| seen.highest), Some(1));
+        assert_eq!(state.seen.get(&1).map(|seen| seen.highest), Some(1));
+        assert_eq!(state.next_issue(0), Some(2));
+        assert_eq!(state.next_issue(1), Some(2));
+
+        // Either source's next grant to the same House is refused: the cap is
+        // shared, not 1000 per source.
+        assert_eq!(
+            send(&mut state, &mut houses, 0, americans, 2, 1),
+            Err(UiCommandRefusal::CapReached)
+        );
+        assert_eq!(
+            send(&mut state, &mut houses, 1, americans, 2, 1),
+            Err(UiCommandRefusal::CapReached)
+        );
+        assert_eq!(credits(&houses, americans), 11_000);
+        assert_eq!(state.granted_to(0), 1_000);
+        // Retransmitting either source's already accepted sequence is deduped
+        // without credit or cap changes.
+        assert_eq!(send(&mut state, &mut houses, 0, americans, 1, 500), Ok(()));
+        assert_eq!(send(&mut state, &mut houses, 1, americans, 1, 500), Ok(()));
+        assert_eq!(credits(&houses, americans), 11_000);
+        assert_eq!(state.granted_to(0), 1_000);
+
+        // A different owning House keeps its own budget.
+        assert_eq!(send(&mut state, &mut houses, 0, british, 3, 500), Ok(()));
+        assert_eq!(credits(&houses, british), 5_500);
+        assert_eq!(state.granted_to(1), 500);
+        assert_eq!(state.granted_to(0), 1_000);
+    }
+
+    #[test]
+    fn granted_totals_are_keyed_by_owner_house_index_not_wire_source() {
+        let (mut houses, americans, british) = houses_fixture();
+        let mut state = ExtensionCommandState::default();
+        let send = |state: &mut ExtensionCommandState,
+                    houses: &mut Houses,
+                    source: i8,
+                    owner: InternedId,
+                    sequence: u32,
+                    amount: u16| {
+            apply_synchronized_command(
+                state,
+                houses,
+                owner,
+                &valid_record(source, 0, sequence, amount),
+                0,
+            )
+        };
+        assert_eq!(grant_cap_owner_key(&houses, americans), Some(0));
+        assert_eq!(grant_cap_owner_key(&houses, british), Some(1));
+
+        // Source 0 controls British (owner index 1): the total is keyed by
+        // owner key 1, not by the source byte 0.
+        assert_eq!(send(&mut state, &mut houses, 0, british, 1, 300), Ok(()));
+        assert_eq!(credits(&houses, british), 5_300);
+        assert_eq!(state.granted_to(1), 300);
+        assert_eq!(state.granted_to(0), 0);
+        // Source 1 controlling the same British House shares owner key 1 and
+        // may independently use its own sequence 1.
+        assert_eq!(send(&mut state, &mut houses, 1, british, 1, 500), Ok(()));
+        assert_eq!(credits(&houses, british), 5_800);
+        assert_eq!(state.granted_to(1), 800);
+        assert_eq!(state.granted_to(0), 0);
+        // Source 0 tops the shared owner total up to the 1000 cap.
+        assert_eq!(send(&mut state, &mut houses, 0, british, 2, 200), Ok(()));
+        assert_eq!(credits(&houses, british), 6_000);
+        assert_eq!(state.granted_to(1), 1_000);
+        assert_eq!(
+            send(&mut state, &mut houses, 0, british, 3, 1),
+            Err(UiCommandRefusal::CapReached)
+        );
+        assert_eq!(
+            send(&mut state, &mut houses, 1, british, 2, 1),
+            Err(UiCommandRefusal::CapReached)
+        );
+        assert_eq!(credits(&houses, british), 6_000);
+
+        // Americans (owner key 0) is untouched and keeps its own budget. Source
+        // 0's seq 3 was consumed by the refused British attempt, so use seq 4.
+        assert_eq!(send(&mut state, &mut houses, 0, americans, 4, 500), Ok(()));
+        assert_eq!(credits(&houses, americans), 10_500);
+        assert_eq!(state.granted_to(0), 500);
+        assert_eq!(state.granted_to(1), 1_000);
+    }
+
+    #[test]
+    fn owner_index_beyond_i8_is_refused_without_credits() {
+        let mut interner = StringInterner::new();
+        let mut houses = Houses::default();
+        for index in 0..129usize {
+            let name = interner.intern(&format!("House{index}"));
+            houses.register(HouseState::new(
+                name,
+                i32::try_from(index).unwrap(),
+                None,
+                true,
+                1_000,
+                10,
+            ));
+        }
+        let in_range = *houses.order().get(127).unwrap();
+        let out_of_range = *houses.order().get(128).unwrap();
+        assert_eq!(grant_cap_owner_key(&houses, in_range), Some(127));
+        assert_eq!(grant_cap_owner_key(&houses, out_of_range), None);
+        let before = credits(&houses, out_of_range);
+        let mut state = ExtensionCommandState::default();
+        assert_eq!(
+            apply_synchronized_command(
+                &mut state,
+                &mut houses,
+                out_of_range,
+                &valid_record(0, 0, 1, 100),
+                0,
+            ),
+            Err(UiCommandRefusal::OwnerIndexOutOfRange)
+        );
+        assert_eq!(credits(&houses, out_of_range), before);
+        assert!(state.granted.is_empty());
+        assert_eq!(state.granted_to(0), 0);
+        assert_eq!(state.granted_to(127), 0);
+        // The receipt is consumed before owner-key resolution, exactly like a
+        // missing owner: the same sequence is deduped rather than retried.
+        assert_eq!(state.seen.get(&0).map(|seen| seen.highest), Some(1));
+        assert_eq!(
+            apply_synchronized_command(
+                &mut state,
+                &mut houses,
+                out_of_range,
+                &valid_record(0, 0, 1, 100),
+                0,
+            ),
+            Ok(())
+        );
+        assert_eq!(credits(&houses, out_of_range), before);
     }
 
     // --- 8. checked i32 overflow ---------------------------------------------

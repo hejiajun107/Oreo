@@ -523,6 +523,7 @@ unsafe impl Send for NativeState {}
 /// loaded. No ABI or schema changes.
 impl Drop for NativeState {
     fn drop(&mut self) {
+        clear_ui_command_inflight_and_pending();
         for host in &self._hosts {
             let token = host_ui_token(host.ctx);
             if token != 0 {
@@ -2014,6 +2015,117 @@ fn take_pending_ui_commands() -> Vec<PendingUiCommand> {
     PENDING_UI_COMMANDS.with(|pending| std::mem::take(&mut *pending.borrow_mut()))
 }
 
+/// One admitted-locally UI grant whose 0x37 record has not reached its
+/// deterministic handler resolution yet. Purely a process-local tentative-cap
+/// precheck aid: never serialized, never hashed/checksummed, never shared; it
+/// does not influence dispatch, credits, receipts or replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InflightUiGrant {
+    /// `Simulation` address that admitted the record. A different world on the
+    /// same thread never counts another world's tentative grants.
+    sim: usize,
+    /// `binary_frame` observed when the record was admitted; older entries age
+    /// out so an aborted match cannot wedge a later one in the same thread.
+    admitted_frame: u32,
+    owner_key: i8,
+    source: i8,
+    sequence: u32,
+    amount: u16,
+}
+
+/// Upper bound on how long an unresolved local UI grant keeps counting against
+/// its owner's tentative cap on this thread. A successfully issued record is
+/// normally resolved on its stamped frame (applied or consumed as duplicate/
+/// stale); a network-late one is retired by `late_entry`. This expiry is the
+/// final safety net for an outstanding entry whose world stopped dispatching
+/// (pause/teardown/aborted peer) before that resolution. It is a local-only
+/// precheck horizon, never part of wire, save or checksum semantics.
+const UI_COMMAND_INFLIGHT_MAX_AGE_FRAMES: u32 = 900;
+
+thread_local! {
+    /// Local-only in-flight UI grants on the simulation/hook thread. Entries
+    /// are added only after `drain_ui_commands` successfully admitted the real
+    /// OutList record, and retired by the core handler when that source/seq is
+    /// applied, refused, duplicated or found stale.
+    static INFLIGHT_UI_GRANTS: std::cell::RefCell<Vec<InflightUiGrant>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record one locally admitted UI grant until the core handler resolves it.
+pub(crate) fn note_ui_command_inflight(
+    sim: &Simulation,
+    owner_key: i8,
+    source: i8,
+    sequence: u32,
+    amount: u16,
+) {
+    let sim_id = sim as *const Simulation as usize;
+    let admitted_frame = sim.session().binary_frame();
+    INFLIGHT_UI_GRANTS.with(|ledger| {
+        let mut ledger = ledger.borrow_mut();
+        if let Some(entry) = ledger
+            .iter_mut()
+            .find(|entry| entry.sim == sim_id && entry.source == source && entry.sequence == sequence)
+        {
+            entry.admitted_frame = admitted_frame;
+            entry.owner_key = owner_key;
+            entry.amount = amount;
+        } else {
+            ledger.push(InflightUiGrant {
+                sim: sim_id,
+                admitted_frame,
+                owner_key,
+                source,
+                sequence,
+                amount,
+            });
+        }
+    });
+}
+
+/// Retire local in-flight grant(s) for a resolved `(source, sequence)`.
+/// Called by `sim::ext_commands::apply_synchronized_command` for every valid
+/// decoded record it reaches. No-op for remote records and stock/core worlds.
+pub(crate) fn retire_ui_command_inflight(source: i8, sequence: u32) {
+    INFLIGHT_UI_GRANTS.with(|ledger| {
+        ledger
+            .borrow_mut()
+            .retain(|entry| entry.source != source || entry.sequence != sequence);
+    });
+}
+
+/// Credits tentatively in flight to `owner_key` for `sim` on this thread.
+/// Entries belonging to another `Simulation`, or aged past
+/// [`UI_COMMAND_INFLIGHT_MAX_AGE_FRAMES`], are pruned first. `u32` saturation
+/// is only defensive; OutList bounds the real sum.
+fn ui_command_inflight_granted_for(sim: &Simulation, owner_key: i8) -> u32 {
+    let sim_id = sim as *const Simulation as usize;
+    let frame = sim.session().binary_frame();
+    INFLIGHT_UI_GRANTS.with(|ledger| {
+        let mut ledger = ledger.borrow_mut();
+        ledger.retain(|entry| {
+            entry.sim == sim_id
+                && frame.wrapping_sub(entry.admitted_frame) <= UI_COMMAND_INFLIGHT_MAX_AGE_FRAMES
+        });
+        ledger
+            .iter()
+            .filter(|entry| entry.owner_key == owner_key)
+            .fold(0u32, |total, entry| {
+                total.saturating_add(u32::from(entry.amount))
+            })
+    })
+}
+
+/// Production lifecycle reset: forget all local-only tentative UI state for
+/// this thread. Called on every successful `oreo_ext_bind_ui_commands` table
+/// install, on runtime shutdown and on `NativeState` drop. Never touches the
+/// simulation, wire or checksum state.
+fn clear_ui_command_inflight_and_pending() {
+    INFLIGHT_UI_GRANTS.with(|ledger| ledger.borrow_mut().clear());
+    let _ = take_pending_ui_commands();
+    CURRENT_UI_COMMAND_WINDOW.with(|window| window.set(UiCommandWindow::NONE));
+}
+
 fn ui_command_receipt(status: i32, sequence: u32) -> OreoUiCommandReceipt {
     OreoUiCommandReceipt {
         sequence,
@@ -2102,6 +2214,15 @@ fn host_ui_command_submit_inner(
     else {
         return ui_command_receipt(UI_COMMAND_STATUS_REFUSED, 0);
     };
+    // The cumulative GrantCredits cap is owner-keyed: resolve the issuer
+    // House's stable registration index now, before any tentative state. A
+    // roster whose index cannot be represented in the serialized i8 key is
+    // refused, never wrapped or conflated with another House.
+    let Some(owner_key) =
+        crate::sim::ext_commands::grant_cap_owner_key(&world.houses, owner)
+    else {
+        return ui_command_receipt(UI_COMMAND_STATUS_REFUSED, 0);
+    };
     // Bound the whole per-FrameEnd pending store before looking at the cap or
     // reserving a sequence. No state was mutated on any refusal path.
     if pending.len() >= UI_COMMAND_PENDING_MAX {
@@ -2110,19 +2231,23 @@ fn host_ui_command_submit_inner(
     if available == 0 {
         return ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
     }
-    // Best-effort cumulative-cap precheck: committed grants plus every
-    // already-pending amount for this source plus this request. Remote or
-    // earlier queued records can still reach the cap first at dispatch.
+    // Best-effort cumulative-cap precheck: committed grants to the owning
+    // House plus every already-pending amount for that House plus this local
+    // thread's admitted-but-unresolved UI records for it, plus this request.
+    // Remote or earlier queued records can still reach the cap first at
+    // dispatch; this keeps the local rapid-click path from over-accepting.
     let Some(pending_amount) = pending
         .iter()
-        .filter(|intent| intent.source == source)
+        .filter(|intent| intent.owner == owner)
         .try_fold(0u32, |sum, intent| sum.checked_add(u32::from(intent.amount)))
     else {
         return ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
     };
-    let committed = world.ext_commands.granted_to(source);
+    let committed = world.ext_commands.granted_to(owner_key);
+    let inflight = ui_command_inflight_granted_for(world, owner_key);
     let Some(next_total) = committed
         .checked_add(pending_amount)
+        .and_then(|total| total.checked_add(inflight))
         .and_then(|total| total.checked_add(u32::from(amount)))
     else {
         return ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
@@ -2232,6 +2357,12 @@ fn drain_ui_commands(sim: &mut Simulation, intents: Vec<PendingUiCommand>) {
             log_ui_admission_failure(&intent, next_frame, "issuer_changed");
             continue;
         }
+        let Some(owner_key) =
+            crate::sim::ext_commands::grant_cap_owner_key(&sim.houses, owner)
+        else {
+            log_ui_admission_failure(&intent, next_frame, "owner_index_invalid");
+            continue;
+        };
         if available == 0 {
             log_ui_admission_failure(&intent, next_frame, "outlist_full");
             continue;
@@ -2259,6 +2390,16 @@ fn drain_ui_commands(sim: &mut Simulation, intents: Vec<PendingUiCommand>) {
             log_ui_admission_failure(&intent, next_frame, "outlist_refused");
             continue;
         }
+        // The record is now genuinely in the local OutList; count it as
+        // in-flight for this owner until the core handler resolves (source,
+        // sequence). This is local-only and never enters simulation state.
+        note_ui_command_inflight(
+            sim,
+            owner_key,
+            intent.source,
+            intent.sequence,
+            intent.amount,
+        );
         if !sim.ext_commands.note_issued(intent.source, intent.sequence) {
             log::error!(
                 target: "oreo_ext",
@@ -4095,6 +4236,7 @@ pub fn shutdown_runtimes() -> usize {
         RUNTIME_HOOK_MASK.store(0, Ordering::Relaxed);
         STATE_PTR.with(|cell| cell.set(std::ptr::null()));
         STATE_DEPTH.with(|cell| cell.set(0));
+        clear_ui_command_inflight_and_pending();
         log::info!(target: "oreo_ext", "native extensions shutdown: no runtime loaded");
         return 0;
     };
@@ -4107,6 +4249,7 @@ pub fn shutdown_runtimes() -> usize {
     RUNTIME_HOOK_MASK.store(0, Ordering::Relaxed);
     STATE_PTR.with(|cell| cell.set(std::ptr::null()));
     STATE_DEPTH.with(|cell| cell.set(0));
+    clear_ui_command_inflight_and_pending();
     log::info!(
         target: "oreo_ext",
         "native extensions shutdown: {} runtime(s) unloaded",
@@ -4738,6 +4881,9 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                                 namespace_id,
                                 _api: api,
                             });
+                            // A newly bound UI command session starts with no
+                            // tentative local cap usage from an earlier match.
+                            clear_ui_command_inflight_and_pending();
                         } else {
                             log::warn!(
                                 target: "oreo_ext",
@@ -4804,8 +4950,15 @@ pub fn frame_end(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
     {
         CURRENT_FRAME.store(frame, Ordering::Relaxed);
         // Drop any stale intents left by an aborted earlier dispatch; each
-        // FrameEnd owns exactly its own FIFO.
-        let _ = take_pending_ui_commands();
+        // FrameEnd owns exactly its own FIFO. The first tick of a match is
+        // also a production lifecycle reset for the local-only in-flight cap
+        // ledger: tick ordinals are monotonic within a match and restart at
+        // its beginning, so no earlier match's tentative grants can wedge it.
+        if frame <= 1 {
+            clear_ui_command_inflight_and_pending();
+        } else {
+            let _ = take_pending_ui_commands();
+        }
         dispatch_with_world(sim, rules, |state| {
             for (runtime_index, runtime) in state.runtimes.iter().enumerate() {
                 // The submit window is installed only around this runtime's
@@ -5526,6 +5679,7 @@ pub mod test_support;
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     // Round 60/61: the five pure Host-contract tests that used to live in this
     // module (four from Round 60, plus
     // `host_money_read_and_action_prevalidation_contract` from Round 61) now
@@ -12805,6 +12959,379 @@ fn script_categories_auto_host() {
         assert!(super::restore_scenario_state(&[0u8; 8]).is_err());
         // Empty restores remain the documented no-op shape.
         assert!(super::load_state_bytes(&[]).is_ok());
+    }
+
+    fn ui_command_test_world() -> Simulation {
+        let mut sim = Simulation::new();
+        sim.session
+            .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+        let americans = sim.interner.intern("Americans");
+        let british = sim.interner.intern("British");
+        sim.houses
+            .register(crate::sim::house_state::HouseState::new(
+                americans, 0, None, true, 10_000, 10,
+            ));
+        sim.houses
+            .register(crate::sim::house_state::HouseState::new(
+                british, 1, None, true, 5_000, 10,
+            ));
+        sim.session.set_current_house_for_test(Some(americans));
+        sim
+    }
+
+    fn ui_command_test_credits(sim: &Simulation, owner: crate::sim::intern::InternedId) -> i32 {
+        sim.houses
+            .get(&owner)
+            .expect("registered House")
+            .economy()
+            .credits()
+    }
+
+    fn ui_command_test_binding(token: u64, namespace_id: u64) -> BoundUiCommands {
+        BoundUiCommands {
+            runtime_index: 0,
+            token,
+            namespace_id,
+            _api: Box::new(OreoUiCommandApi {
+                abi_version: OREO_UI_COMMAND_API_VERSION,
+                struct_size: OREO_UI_COMMAND_API_STRUCT_SIZE,
+                capabilities: OREO_UI_COMMAND_CAP_GRANT_CREDITS,
+                ctx: token as usize as *mut c_void,
+                submit: Some(host_ui_command_submit),
+            }),
+        }
+    }
+
+    #[test]
+    fn ui_command_submit_guards_refuse_without_world_or_pending_changes() {
+        use super::*;
+        let _ = take_pending_ui_commands();
+        clear_ui_command_inflight_and_pending();
+        let mut sim = ui_command_test_world();
+        let americans = sim.interner.get("Americans").expect("interned Americans");
+        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+        let mut host = new_runtime_host_api();
+        let host_ptr: *mut OreoHostApi = &mut *host;
+        host.ctx = host_ptr.cast();
+        let ctx = host.ctx;
+        let token = host_ui_token(ctx);
+        assert_ne!(token, 0);
+        let binding = ui_command_test_binding(
+            token,
+            crate::sim::ext_commands::UI_GRANT_DEMO_NAMESPACE_ID,
+        );
+        let state_before = sim.ext_commands.clone();
+        let credits_before = ui_command_test_credits(&sim, americans);
+
+        // No FrameEnd window: even a matching ctx is Refused before validation.
+        assert_eq!(
+            host_ui_command_submit_inner(ctx, 1, 1, 100, 0),
+            ui_command_receipt(UI_COMMAND_STATUS_REFUSED, 0)
+        );
+        // Null receipt pointer is InvalidArgument at the C ABI boundary.
+        let mut null_out_receipt = OreoUiCommandReceipt {
+            sequence: 77,
+            status: 77,
+            detail: 77,
+            reserved: 77,
+        };
+        assert_eq!(
+            unsafe { host_ui_command_submit(ctx, 1, 1, 100, 0, std::ptr::null_mut()) },
+            UI_COMMAND_STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(null_out_receipt.sequence, 77, "null out is never written");
+
+        {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = UiCommandRuntimeGuard::enter(&binding, 10);
+            // Null or foreign runtime token: Refused.
+            assert_eq!(
+                host_ui_command_submit_inner(std::ptr::null_mut(), 1, 1, 100, 0),
+                ui_command_receipt(UI_COMMAND_STATUS_REFUSED, 0)
+            );
+            let foreign_ctx = (token as usize + 8) as *mut c_void;
+            assert_eq!(
+                host_ui_command_submit_inner(foreign_ctx, 1, 1, 100, 0),
+                ui_command_receipt(UI_COMMAND_STATUS_REFUSED, 0)
+            );
+            // Wrong schema: VersionMismatch.
+            assert_eq!(
+                host_ui_command_submit_inner(ctx, 1, 2, 100, 0),
+                ui_command_receipt(UI_COMMAND_STATUS_VERSION_MISMATCH, 0)
+            );
+            // Unknown/non-u16 action: Unsupported.
+            for action in [0u32, 2, 65_537] {
+                assert_eq!(
+                    host_ui_command_submit_inner(ctx, action, 1, 100, 0),
+                    ui_command_receipt(UI_COMMAND_STATUS_UNSUPPORTED, 0)
+                );
+            }
+            // Amount bounds/type and reserved flags: InvalidArgument.
+            for (arg0, flags) in [
+                (0u32, 0u32),
+                (501, 0),
+                (u32::MAX, 0),
+                (100, 1),
+                (u16::MAX as u32 + 1, 0),
+            ] {
+                assert_eq!(
+                    host_ui_command_submit_inner(ctx, 1, 1, arg0, flags),
+                    ui_command_receipt(UI_COMMAND_STATUS_INVALID_ARGUMENT, 0)
+                );
+            }
+            // Outer callback reports status and writes a typed zero receipt.
+            let mut receipt = OreoUiCommandReceipt {
+                sequence: 99,
+                status: 99,
+                detail: 99,
+                reserved: 99,
+            };
+            let status =
+                unsafe { host_ui_command_submit(ctx, 1, 1, 501, 0, &mut receipt) };
+            assert_eq!(status, UI_COMMAND_STATUS_INVALID_ARGUMENT);
+            assert_eq!(
+                receipt,
+                ui_command_receipt(UI_COMMAND_STATUS_INVALID_ARGUMENT, 0)
+            );
+            // Wrong namespace: the window's engine-derived namespace is not
+            // allowlisted, so even a matching token is Refused.
+            let foreign_namespace =
+                ui_command_test_binding(token, 0x8CCB_665A_EEE1_C212);
+            {
+                let _foreign_window =
+                    UiCommandRuntimeGuard::enter(&foreign_namespace, 10);
+                assert_eq!(
+                    host_ui_command_submit_inner(ctx, 1, 1, 100, 0),
+                    ui_command_receipt(UI_COMMAND_STATUS_REFUSED, 0)
+                );
+            }
+            // Nested guard restored the allowlisted demo window.
+            assert_eq!(
+                CURRENT_UI_COMMAND_WINDOW.with(Cell::get).namespace_id,
+                crate::sim::ext_commands::UI_GRANT_DEMO_NAMESPACE_ID
+            );
+            assert_eq!(CURRENT_UI_COMMAND_WINDOW.with(Cell::get).token, token);
+        }
+
+        // Window is restored to NONE, no intent was queued, no state changed.
+        assert_eq!(CURRENT_UI_COMMAND_WINDOW.with(Cell::get).token, 0);
+        assert!(PENDING_UI_COMMANDS.with(|pending| pending.borrow().is_empty()));
+        assert!(INFLIGHT_UI_GRANTS.with(|ledger| ledger.borrow().is_empty()));
+        assert_eq!(sim.ext_commands, state_before);
+        assert_eq!(ui_command_test_credits(&sim, americans), credits_before);
+    }
+
+    #[test]
+    fn ui_command_rapid_cap_clicks_use_inflight_ledger_and_return_limit() {
+        use super::*;
+        let _ = take_pending_ui_commands();
+        clear_ui_command_inflight_and_pending();
+        let mut sim = ui_command_test_world();
+        let americans = sim.interner.get("Americans").expect("interned Americans");
+        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+        let mut host = new_runtime_host_api();
+        let host_ptr: *mut OreoHostApi = &mut *host;
+        host.ctx = host_ptr.cast();
+        let ctx = host.ctx;
+        let token = host_ui_token(ctx);
+        let binding = ui_command_test_binding(
+            token,
+            crate::sim::ext_commands::UI_GRANT_DEMO_NAMESPACE_ID,
+        );
+
+        // FrameEnd 10: two 500-credit clicks fit the tentative owner cap; the
+        // third is refused at submit time with Limit, not accepted-then-failed.
+        let receipts = {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = UiCommandRuntimeGuard::enter(&binding, 10);
+            [
+                host_ui_command_submit_inner(ctx, 1, 1, 500, 0),
+                host_ui_command_submit_inner(ctx, 1, 1, 500, 0),
+                host_ui_command_submit_inner(ctx, 1, 1, 100, 0),
+            ]
+        };
+        assert_eq!(receipts[0], ui_command_receipt(UI_COMMAND_STATUS_OK, 1));
+        assert_eq!(receipts[1], ui_command_receipt(UI_COMMAND_STATUS_OK, 2));
+        assert_eq!(receipts[2], ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0));
+        assert_eq!(PENDING_UI_COMMANDS.with(|pending| pending.borrow().len()), 2);
+
+        // Post-FrameEnd drain admits both real 0x37 records into the OutList.
+        let pending = take_pending_ui_commands();
+        drain_ui_commands(&mut sim, pending);
+        assert_eq!(sim.pending_local_command_count(), 2);
+        assert_eq!(sim.ext_commands.granted_to(0), 0, "not dispatched yet");
+        assert_eq!(ui_command_inflight_granted_for(&sim, 0), 1_000);
+        assert_eq!(sim.ext_commands.next_issue(0), Some(3));
+
+        // FrameEnd 11, before those records execute: committed grants are still
+        // zero, but the local-only in-flight ledger closes the tentative gap
+        // for the owner, so another click gets Limit/seq0 immediately.
+        let receipt = {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = UiCommandRuntimeGuard::enter(&binding, 11);
+            host_ui_command_submit_inner(ctx, 1, 1, 1, 0)
+        };
+        assert_eq!(receipt, ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0));
+        assert!(PENDING_UI_COMMANDS.with(|pending| pending.borrow().is_empty()));
+        assert_eq!(sim.ext_commands.granted_to(0), 0);
+        assert_eq!(ui_command_inflight_granted_for(&sim, 0), 1_000);
+
+        // Execute both admitted records through the ordinary local transfer and
+        // deterministic dispatch. Credits commit exactly once and the handler
+        // retires both ledger entries.
+        sim.transfer_local_commands();
+        let mut effects = crate::sim::world::FrameEffects::default();
+        let (executed, _) = sim.apply_due_commands(&[], rules, 0, &mut effects);
+        assert_eq!(executed, 2);
+        assert_eq!(ui_command_test_credits(&sim, americans), 11_000);
+        assert_eq!(sim.ext_commands.granted_to(0), 1_000);
+        assert_eq!(ui_command_inflight_granted_for(&sim, 0), 0);
+
+        // Committed cap now refuses through the same ledger-aware precheck.
+        let receipt = {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = UiCommandRuntimeGuard::enter(&binding, 12);
+            host_ui_command_submit_inner(ctx, 1, 1, 1, 0)
+        };
+        assert_eq!(receipt, ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0));
+        assert!(PENDING_UI_COMMANDS.with(|pending| pending.borrow().is_empty()));
+
+        // Duplicate and dispatch-refusal resolutions also retire matching
+        // in-flight entries; no credit or cap changes.
+        note_ui_command_inflight(&sim, 0, 0, 1, 500);
+        assert_eq!(ui_command_inflight_granted_for(&sim, 0), 500);
+        let duplicate = UiCommandRecord::grant_credits(0, 0, 1, 500)
+            .encode()
+            .expect("valid duplicate record");
+        assert_eq!(
+            crate::sim::ext_commands::apply_synchronized_command(
+                &mut sim.ext_commands,
+                &mut sim.houses,
+                americans,
+                &duplicate,
+                13,
+            ),
+            Ok(())
+        );
+        assert_eq!(ui_command_inflight_granted_for(&sim, 0), 0);
+        note_ui_command_inflight(&sim, 0, 0, 20, 100);
+        let over_cap = UiCommandRecord::grant_credits(0, 0, 20, 100)
+            .encode()
+            .expect("valid over-cap record");
+        assert_eq!(
+            crate::sim::ext_commands::apply_synchronized_command(
+                &mut sim.ext_commands,
+                &mut sim.houses,
+                americans,
+                &over_cap,
+                14,
+            ),
+            Err(crate::sim::ext_commands::UiCommandRefusal::CapReached)
+        );
+        assert_eq!(ui_command_inflight_granted_for(&sim, 0), 0);
+        assert_eq!(ui_command_test_credits(&sim, americans), 11_000);
+        assert_eq!(sim.ext_commands.granted_to(0), 1_000);
+
+        // A network-late 0x37 record is consumed by DoList without reaching
+        // the handler; late_entry still retires its local in-flight entry so a
+        // skipped local record cannot wedge the tentative cap.
+        sim.session.set_binary_frame_for_test(5);
+        note_ui_command_inflight(&sim, 0, 0, 7, 100);
+        assert_eq!(ui_command_inflight_granted_for(&sim, 0), 100);
+        let late = UiCommandRecord::grant_credits(0, 4, 7, 100)
+            .encode()
+            .expect("valid late record");
+        let late_tick = sim.session.tick();
+        sim.queue_command(CommandEnvelope::synchronized(late, late_tick));
+        let mut late_effects = crate::sim::world::FrameEffects::default();
+        let (executed, _) = sim.apply_due_commands(&[], rules, 5, &mut late_effects);
+        assert_eq!(executed, 0, "network late record is skipped");
+        assert_eq!(ui_command_inflight_granted_for(&sim, 0), 0);
+        assert_eq!(ui_command_test_credits(&sim, americans), 11_000);
+
+        let _ = take_pending_ui_commands();
+        clear_ui_command_inflight_and_pending();
+    }
+
+    #[test]
+    fn ui_command_inflight_ledger_expires_and_resets_with_world_and_lifecycle() {
+        use super::*;
+        clear_ui_command_inflight_and_pending();
+        let mut sim_a = ui_command_test_world();
+        let sim_b = ui_command_test_world();
+        assert_ne!(
+            &sim_a as *const Simulation,
+            &sim_b as *const Simulation,
+            "two live worlds have distinct identities"
+        );
+
+        // Entries are scoped to the world that admitted them. Asking about
+        // another world on the same thread prunes them and never counts them.
+        note_ui_command_inflight(&sim_a, 0, 0, 1, 500);
+        assert_eq!(ui_command_inflight_granted_for(&sim_a, 0), 500);
+        assert_eq!(ui_command_inflight_granted_for(&sim_b, 0), 0);
+        assert_eq!(
+            ui_command_inflight_granted_for(&sim_a, 0),
+            0,
+            "sim_b's prune removed sim_a's entry"
+        );
+        assert!(INFLIGHT_UI_GRANTS.with(|ledger| ledger.borrow().is_empty()));
+
+        // Frame-stamp expiry: an entry is retained through the inclusive
+        // horizon and pruned once it is older, so an aborted/undispatched local
+        // record cannot wedge the tentative cap forever.
+        let base = sim_a.session().binary_frame();
+        note_ui_command_inflight(&sim_a, 0, 0, 2, 400);
+        sim_a.session.set_binary_frame_for_test(
+            base.wrapping_add(UI_COMMAND_INFLIGHT_MAX_AGE_FRAMES),
+        );
+        assert_eq!(ui_command_inflight_granted_for(&sim_a, 0), 400);
+        sim_a.session.set_binary_frame_for_test(
+            base.wrapping_add(UI_COMMAND_INFLIGHT_MAX_AGE_FRAMES + 1),
+        );
+        assert_eq!(ui_command_inflight_granted_for(&sim_a, 0), 0);
+        assert!(INFLIGHT_UI_GRANTS.with(|ledger| ledger.borrow().is_empty()));
+
+        // Production lifecycle reset (used by successful UI bind, shutdown,
+        // NativeState drop and the first tick of a match) clears ledger,
+        // pending intents and any scoped submit window on this thread.
+        note_ui_command_inflight(&sim_a, 0, 0, 3, 300);
+        PENDING_UI_COMMANDS.with(|pending| {
+            pending.borrow_mut().push(PendingUiCommand {
+                runtime_token: 7,
+                namespace_id: crate::sim::ext_commands::UI_GRANT_DEMO_NAMESPACE_ID,
+                source: 0,
+                owner: sim_a.interner.get("Americans").expect("Americans"),
+                sequence: 3,
+                amount: 300,
+                accepted_frame: 1,
+            });
+        });
+        CURRENT_UI_COMMAND_WINDOW.with(|window| {
+            window.set(UiCommandWindow {
+                token: 7,
+                namespace_id: crate::sim::ext_commands::UI_GRANT_DEMO_NAMESPACE_ID,
+                frame: 1,
+            });
+        });
+        assert_eq!(ui_command_inflight_granted_for(&sim_a, 0), 300);
+        clear_ui_command_inflight_and_pending();
+        assert_eq!(ui_command_inflight_granted_for(&sim_a, 0), 0);
+        assert!(INFLIGHT_UI_GRANTS.with(|ledger| ledger.borrow().is_empty()));
+        assert!(PENDING_UI_COMMANDS.with(|pending| pending.borrow().is_empty()));
+        assert_eq!(CURRENT_UI_COMMAND_WINDOW.with(Cell::get).token, 0);
+
+        // The first FrameEnd tick of a new match performs the same reset, so a
+        // stale entry from an aborted earlier match on this thread is dropped
+        // even if no new bind occurs.
+        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+        sim_a.session.set_binary_frame_for_test(10);
+        note_ui_command_inflight(&sim_a, 0, 0, 4, 250);
+        assert_eq!(ui_command_inflight_granted_for(&sim_a, 0), 250);
+        super::frame_end(&mut sim_a, rules, 1);
+        assert_eq!(ui_command_inflight_granted_for(&sim_a, 0), 0);
+        assert!(INFLIGHT_UI_GRANTS.with(|ledger| ledger.borrow().is_empty()));
+        clear_ui_command_inflight_and_pending();
     }
 
 }

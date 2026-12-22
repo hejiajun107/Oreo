@@ -2708,7 +2708,20 @@ impl DoListHost<QueuedCommand> for WorldCommandHost<'_, '_, '_> {
                 .is_some_and(|state| state.event_dispatch_eligible())
     }
 
-    fn late_entry(&mut self, _house: CommandDispatchHouse, _entry: &QueuedCommand) {}
+    fn late_entry(&mut self, _house: CommandDispatchHouse, entry: &QueuedCommand) {
+        // A network-late UI record is consumed without reaching the
+        // ext_commands handler. Retire its local in-flight ledger entry here
+        // so a skipped local record can never wedge the tentative cap precheck.
+        if let Some(record) = entry.record()
+            && record.opcode() == crate::sim::ext_commands::VERA_UI_COMMAND_OPCODE
+            && let Some(decoded) = crate::sim::ext_commands::UiCommandRecord::decode(record)
+        {
+            crate::sim::ext_native::retire_ui_command_inflight(
+                record.house_id(),
+                decoded.sequence,
+            );
+        }
+    }
 
     fn frame_info(
         &mut self,

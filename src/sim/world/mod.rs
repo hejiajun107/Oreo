@@ -1451,6 +1451,13 @@ pub struct Simulation {
     /// Loaded Wasm extension modules (`sim::ext_modules`), saved with their
     /// memory and globals and instantiated again by `restore_ext_modules`.
     pub(crate) ext_modules: crate::sim::ext_modules::ExtModules,
+    /// VERA-private D21 UI gameplay command state: per-source next-issue
+    /// cursor, sliding receipt window and committed grant totals. Saves with
+    /// the simulation; a fresh match starts empty. See `sim::ext_commands`.
+    /// Kept as the trailing serialized field so older saves decode it as an
+    /// absent trailing field (see `snapshot::migration::previous_layout`).
+    #[serde(default)]
+    pub(crate) ext_commands: crate::sim::ext_commands::ExtensionCommandState,
 }
 
 #[cfg(any(test, feature = "test-support"))]

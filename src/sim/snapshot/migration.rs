@@ -192,6 +192,11 @@ const ARES_TEMPORAL_EFFECT_VISIBILITY: u32 = 0x8F60_FEF4;
 // runtime starts with its initial component state.
 // Added SuperWeaponInstance.generation (script superweapon identity).
 const EXT_NATIVE_STATE: u32 = 0xA070_B1DF;
+// D21 Gate 1 adds the VERA-private UI gameplay command state
+// (`Simulation::ext_commands`: per-source next-issue cursor, receipt window
+// and committed GrantCredits totals). Older worlds hold none: every source
+// starts at sequence one with no receipts and no committed grants.
+const EXT_UI_COMMANDS_STATE: u32 = 0xA050_6ED1;
 // The audited writer immediately before SuperWeapon generation.
 const PRE_SUPERWEAPON_GENERATION: u32 = 0x990D_9F3C;
 
@@ -233,7 +238,7 @@ pub fn supports(header: &GameSnapshotHeader) -> bool {
         && previous_layout(header.layout).is_some()
         && header.compatibility().matches_build()
         && SNAPSHOT_ENVELOPE_VERSION == MIGRATION_ENVELOPE_VERSION
-    && snapshot_layout() == EXT_NATIVE_STATE
+    && snapshot_layout() == EXT_UI_COMMANDS_STATE
 }
 
 pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout> {
@@ -331,9 +336,10 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
         ("AttachEffects", &["temporal_animations_hidden"]);
     const EXT_NATIVE_STATE_FIELD: (&str, &[&str]) = ("GameSnapshot", &["ext_native_state"]);
     const GENERATION_FIELD: (&str, &[&str]) = ("SuperWeaponInstance", &["generation"]);
+    const EXT_COMMANDS_FIELD: (&str, &[&str]) = ("Simulation", &["ext_commands"]);
     macro_rules! absent_superweapon_strikes {
         ($($field:expr),* $(,)?) => {
-            &[$($field,)* DOMINATOR_MORE, NUKE_OWNER, BOLT_WEAPON, TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD]
+            &[$($field,)* DOMINATOR_MORE, NUKE_OWNER, BOLT_WEAPON, TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD]
         };
     }
     macro_rules! absent {
@@ -1166,10 +1172,11 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
         PHOBOS_AIRSTRIKE_MARKER => absent![],
         BEFORE_ARES_WEAPON_MANAGERS => absent_superweapon_strikes![TEMPORAL_GUNNER, PARASITE_SLOT],
         ARES_WEAPON_MANAGERS => absent_superweapon_strikes![],
-        SUPERWEAPON_STRIKES => &[TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD],
-        INFANTRY_DEATH_ANIMS => &[TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD],
-        ARES_TEMPORAL_EFFECT_VISIBILITY => &[EXT_NATIVE_STATE_FIELD, GENERATION_FIELD],
-        PRE_SUPERWEAPON_GENERATION => &[GENERATION_FIELD],
+        EXT_NATIVE_STATE => &[EXT_COMMANDS_FIELD],
+        SUPERWEAPON_STRIKES => &[TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD],
+        INFANTRY_DEATH_ANIMS => &[TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD],
+        ARES_TEMPORAL_EFFECT_VISIBILITY => &[EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD],
+        PRE_SUPERWEAPON_GENERATION => &[GENERATION_FIELD, EXT_COMMANDS_FIELD],
         _ => return None,
     };
     Some(save_codec::PreviousLayout {
@@ -1185,6 +1192,7 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
             | ARES_WEAPON_MANAGERS
             | SUPERWEAPON_STRIKES
             | INFANTRY_DEATH_ANIMS
+            | EXT_NATIVE_STATE
             | PRE_SUPERWEAPON_GENERATION => &[],
             _ => &[(
                 "GameEntity",
@@ -1219,6 +1227,7 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
             | ARES_WEAPON_MANAGERS
             | SUPERWEAPON_STRIKES
             | INFANTRY_DEATH_ANIMS
+            | EXT_NATIVE_STATE
             | PRE_SUPERWEAPON_GENERATION => &[],
             _ => &[("WeaponSlot", "BunkerAir")],
         },
@@ -1248,7 +1257,7 @@ pub fn migrate(bytes: &mut Vec<u8>) -> Result<(), MigrationError> {
     // from its own bytes, so drop that state before this decode can add to it.
     crate::sim::game_entity::clear_legacy_bomb_decode();
     let target = snapshot_layout();
-    if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION || target != EXT_NATIVE_STATE {
+    if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION || target != EXT_UI_COMMANDS_STATE {
         return Err(MigrationError::UnsupportedTarget(target));
     }
 
@@ -1465,7 +1474,76 @@ mod tests {
 
     #[test]
     fn the_current_writer_layout_is_the_audited_migration_target() {
-        assert_eq!(snapshot_layout(), EXT_NATIVE_STATE);
+        assert_eq!(snapshot_layout(), EXT_UI_COMMANDS_STATE);
+        assert_ne!(snapshot_layout(), EXT_NATIVE_STATE);
+    }
+
+    #[test]
+    fn the_previous_native_extension_writer_migrates_its_missing_ui_command_state() {
+        // Write the empty current world as the previous (native-extension-state)
+        // writer would, without the trailing ext_commands field.
+        let current = GameSnapshot::save_validated(&Simulation::new(), 0, 0, "ui commands", 0);
+        let mut snapshot: GameSnapshot = save_codec::deserialize(&current).unwrap();
+        snapshot.layout = EXT_NATIVE_STATE;
+        let previous = previous_layout(EXT_NATIVE_STATE).unwrap();
+        assert_eq!(
+            previous.absent_fields,
+            &[("Simulation", &["ext_commands"][..])]
+        );
+        assert!(previous.removed_fields.is_empty());
+        assert!(previous.absent_variants.is_empty());
+        let mut bytes = save_codec::serialize_previous(&snapshot, &previous).unwrap();
+        let mut missing = Vec::new();
+        let (old, rest) =
+            save_codec::deserialize_previous::<GameSnapshot>(&bytes, previous, &mut missing)
+                .unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(
+            old.sim.ext_commands,
+            crate::sim::ext_commands::ExtensionCommandState::default()
+        );
+        assert_eq!(missing.len(), 1, "only ext_commands is absent");
+        let (insert_at, width) = missing[0];
+        assert_eq!(width, 24, "empty state writes three zero-length maps");
+        assert!(insert_at < bytes.len(), "ext_commands precedes envelope fields");
+        let old_preamble = save_codec::serialize(&GameSnapshotPreamble {
+            product_magic: SNAPSHOT_PRODUCT_MAGIC,
+            envelope_version: SNAPSHOT_ENVELOPE_VERSION,
+            layout: EXT_NATIVE_STATE,
+        })
+        .unwrap();
+        bytes[..old_preamble.len()].copy_from_slice(&old_preamble);
+        assert!(supports(&GameSnapshot::read_metadata(&bytes).unwrap()));
+        // The empty synthetic world has no player resources for `migrate` to
+        // publish, but the old writer is recognized as a supported source
+        // (not UnsupportedSource/UnsupportedTarget) and the bytes stay intact.
+        let before = bytes.clone();
+        assert!(matches!(
+            migrate(&mut bytes),
+            Err(MigrationError::HeaderOrState(
+                SnapshotError::MissingScenarioResources
+            ))
+        ));
+        assert_eq!(bytes, before);
+        // The migrated wire form is the previous bytes with 24 zero bytes at
+        // the absent field's recorded offset, and decodes as the new layout.
+        let mut converted = Vec::with_capacity(before.len() + 24);
+        converted.extend_from_slice(&before[..insert_at]);
+        converted.extend_from_slice(&[0u8; 24]);
+        converted.extend_from_slice(&before[insert_at..]);
+        let target_preamble = save_codec::serialize(&GameSnapshotPreamble {
+            product_magic: SNAPSHOT_PRODUCT_MAGIC,
+            envelope_version: SNAPSHOT_ENVELOPE_VERSION,
+            layout: snapshot_layout(),
+        })
+        .unwrap();
+        converted[..target_preamble.len()].copy_from_slice(&target_preamble);
+        let migrated: GameSnapshot = save_codec::deserialize(&converted).unwrap();
+        assert_eq!(
+            migrated.sim.ext_commands,
+            crate::sim::ext_commands::ExtensionCommandState::default()
+        );
+        assert_eq!(migrated.sim.ext_commands.next_issue(0), Some(1));
     }
 
     #[test]
@@ -1576,6 +1654,7 @@ mod tests {
                 ("AttachEffects", &["temporal_animations_hidden"][..]),
                 ("GameSnapshot", &["ext_native_state"][..]),
                 ("SuperWeaponInstance", &["generation"][..]),
+                ("Simulation", &["ext_commands"][..]),
             ]
         );
         assert!(previous.removed_fields.is_empty());
@@ -1610,6 +1689,7 @@ mod tests {
                 ("AttachEffects", &["temporal_animations_hidden"][..]),
                 ("GameSnapshot", &["ext_native_state"][..]),
                 ("SuperWeaponInstance", &["generation"][..]),
+                ("Simulation", &["ext_commands"][..]),
                 ]
             );
             assert!(previous.removed_fields.is_empty());
@@ -1649,7 +1729,7 @@ mod tests {
             let mut updated = original.to_vec();
             migrate(&mut updated).unwrap();
             let migrated = GameSnapshot::read_preamble(&updated).unwrap();
-            assert_eq!(migrated.layout, EXT_NATIVE_STATE);
+            assert_eq!(migrated.layout, EXT_UI_COMMANDS_STATE);
             GameSnapshot::load_with_resources(&updated).unwrap();
         });
     }
@@ -1734,6 +1814,7 @@ mod tests {
                 "AttachEffects",
                 "GameSnapshot",
                 "SuperWeaponInstance",
+                "Simulation",
             ]
         );
         // A Building stamps all six facts; nesting them one struct deeper
@@ -1766,7 +1847,7 @@ mod tests {
         let error = migrate(&mut bytes).unwrap_err();
         assert_eq!(bytes, original);
         if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION
-        || snapshot_layout() != EXT_NATIVE_STATE
+        || snapshot_layout() != EXT_UI_COMMANDS_STATE
         {
             assert!(matches!(error, MigrationError::UnsupportedTarget(_)));
             return;

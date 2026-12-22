@@ -9,6 +9,7 @@ use thiserror::Error;
 use crate::sim::intern::InternedId;
 use crate::sim::production::ProductionCategory;
 use crate::util::read_helpers::array_at;
+use crate::sim::ext_commands::{VERA_UI_COMMAND_OPCODE, VERA_UI_COMMAND_PAYLOAD_LEN};
 
 /// Fixed byte width of one synchronized command record.
 pub const COMMAND_RECORD_LEN: usize = 0x6f;
@@ -652,6 +653,9 @@ pub(crate) fn event_body_len(opcode: u8) -> Option<u8> {
         VERA_CYCLE_PRODUCER_OPCODE => Some(VERA_CYCLE_PRODUCER_PAYLOAD_LEN),
         TARGET_HOUSE_OPCODE => Some(TARGET_HOUSE_PAYLOAD_LEN),
         VERA_MODULE_MESSAGE_OPCODE => Some(VERA_MODULE_MESSAGE_PAYLOAD_LEN),
+        // VERA 0x37: D21 UI gameplay command (fixed 24-byte body inside the
+        // 104-byte payload). It is not a TargetHouseRecord economic envelope.
+        VERA_UI_COMMAND_OPCODE => Some(VERA_UI_COMMAND_PAYLOAD_LEN),
         // Ares 3.0 1006A130: TrenchRedirectClick (0x60) carries 10 bytes. Only
         // a game Ares plays in raises one (`context_order`'s trench Enter).
         ARES_TRENCH_REDIRECT_OPCODE => Some(ARES_TRENCH_REDIRECT_PAYLOAD_LEN),

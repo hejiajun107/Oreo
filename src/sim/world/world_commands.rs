@@ -649,6 +649,25 @@ impl Simulation {
                 ))
             }
             Command::SynchronizedRecord { record } => {
+                if record.opcode() == crate::sim::ext_commands::VERA_UI_COMMAND_OPCODE {
+                    // D21 Gate 1: engine-owned built-in UI gameplay command.
+                    // Issuer is only the registered House of the authenticated
+                    // record header; the body names no target House. This arm
+                    // is after the lockstep/custom-grant subject gate above.
+                    let Some(owner) =
+                        command_sender_owner(&self.session, &self.houses, record.house_id())
+                    else {
+                        return Err(CommandRefusal::Other);
+                    };
+                    return crate::sim::ext_commands::apply_synchronized_command(
+                        &mut self.ext_commands,
+                        &mut self.houses,
+                        owner,
+                        record,
+                        self.session.binary_frame(),
+                    )
+                    .map_err(|_| CommandRefusal::Other);
+                }
                 if let Some((owner, command)) = superweapon_command_from_record(
                     self.playfield_bounds(),
                     self.playfield_size_height(),

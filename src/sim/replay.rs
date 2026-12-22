@@ -823,8 +823,10 @@ struct ReplayEnding {
     terminal_score_snapshot: Option<crate::sim::score::TerminalScoreSnapshot>,
 }
 
-pub const REPLAY_VERSION: u32 = 6;
-const REPLAY_STARTUP_VERSION: u32 = 6;
+// Version 7 adds the VERA-private 0x37 UI gameplay command record
+// (`sim::ext_commands`); older builds refuse it and this build refuses 6.
+pub const REPLAY_VERSION: u32 = 7;
+const REPLAY_STARTUP_VERSION: u32 = 7;
 
 mod blueprint;
 use crate::sim::anim_class::effect_anims_presented;
@@ -2185,11 +2187,11 @@ mod tests {
     fn obsolete_diagnostic_replay_versions_are_rejected_before_startup_decode() {
         let old_log = br#"{"header":{"version":5},"startup":{"version":4},"ticks":[]}"#;
         let error = ReplayLog::decode_json(old_log).unwrap_err().to_string();
-        assert!(error.contains("incompatible diagnostic replay version 5; expected 6"));
+        assert!(error.contains("incompatible diagnostic replay version 5; expected 7"));
 
-        let old_startup = br#"{"header":{"version":6},"startup":{"version":5},"ticks":[]}"#;
+        let old_startup = br#"{"header":{"version":7},"startup":{"version":5},"ticks":[]}"#;
         let error = ReplayLog::decode_json(old_startup).unwrap_err().to_string();
-        assert!(error.contains("incompatible replay startup version 5; expected 6"));
+        assert!(error.contains("incompatible replay startup version 5; expected 7"));
     }
 
     #[test]

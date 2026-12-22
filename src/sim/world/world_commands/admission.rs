@@ -691,6 +691,13 @@ fn resolve_native_command_subject(
         | crate::sim::command::VERA_PAID_SUPER_OPCODE
         | crate::sim::command::VERA_CYCLE_PRODUCER_OPCODE
         | SpecialPlaceRecord::OPCODE => CommandSubject::Primary(FullControl),
+        // VERA 0x37: D21 UI gameplay command. It credits only the House that
+        // owns the authenticated header source, so it is a primary-House
+        // subject: ordinary lockstep accepts its admitted source, and custom
+        // control grants must permit PrimaryHouse for that source.
+        crate::sim::ext_commands::VERA_UI_COMMAND_OPCODE => {
+            CommandSubject::Primary(PrimaryHouse)
+        }
         // Only decoded receivers above may execute synchronized records.
         _ => CommandSubject::Refused,
     }

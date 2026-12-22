@@ -1936,6 +1936,15 @@ pub fn decode_native_command_record(
         return envelope(Command::LiveGameSpeed { speed });
     }
 
+    // VERA 0x37: D21 UI gameplay command. Keep the raw synchronized carrier so
+    // the existing SynchronizedRecord dispatch arm owns the engine built-in
+    // handler; reject non-canonical or non-whitelisted bytes here, before any
+    // queue consumes them as executable work.
+    if record.opcode() == crate::sim::ext_commands::VERA_UI_COMMAND_OPCODE {
+        crate::sim::ext_commands::UiCommandRecord::decode(record)?;
+        return raw();
+    }
+
     // Native opcodes 0x01/0x02 (EventClass::Execute branches 0x004C6CF0 /
     // 0x004C6D4D) drive the Building+660 latch via GoOnline 0x00452260 /
     // GoOffline 0x00452360; the direction is the opcode, the target the

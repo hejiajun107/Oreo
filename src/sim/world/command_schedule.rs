@@ -58,6 +58,7 @@ use crate::sim::world::jumpjet_cruise::airborne_jumpjet_bound_for;
 use crate::sim::world::network_commands::network_timing_host_house;
 use crate::sim::world::object_entry::mover_can_enter;
 use crate::sim::world::world_commands::command_actor_outside_scope;
+use crate::sim::world::world_commands::command_sender;
 use crate::sim::world::world_commands::decode_native_command_record;
 use crate::sim::world::world_commands::encode_archive_record;
 use crate::sim::world::world_commands::encode_options_record;
@@ -412,6 +413,51 @@ impl Simulation {
             &self.local_commands,
             &self.dispatch_reserved_slots,
         )
+    }
+
+    /// D21 Gate 2: read-only preflight for one optional UI gameplay command.
+    ///
+    /// Returns the engine-resolved local issuer `(source, owner, available)`
+    /// or `None` when the world is replaying, watched, input-locked, has no
+    /// local command House/source, or that source disagrees with the actual
+    /// local OutList admission owner. `available` mirrors
+    /// `local_command_slots_for(..., include_control_reserve = false)` and
+    /// subtracts the UI intents already tentatively accepted for this source,
+    /// so the callback can answer `Limit` instead of over-accepting. It is a
+    /// snapshot only: no queue, cursor or world state is mutated here because
+    /// the FrameEnd callback runs under the read-only WorldGuard.
+    pub(crate) fn preflight_ui_command_submission(
+        &self,
+        pending_ui_by_source: &[(i8, usize)],
+    ) -> Option<(i8, InternedId, usize)> {
+        if self.replaying_recorded_commands
+            || self.session.watcher()
+            || self.session.input_locked()
+        {
+            return None;
+        }
+        let owner = control_projection(&self.session, &self.houses).local_command_house()?;
+        let source = command_sender(&self.session, &self.houses, owner)?;
+        if self.houses.get(&owner).is_none() {
+            return None;
+        }
+        let local_source = local_command_source(&self.session, &self.houses, &self.local_commands)?;
+        if local_source != source {
+            return None;
+        }
+        let base_slots = local_command_slots_for(
+            &self.pending_commands,
+            &self.local_commands,
+            &self.dispatch_reserved_slots,
+            local_source,
+            false,
+        );
+        let pending = pending_ui_by_source
+            .iter()
+            .filter(|entry| entry.0 == source)
+            .map(|entry| entry.1)
+            .sum::<usize>();
+        Some((source, owner, base_slots.saturating_sub(pending)))
     }
 }
 

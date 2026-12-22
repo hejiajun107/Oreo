@@ -64,6 +64,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::cell::Cell;
+use crate::sim::command::CommandEnvelope;
+use crate::sim::ext_commands::{
+    UI_ACTION_GRANT_CREDITS, UI_COMMAND_SCHEMA_VERSION, UiCommandRecord, action_spec,
+};
 use crate::sim::world::Simulation;
 use crate::rules::ruleset::RuleSet;
 
@@ -114,6 +118,12 @@ type AcceptsSubjectFn = unsafe extern "C" fn(u32, u64) -> i32;
 /// Absent in older NativeAOT packs and old CoreCLR bridges; such runtimes keep
 /// the heuristic fallback and are never rejected for lacking the symbol.
 type ScenarioEpochFn = unsafe extern "C" fn(u64) -> i32;
+/// Optional additive D21 Gate 2 export implemented by the pack:
+/// `oreo_ext_bind_ui_commands(const OreoUiCommandApi*) -> i32`. The engine
+/// resolves it after a successful `oreo_ext_initialize`; zero means the pack
+/// accepted the engine-owned table. A missing export (legacy pack) or a
+/// nonzero return leaves every hook and the frozen 144-byte Host API intact.
+type BindUiCommandsFn = unsafe extern "C" fn(*const OreoUiCommandApi) -> i32;
 
 
 struct DynamicLibrary {
@@ -213,6 +223,9 @@ struct LoadedRuntime {
     /// Optional `oreo_ext_on_scenario_epoch` export (Round 62). `None` for
     /// legacy packs/bridges: they keep the observed-heuristic fallback.
     scenario_epoch: Option<ScenarioEpochFn>,
+    /// Optional D21 Gate 2 `oreo_ext_bind_ui_commands` export. `None` for
+    /// legacy packs/bridges, which simply never receive a UI command table.
+    bind_ui_commands: Option<BindUiCommandsFn>,
     runtime_id: String,
     components: Vec<(String, String, u32)>,
     /// `OreoRuntimeDescriptor.capabilities`: bit `hook_id` (1..=23) set when
@@ -332,6 +345,11 @@ impl LoadedRuntime {
             .symbol("oreo_ext_on_scenario_epoch")
             .ok()
             .map(|ptr| std::mem::transmute::<*mut c_void, ScenarioEpochFn>(ptr));
+        // D21 Gate 2: optional engine -> pack UI gameplay command binding.
+        let bind_ui_commands = lib
+            .symbol("oreo_ext_bind_ui_commands")
+            .ok()
+            .map(|ptr| std::mem::transmute::<*mut c_void, BindUiCommandsFn>(ptr));
         let last_error = lib
             .symbol("oreo_ext_last_error")
             .ok()
@@ -376,6 +394,7 @@ impl LoadedRuntime {
             shutdown,
             accepts_subject,
             scenario_epoch,
+            bind_ui_commands,
             runtime_id,
             components,
             capabilities: d.capabilities,
@@ -461,6 +480,16 @@ impl Drop for LoadedRuntime {
     }
 }
 
+/// One runtime that accepted the optional D21 UI command table. The API table
+/// is boxed so its address is stable for the runtime lifetime; `runtime_index`
+/// ties it to the matching entry in `NativeState::runtimes`.
+struct BoundUiCommands {
+    runtime_index: usize,
+    token: u64,
+    namespace_id: u64,
+    _api: Box<OreoUiCommandApi>,
+}
+
 /// Loaded runtimes in load order. D11: every hook dispatch iterates this list
 /// in order against the same payload/result buffer. For 1C notification hooks
 /// all runtimes' deferred writes enter this invocation's single safe frame and
@@ -474,6 +503,10 @@ struct NativeState {
     /// the runtime's lifetime. Existing callbacks ignore `ctx`.
     _hosts: Vec<Box<OreoHostApi>>,
     runtimes: Vec<LoadedRuntime>,
+    /// D21 Gate 2: optional per-runtime UI command tables, only for packs that
+    /// exported `oreo_ext_bind_ui_commands` and returned zero. Declared after
+    /// `runtimes` so the engine-owned tables outlive pack shutdown callbacks.
+    ui_commands: Vec<BoundUiCommands>,
 }
 
 unsafe impl Send for NativeState {}
@@ -1831,6 +1864,418 @@ unsafe extern "C" fn host_ui_screen_info(ctx: *mut c_void, out: *mut OreoUiScree
             0
         }
         Err(status) => status,
+    }
+}
+
+// ============================================================================
+// D21 Gate 2: additive, optional UI gameplay command binding and submission.
+//
+// This is a separate ABI from the frozen 144-byte `OreoHostApi`: the engine
+// offers a 32-byte `OreoUiCommandApi` only to packs exporting
+// `oreo_ext_bind_ui_commands(const OreoUiCommandApi*) -> i32`. The callback
+// runs inside FrameEnd under the read-only `WorldGuard`, so it never mutates
+// the simulation. Accepted intents are a bounded thread-local queue and are
+// admitted to the ordinary local command OutList only after
+// `dispatch_with_world` returns and `&mut Simulation` is available again.
+// ============================================================================
+
+/// Major 1, minor 0; exact match for v1.
+const OREO_UI_COMMAND_API_VERSION: u32 = 0x0001_0000;
+/// `sizeof(OreoUiCommandApi)` on the supported 64-bit targets.
+const OREO_UI_COMMAND_API_STRUCT_SIZE: u32 = 32;
+/// Bit 0: `GrantCredits` submission is available through this table.
+const OREO_UI_COMMAND_CAP_GRANT_CREDITS: u64 = 1 << 0;
+
+/// Receipt/status values are the existing `OreoStatus` integers.
+const UI_COMMAND_STATUS_OK: i32 = 0;
+const UI_COMMAND_STATUS_INVALID_ARGUMENT: i32 = 1;
+const UI_COMMAND_STATUS_REFUSED: i32 = 4;
+const UI_COMMAND_STATUS_UNSUPPORTED: i32 = 5;
+const UI_COMMAND_STATUS_LIMIT: i32 = 6;
+const UI_COMMAND_STATUS_VERSION_MISMATCH: i32 = 7;
+
+/// Maximum accepted UI intents per FrameEnd (all runtimes/sources combined).
+/// The queue is drained immediately after the FrameEnd dispatch returns.
+const UI_COMMAND_PENDING_MAX: usize = 16;
+
+/// C ABI mirror of `OreoUiCommandReceipt` (16 bytes). `status` is an
+/// `OreoStatus`; `detail` is reserved as zero in v1; `reserved` must be zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code, reason = "C ABI table fields are written by the engine and read by managed packs")]
+pub(crate) struct OreoUiCommandReceipt {
+    pub(crate) sequence: u32,
+    pub(crate) status: i32,
+    pub(crate) detail: i32,
+    pub(crate) reserved: u32,
+}
+
+/// Pack-callable submit callback stored in `OreoUiCommandApi.submit`.
+pub(crate) type UiCommandSubmitFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    action_id: u32,
+    schema_version: u32,
+    arg0: u32,
+    flags: u32,
+    out: *mut OreoUiCommandReceipt,
+) -> i32;
+
+/// C ABI mirror of `OreoUiCommandApi` (32 bytes, natural x64 alignment).
+/// This table is engine-owned and valid for the bound runtime's lifetime.
+#[repr(C)]
+#[allow(dead_code, reason = "C ABI table fields are populated by the engine and read by managed packs")]
+pub(crate) struct OreoUiCommandApi {
+    pub(crate) abi_version: u32,
+    pub(crate) struct_size: u32,
+    pub(crate) capabilities: u64,
+    pub(crate) ctx: *mut c_void,
+    pub(crate) submit: Option<UiCommandSubmitFn>,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<OreoUiCommandReceipt>() == 16);
+    assert!(core::mem::offset_of!(OreoUiCommandReceipt, sequence) == 0);
+    assert!(core::mem::offset_of!(OreoUiCommandReceipt, status) == 4);
+    assert!(core::mem::offset_of!(OreoUiCommandReceipt, detail) == 8);
+    assert!(core::mem::offset_of!(OreoUiCommandReceipt, reserved) == 12);
+    assert!(core::mem::size_of::<OreoUiCommandApi>() == 32);
+    assert!(core::mem::offset_of!(OreoUiCommandApi, abi_version) == 0);
+    assert!(core::mem::offset_of!(OreoUiCommandApi, struct_size) == 4);
+    assert!(core::mem::offset_of!(OreoUiCommandApi, capabilities) == 8);
+    assert!(core::mem::offset_of!(OreoUiCommandApi, ctx) == 16);
+    assert!(core::mem::offset_of!(OreoUiCommandApi, submit) == 24);
+};
+
+/// Thread-local authority for the one runtime whose FrameEnd callback is
+/// currently executing. All zero means "no UI submit window". `ctx` supplied
+/// by the pack must equal `token`; the namespace and frame come only from this
+/// engine-installed value, never from the pack.
+#[derive(Clone, Copy)]
+struct UiCommandWindow {
+    token: u64,
+    namespace_id: u64,
+    frame: i64,
+}
+
+impl UiCommandWindow {
+    const NONE: Self = Self {
+        token: 0,
+        namespace_id: 0,
+        frame: 0,
+    };
+}
+
+/// One accepted, not-yet-issued intent. `namespace_id`, `source`, `owner` and
+/// `sequence` were resolved read-only by the engine during FrameEnd.
+#[derive(Clone)]
+struct PendingUiCommand {
+    runtime_token: u64,
+    namespace_id: u64,
+    source: i8,
+    owner: crate::sim::intern::InternedId,
+    sequence: u32,
+    amount: u16,
+    accepted_frame: i64,
+}
+
+thread_local! {
+    static CURRENT_UI_COMMAND_WINDOW: Cell<UiCommandWindow> = const { Cell::new(UiCommandWindow::NONE) };
+    /// Bounded per-FrameEnd FIFO, only touched on the simulation/hook thread.
+    static PENDING_UI_COMMANDS: std::cell::RefCell<Vec<PendingUiCommand>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Scoped "this runtime may submit" window. Only installed around the
+/// `runtime.dispatch_call(&mut call)` of an actually bound runtime inside
+/// `frame_end`; Drop restores the previous window even while unwinding.
+struct UiCommandRuntimeGuard {
+    previous: UiCommandWindow,
+}
+
+impl UiCommandRuntimeGuard {
+    fn enter(binding: &BoundUiCommands, frame: i64) -> Self {
+        let next = UiCommandWindow {
+            token: binding.token,
+            namespace_id: binding.namespace_id,
+            frame,
+        };
+        let previous = CURRENT_UI_COMMAND_WINDOW.with(|window| window.replace(next));
+        Self { previous }
+    }
+}
+
+impl Drop for UiCommandRuntimeGuard {
+    fn drop(&mut self) {
+        CURRENT_UI_COMMAND_WINDOW.with(|window| window.set(self.previous));
+    }
+}
+
+fn take_pending_ui_commands() -> Vec<PendingUiCommand> {
+    PENDING_UI_COMMANDS.with(|pending| std::mem::take(&mut *pending.borrow_mut()))
+}
+
+fn ui_command_receipt(status: i32, sequence: u32) -> OreoUiCommandReceipt {
+    OreoUiCommandReceipt {
+        sequence,
+        status,
+        detail: 0,
+        reserved: 0,
+    }
+}
+
+/// Read-only validation and tentative reservation for one pack submission.
+///
+/// Receipt sequence is reserved from the serialized next-issue cursor plus
+/// already-pending intents for the same source. The cursor itself is not
+/// advanced here: `drain_ui_commands` commits `note_issued` only after the
+/// real local OutList admission succeeds. Capacity is a best-effort precheck
+/// because a FrameEnd callback cannot reserve an OutList slot without `&mut`;
+/// other safe-point Host commands can still fill the same-source budget before
+/// the post-dispatch drain. That residual race, and dispatch-time cap/overflow
+/// refusals from remote or earlier queued records, is why `Ok` means
+/// "tentatively accepted for next-frame admission", never "executed".
+fn host_ui_command_submit_inner(
+    ctx: *mut c_void,
+    action_id: u32,
+    schema_version: u32,
+    arg0: u32,
+    flags: u32,
+) -> OreoUiCommandReceipt {
+    let window = CURRENT_UI_COMMAND_WINDOW.with(Cell::get);
+    // Authority first: outside the exact FrameEnd runtime window, or with a
+    // null/foreign runtime token, nothing is validated into the world.
+    if window.token == 0 || ctx.is_null() || host_ui_token(ctx) != window.token {
+        return ui_command_receipt(UI_COMMAND_STATUS_REFUSED, 0);
+    }
+    if schema_version != u32::from(UI_COMMAND_SCHEMA_VERSION) {
+        return ui_command_receipt(UI_COMMAND_STATUS_VERSION_MISMATCH, 0);
+    }
+    let spec = u16::try_from(action_id).ok().and_then(action_spec);
+    let Some(spec) = spec else {
+        return ui_command_receipt(UI_COMMAND_STATUS_UNSUPPORTED, 0);
+    };
+    // The API has only one whitelisted action in v1; retain the explicit
+    // binding check so a future table row cannot silently use wrong semantics.
+    if spec.id != UI_ACTION_GRANT_CREDITS || spec.schema != UI_COMMAND_SCHEMA_VERSION {
+        return ui_command_receipt(UI_COMMAND_STATUS_UNSUPPORTED, 0);
+    }
+    let Ok(amount) = u16::try_from(arg0) else {
+        return ui_command_receipt(UI_COMMAND_STATUS_INVALID_ARGUMENT, 0);
+    };
+    if u32::from(amount) < spec.min_amount || u32::from(amount) > spec.max_amount {
+        return ui_command_receipt(UI_COMMAND_STATUS_INVALID_ARGUMENT, 0);
+    }
+    if flags != 0 {
+        return ui_command_receipt(UI_COMMAND_STATUS_INVALID_ARGUMENT, 0);
+    }
+    // Namespace identity is the engine-derived binding of this exact runtime;
+    // the pack cannot supply or override it. An unlisted namespace is refused
+    // before any world read or pending allocation.
+    if !spec.allowed_namespaces.contains(&window.namespace_id) {
+        return ui_command_receipt(UI_COMMAND_STATUS_REFUSED, 0);
+    }
+    let world_pointer = CURRENT_WORLD.with(Cell::get);
+    if world_pointer.is_null() || !host_world_access_permitted() {
+        return ui_command_receipt(UI_COMMAND_STATUS_REFUSED, 0);
+    }
+    // SAFETY: the engine installed `CURRENT_WORLD` under `WorldGuard` for this
+    // synchronous FrameEnd callback and only exposes it read-only here. No
+    // `&mut Simulation` is formed while the guard is alive.
+    let world = unsafe { &*world_pointer };
+    let pending = PENDING_UI_COMMANDS.with(|pending| pending.borrow().clone());
+    let mut pending_counts: Vec<(i8, usize)> = Vec::new();
+    for intent in &pending {
+        if let Some(entry) = pending_counts
+            .iter_mut()
+            .find(|entry| entry.0 == intent.source)
+        {
+            entry.1 += 1;
+        } else {
+            pending_counts.push((intent.source, 1));
+        }
+    }
+    // Reject replay/watcher/input-locked sessions, a missing local issuer, a
+    // non-local House mapping, or a source that disagrees with the OutList
+    // budget owner. `available` already subtracts pending UI intents here.
+    let Some((source, owner, available)) =
+        world.preflight_ui_command_submission(&pending_counts)
+    else {
+        return ui_command_receipt(UI_COMMAND_STATUS_REFUSED, 0);
+    };
+    // Bound the whole per-FrameEnd pending store before looking at the cap or
+    // reserving a sequence. No state was mutated on any refusal path.
+    if pending.len() >= UI_COMMAND_PENDING_MAX {
+        return ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    }
+    if available == 0 {
+        return ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    }
+    // Best-effort cumulative-cap precheck: committed grants plus every
+    // already-pending amount for this source plus this request. Remote or
+    // earlier queued records can still reach the cap first at dispatch.
+    let Some(pending_amount) = pending
+        .iter()
+        .filter(|intent| intent.source == source)
+        .try_fold(0u32, |sum, intent| sum.checked_add(u32::from(intent.amount)))
+    else {
+        return ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    };
+    let committed = world.ext_commands.granted_to(source);
+    let Some(next_total) = committed
+        .checked_add(pending_amount)
+        .and_then(|total| total.checked_add(u32::from(amount)))
+    else {
+        return ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    };
+    if next_total > spec.per_source_cap {
+        return ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    }
+    // Reserve the next per-source sequence tentatively. Pending intents for
+    // this source already consumed the preceding numbers; the serialized
+    // next-issue cursor advances only when drain admits each real record.
+    let Some(next_issue) = world.ext_commands.next_issue(source) else {
+        return ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    };
+    let pending_for_source = pending
+        .iter()
+        .filter(|intent| intent.source == source)
+        .count();
+    let Ok(pending_for_source) = u32::try_from(pending_for_source) else {
+        return ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    };
+    let Some(sequence) = next_issue.checked_add(pending_for_source) else {
+        return ui_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    };
+    PENDING_UI_COMMANDS.with(|pending| {
+        pending.borrow_mut().push(PendingUiCommand {
+            runtime_token: window.token,
+            namespace_id: window.namespace_id,
+            source,
+            owner,
+            sequence,
+            amount,
+            accepted_frame: window.frame,
+        });
+    });
+    log::info!(
+        target: "oreo_ext",
+        "[UI-CMD] accepted frame={} runtime_token={:#x} source={} seq={} amount={}",
+        window.frame,
+        window.token,
+        source,
+        sequence,
+        amount
+    );
+    ui_command_receipt(UI_COMMAND_STATUS_OK, sequence)
+}
+
+/// `OreoUiCommandApi.submit` implementation. Never unwinds across the C ABI;
+/// a null receipt is refused without writing. Normal refusals write a typed
+/// receipt with sequence zero and return the same status.
+unsafe extern "C" fn host_ui_command_submit(
+    ctx: *mut c_void,
+    action_id: u32,
+    schema_version: u32,
+    arg0: u32,
+    flags: u32,
+    out: *mut OreoUiCommandReceipt,
+) -> i32 {
+    if out.is_null() {
+        return UI_COMMAND_STATUS_INVALID_ARGUMENT;
+    }
+    let receipt = host_ui_command_submit_inner(ctx, action_id, schema_version, arg0, flags);
+    // SAFETY: the pack passes a writable `OreoUiCommandReceipt` for this
+    // synchronous call; null was rejected above.
+    unsafe { out.write(receipt) };
+    receipt.status
+}
+
+fn log_ui_admission_failure(intent: &PendingUiCommand, next_frame: u32, reason: &str) {
+    log::warn!(
+        target: "oreo_ext",
+        "[UI-CMD] admission_failed frame={next_frame} accepted_frame={} source={} seq={} amount={} reason={reason}",
+        intent.accepted_frame,
+        intent.source,
+        intent.sequence,
+        intent.amount
+    );
+}
+
+/// Post-FrameEnd drain: the only place Gate 2 touches `&mut Simulation`.
+///
+/// Runs after `dispatch_with_world` returned, so `WorldGuard`/`SAFE_ACTIVE`
+/// are gone. Each intent is revalidated against the current issuer/budget and
+/// encoded as the canonical opcode-0x37 record stamped with the next binary
+/// frame (`session.binary_frame()` was already advanced by the frame commit),
+/// then admitted through the ordinary local OutList. Per-intent admission
+/// keeps ordering and isolates a late capacity failure. An intent that cannot
+/// be admitted is logged and consumes no sequence; its earlier receipt stays
+/// `Accepted` only as the documented tentative admission promise. The next
+/// authoritative `House.Credits` readback, not the receipt, is confirmation.
+fn drain_ui_commands(sim: &mut Simulation, intents: Vec<PendingUiCommand>) {
+    let next_frame = sim.session().binary_frame();
+    let Ok(frame_stamp) = i32::try_from(next_frame) else {
+        for intent in &intents {
+            log_ui_admission_failure(intent, next_frame, "frame_stamp_overflow");
+        }
+        return;
+    };
+    for intent in intents {
+        // Recheck after safe-point drains: a Host safe command may have filled
+        // the budget or changed the issuer. This mirrors the callback's
+        // read-only check and never touches the world on refusal.
+        let Some((source, owner, available)) = sim.preflight_ui_command_submission(&[]) else {
+            log_ui_admission_failure(&intent, next_frame, "issuer_unavailable");
+            continue;
+        };
+        if source != intent.source || owner != intent.owner {
+            log_ui_admission_failure(&intent, next_frame, "issuer_changed");
+            continue;
+        }
+        if available == 0 {
+            log_ui_admission_failure(&intent, next_frame, "outlist_full");
+            continue;
+        }
+        let record = UiCommandRecord {
+            house_id: intent.source,
+            frame: frame_stamp,
+            schema_version: UI_COMMAND_SCHEMA_VERSION,
+            action_id: UI_ACTION_GRANT_CREDITS,
+            amount: intent.amount,
+            flags: 0,
+            sequence: intent.sequence,
+            namespace_id: intent.namespace_id,
+        }
+        .encode();
+        let Some(record) = record else {
+            log_ui_admission_failure(&intent, next_frame, "encode_failed");
+            continue;
+        };
+        let tick = sim.session().tick();
+        if !sim.issue_local_commands([CommandEnvelope::synchronized(record, tick)]) {
+            // Whole-batch refusal leaves OutList unchanged. Only reachable
+            // through a race with another OutList user between the recheck
+            // and this call; never silently retried or renumbered.
+            log_ui_admission_failure(&intent, next_frame, "outlist_refused");
+            continue;
+        }
+        if !sim.ext_commands.note_issued(intent.source, intent.sequence) {
+            log::error!(
+                target: "oreo_ext",
+                "[UI-CMD] cursor_failed frame={next_frame} source={} seq={}",
+                intent.source,
+                intent.sequence
+            );
+        }
+        log::info!(
+            target: "oreo_ext",
+            "[UI-CMD] queued frame={next_frame} accepted_frame={} runtime_token={:#x} source={} seq={} amount={}",
+            intent.accepted_frame,
+            intent.runtime_token,
+            intent.source,
+            intent.sequence,
+            intent.amount
+        );
     }
 }
 
@@ -4066,6 +4511,7 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
 fn load_state(plan: &ManifestPlan) -> NativeState {
     let mut hosts: Vec<Box<OreoHostApi>> = Vec::new();
     let mut runtimes = Vec::new();
+    let mut ui_commands: Vec<BoundUiCommands> = Vec::new();
     for (index, raw) in plan.paths.iter().enumerate() {
         let path = Path::new(raw);
         let coreclr_launch = plan.coreclr.get(index).and_then(Option::as_ref);
@@ -4259,6 +4705,48 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                 crate::util::ext_ui_mailbox::mailbox().register_runtime(token);
                 let status = runtime.initialize(host_ptr);
                 if status == 0 {
+                    // D21 Gate 2: bind after successful initialize, while the
+                    // host table and initialized runtime are still alive. The
+                    // namespace is derived here from the generator runtime id;
+                    // managed code never supplies it. A missing export, an
+                    // invalid table or a nonzero bind result only disables UI
+                    // gameplay commands for this runtime, never hook loading.
+                    if let Some(bind) = runtime.bind_ui_commands {
+                        let api = Box::new(OreoUiCommandApi {
+                            abi_version: OREO_UI_COMMAND_API_VERSION,
+                            struct_size: OREO_UI_COMMAND_API_STRUCT_SIZE,
+                            capabilities: OREO_UI_COMMAND_CAP_GRANT_CREDITS,
+                            ctx: host.ctx,
+                            submit: Some(host_ui_command_submit),
+                        });
+                        let bind_status = unsafe { bind(&*api as *const OreoUiCommandApi) };
+                        if bind_status == 0 {
+                            let namespace_id = crate::util::fnv::fnv1a64_fold_bytes(
+                                crate::util::fnv::FNV1A64_OFFSET_BASIS,
+                                runtime.runtime_id.as_bytes(),
+                            );
+                            log::info!(
+                                target: "oreo_ext",
+                                "ui commands bound {} token={:#x} namespace={:#018x}",
+                                runtime.runtime_id,
+                                token,
+                                namespace_id
+                            );
+                            ui_commands.push(BoundUiCommands {
+                                runtime_index: runtimes.len(),
+                                token,
+                                namespace_id,
+                                _api: api,
+                            });
+                        } else {
+                            log::warn!(
+                                target: "oreo_ext",
+                                "ui commands bind {} returned status {}; UI gameplay commands unavailable for this runtime",
+                                runtime.runtime_id,
+                                bind_status
+                            );
+                        }
+                    }
                     runtimes.push(runtime);
                     hosts.push(host);
                 } else {
@@ -4299,6 +4787,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
     NativeState {
         _hosts: hosts,
         runtimes,
+        ui_commands,
     }
 }
 
@@ -4314,8 +4803,19 @@ pub fn frame_end(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         CURRENT_FRAME.store(frame, Ordering::Relaxed);
+        // Drop any stale intents left by an aborted earlier dispatch; each
+        // FrameEnd owns exactly its own FIFO.
+        let _ = take_pending_ui_commands();
         dispatch_with_world(sim, rules, |state| {
-            for runtime in &state.runtimes {
+            for (runtime_index, runtime) in state.runtimes.iter().enumerate() {
+                // The submit window is installed only around this runtime's
+                // FrameEnd callback and restored immediately afterwards. A
+                // legacy/unbound runtime gets no window and cannot submit.
+                let _ui_window = state
+                    .ui_commands
+                    .iter()
+                    .find(|binding| binding.runtime_index == runtime_index)
+                    .map(|binding| UiCommandRuntimeGuard::enter(binding, frame));
                 let mut call = OreoHookCall {
                     hook_id: 1,
                     ..OreoHookCall::default()
@@ -4326,6 +4826,13 @@ pub fn frame_end(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
                 }
             }
         });
+        // `dispatch_with_world` has dropped WorldGuard and the safe frame.
+        // Only now is it sound to form `&mut Simulation` and issue real
+        // opcode-0x37 records into the existing local OutList.
+        let pending = take_pending_ui_commands();
+        if !pending.is_empty() {
+            drain_ui_commands(sim, pending);
+        }
         // `frame_end` never unloads runtimes. Round 64's explicit one-way
         // `shutdown_runtimes()` (or process teardown) owns that lifecycle;
         // there is no automatic unload or reload here.
@@ -8972,6 +9479,7 @@ fn script_categories_auto_host() {
         let state = super::NativeState {
             _hosts: vec![host, other_host],
             runtimes: Vec::new(),
+            ui_commands: Vec::new(),
         };
         drop(state);
         assert_eq!(mailbox().owner(), None, "dropping NativeState forgets the owner");

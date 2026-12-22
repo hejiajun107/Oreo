@@ -3328,6 +3328,31 @@ unsafe extern "C" fn host_get(
             // ScriptManager.HashTypeName in the SDK (used for type bindings).
             type_name_hash(world.interner.resolve(entity.type_ref())) as i64
         }
+        // Round 86: existing generic read-only object properties, read through
+        // the wasm modules' Reader (`ext_modules::read_sim_property`) so the
+        // native Host Get callback shares their appendix 7 semantics.
+        15 | 17..=20 | 23 | 24 | 27..=29 | 36 | 37 => {
+            let rules_pointer = CURRENT_RULES.with(Cell::get);
+            if rules_pointer.is_null() {
+                return 4;
+            }
+            // SAFETY: WorldGuard keeps the rules alive for this synchronous
+            // hook, as it does for the type lookup above.
+            let rules = unsafe { &*rules_pointer };
+            match crate::sim::ext_modules::read_sim_property(
+                world,
+                rules,
+                subject as i64,
+                property,
+            ) {
+                Ok((value, vera20k_wasm_ext::Status::Ok)) => value,
+                // Preserve the host contract for properties whose Reader
+                // status is Unsupported/Gone/Refused: do not turn a missing
+                // semantic (for example Animating on a non-structure) into a
+                // successful zero read.
+                Ok((_, _)) | Err(_) => return 4,
+            }
+        }
         _ => return 4,
     };
     *out = value;

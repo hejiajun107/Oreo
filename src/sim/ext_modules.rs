@@ -1278,6 +1278,51 @@ impl Host<'_, '_> {
     }
 }
 
+/// Read-only object property through the module host's [`Reader::read`], for
+/// the native Host `Get` callback: generic appendix 7 properties (`Storage`,
+/// `Transport`, `PassengerCount`, `Experience`, `Facing`, `DisguiseType`, ...)
+/// reuse the wasm modules' [`Reader::object_property`]/[`props`] semantics
+/// instead of a second implementation. Builds the same ungated simulation
+/// reader as [`Host::reader`], with no overlay registry or client gate.
+pub(crate) fn read_sim_property(
+    sim: &crate::sim::world::Simulation,
+    rules: &RuleSet,
+    reference: i64,
+    prop: i32,
+) -> Result<(i64, Status), Invalid> {
+    let reader = Reader {
+        playfield_bounds: sim.playfield_bounds(),
+        object_placement_scope_depth: sim.object_placement_scope_depth(),
+        occupancy: &sim.substrate.occupancy,
+        raw_occupation: &sim.substrate.raw_cell_occupation,
+        entities: &sim.substrate.entities,
+        bombs: &sim.bombs,
+        voxel_anims: &sim.substrate.voxel_anims,
+        interner: &sim.interner,
+        type_tech_levels: &sim.type_tech_levels,
+        production: &sim.production,
+        terrain_objects: &sim.terrain_objects,
+        session: &sim.session,
+        debug_tools: &sim.debug_tools,
+        fog: &sim.fog,
+        alliances: &sim.house_alliances,
+        projectiles: &sim.projectiles,
+        active_wave_links: &sim.active_wave_links,
+        teams: &sim.team_script_vm,
+        houses: &sim.houses,
+        map: &sim.map,
+        power_states: &sim.power_states,
+        super_weapons: &sim.super_weapons,
+        lightning_storm: &sim.lightning_storm,
+        triggers: &sim.trigger_runtime,
+        ext_modules: &sim.ext_modules,
+        rules,
+        overlay_registry: None,
+        gate: None,
+    };
+    reader.read(reference, prop)
+}
+
 /// The one reader of module-visible state (appendix 7, 8.2): property
 /// reads, variable reads and `find`, over a simulation it never writes. The
 /// module host reads through it ([`Host::reader`]); client modules read

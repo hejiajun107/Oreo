@@ -459,3 +459,88 @@ fn host_money_read_and_action_prevalidation_contract() {
         "all rejected calls left the deferred queue empty"
     );
 }
+
+/// Round 86: the generic read-only object properties appended to Host `Get`
+/// (`OreoProperty.Experience` 15, `Storage` 17, `Transport` 18,
+/// `PassengerCount` 19, `TransportSpaceLeft` 20, `DisguiseType` 23,
+/// `DisguiseOwner` 24, `Facing` 27, `TurretFacing` 28, `Armor` 29, `DoorOpen`
+/// 36, `Animating` 37) read through the wasm modules' `ext_modules::Reader`.
+/// A constructed arena fixture proves the values without a pack or runtime.
+#[test]
+fn host_get_generic_object_properties_reuse_the_module_reader() {
+    use vera20k_core::sim::movement::FacingClass;
+    use vera20k_core::sim::passenger::{PassengerCargo, PassengerRole};
+
+    let rules = RuleSet::from_ini(&clear_ground_ini(
+        "[General]\nBaseUnit=AMCV\n\
+         [VehicleTypes]\n0=MTNK\n\
+         [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+         Armor=medium\nTurret=yes\nPassengers=7\n",
+    ))
+    .expect("generic property rules");
+    let mut sim = rival_arena(&rules, 0x7055_0000_0086);
+    let carrier = sim
+        .spawn_object("MTNK", "Russians", 6, 6, 0, &rules)
+        .expect("carrier tank spawns");
+    let rider = sim
+        .spawn_object("MTNK", "Russians", 8, 8, 0, &rules)
+        .expect("rider tank spawns");
+
+    {
+        let entity = sim.entity_mut_for_test(carrier).expect("carrier entity");
+        entity.veterancy.set_veteran();
+        entity.body_facing = FacingClass::new(0x4000, 5);
+        entity.barrel_facing = Some(FacingClass::new(0xC000, 5));
+        let mut cargo = PassengerCargo::new(7, 10.0);
+        cargo.board_forced_chain(&[(501, 1.0), (502, 2.0)]);
+        entity.set_passenger_role_for_test(PassengerRole::transport(cargo));
+    }
+    {
+        let entity = sim.entity_mut_for_test(rider).expect("rider entity");
+        entity.veterancy.set_elite();
+        entity.set_passenger_role_for_test(PassengerRole::inside_for_test(4242, false));
+    }
+
+    host::with_host_world(&sim, &rules, || {
+        let get = |subject: u64, property: i32| {
+            let mut out = -1i64;
+            let status = host::host_get(subject, property, &mut out);
+            (status, out)
+        };
+
+        // Existing arms keep their behavior: Health (3) and the custom
+        // TypeNameHash (26) are untouched, and unknown ids still return 4.
+        assert_eq!(get(carrier, 3), (0, 300), "existing Health arm");
+        assert_eq!(
+            get(carrier, 26),
+            (0, type_name_hash("MTNK") as i64),
+            "property 26 stays the custom TypeNameHash, not wasm Moving"
+        );
+        assert_eq!(get(carrier, 99), (4, -1), "unknown property is rejected");
+
+        // Carrier: role Transport with two riders of total Size 3 in a hold
+        // of Passengers=7, veteran, body/turret headings and Armor=medium.
+        assert_eq!(get(carrier, 15), (0, 100), "Experience: veteran is 100%");
+        assert_eq!(get(carrier, 17), (0, 0), "Storage: a plain tank holds no bales");
+        assert_eq!(get(carrier, 18), (0, 0), "Transport: a carrier is not inside another transport");
+        assert_eq!(get(carrier, 19), (0, 2), "PassengerCount: two carried riders");
+        assert_eq!(get(carrier, 20), (0, 4), "TransportSpaceLeft: Passengers 7 - Size 3");
+        assert_eq!(get(carrier, 23), (0, 0), "DisguiseType: undisguised reads 0");
+        assert_eq!(get(carrier, 24), (0, 0), "DisguiseOwner: undisguised reads the zero reference");
+        assert_eq!(get(carrier, 27), (0, 0x40), "Facing: high byte of body heading 0x4000");
+        assert_eq!(get(carrier, 28), (0, 0xC0), "TurretFacing: high byte of turret heading 0xC000");
+        assert_eq!(get(carrier, 29), (0, 4), "ArmorType: Armor=medium binds armor index 4");
+        assert_eq!(get(carrier, 36), (0, 0), "DoorOpen: a freshly spawned door is closed");
+        assert_eq!(
+            get(carrier, 37),
+            (4, -1),
+            "Animating: Reader Unsupported on a non-structure stays host status 4, not a zero success"
+        );
+
+        // Rider: elite passenger inside transport subject 4242.
+        assert_eq!(get(rider, 15), (0, 200), "Experience: elite is 200%");
+        assert_eq!(get(rider, 18), (0, 4242), "Transport: raw inside-transport subject id");
+        assert_eq!(get(rider, 19), (0, 0), "PassengerCount: a passenger carries none");
+        assert_eq!(get(rider, 20), (0, 0), "TransportSpaceLeft: no hold, no garrison");
+    });
+}

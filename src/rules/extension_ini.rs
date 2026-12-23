@@ -33,11 +33,17 @@
 //! missing-versus-explicit-empty distinction and scenario/epoch reload rules
 //! are not provided.
 //!
+//! Round 86 also adds category 5: resolved, read-only type/ART **text
+//! metadata** computed on read from the loaded `ObjectType` and the bound ART
+//! registry (no storage, no new identity input). See "Resolved type/ART text
+//! metadata" below.
+//!
 //! ## Categories
 //!
 //! The category bytes 0-3 line up with the Host's extension type kinds
 //! (`sim::ext_native` script/extension categories); category 4 is the
-//! functional feature-section namespace:
+//! functional feature-section namespace; category 5 is a read-only computed
+//! view over already-resolved type and ART strings:
 //!
 //! | byte | constant | populated from |
 //! |------|----------|----------------|
@@ -46,8 +52,9 @@
 //! | 2 | [`EXTENSION_INI_CATEGORY_PROJECTILE`] | rules INI sections of Bullet/Projectile types (weapon `Projectile=` references and `[Projectiles]`) |
 //! | 3 | [`EXTENSION_INI_CATEGORY_SUPERWEAPON`] | rules INI sections of registered `[SuperWeaponTypes]` |
 //! | 4 | [`EXTENSION_INI_CATEGORY_FEATURE`] | final merged rules INI sections whose full name starts ASCII-case-insensitively with `Oreo.Extensions.`, keyed by [`feature_section_hash`] of the ASCII-lowercased full section name |
+//! | 5 | [`EXTENSION_INI_CATEGORY_TYPE_TEXT`] | computed on read from the resolved `ObjectType` and the bound ART registry; never stored in the extension INI map |
 //!
-//! Category bytes other than `0..=4` are reserved and currently always answer
+//! Category bytes other than `0..=5` are reserved and currently always answer
 //! `None`.
 //! Anims live in ART: their rules `[Animations]` section only registers the
 //! name; the section body is read from ART (`artmd.ini`), so their metadata
@@ -121,6 +128,72 @@
 //!   processed rules and is read-only thereafter; values are not re-read from
 //!   disk at runtime, and this slice defines no scenario/epoch reload API.
 //!
+//! ## Resolved type/ART text metadata (Round 86, category 5)
+//!
+//! Mars `UnitFilterBar` / `SelectionHighlight` need final string metadata
+//! that the engine has already resolved while loading rules and ART: the
+//! rules type id, the final selection-group key, names, rules image/armor and
+//! the ART image/cameo file names. Category 5 exposes those strings through
+//! the same Host `IniValue` callback. It is **not** a stored category: no
+//! entry is added to the extension INI map, no persistent allocation is made
+//! and `extension_ini_entries()` (which lists only categories 0-4) is
+//! unaffected.
+//!
+//! * **Lookup.** `type_name_hash` is the FNV-1a 64-bit [`type_name_hash`] of
+//!   the resolved `ObjectType.id` (the rules ID such as `MTNK`), byte-exact
+//!   and case-sensitive. `RuleSet::type_text_metadata` finds that object and
+//!   resolves `key` ASCII case-insensitively. Unknown type hashes and
+//!   unsupported keys answer `None` (Host `0`).
+//! * **Object keys** (from the resolved `ObjectType`):
+//!
+//!   | key | source | absent |
+//!   |-----|--------|--------|
+//!   | `Id` | `ObjectType.id`, the rules ID (e.g. `MTNK`) | empty id answers missing |
+//!   | `GroupAs` | `ObjectType::type_selection_key()`: the Ares `GroupAs=` selection-group override when the Ares rules way is active and the override is non-empty, otherwise `Id` | never absent in practice (falls back to `Id`) |
+//!   | `Name` | `ObjectType.name`: final parsed `Name=` text or CSF key | `None`/empty answers missing |
+//!   | `UiName` | `ObjectType.ui_name`: final parsed `UIName=` text or CSF key (e.g. `Name:MTNK`) | `None`/empty answers missing |
+//!   | `Image` | `ObjectType.image`: final parsed rules `Image=`, i.e. the ART section key; defaults to `Id` | empty answers missing |
+//!   | `Armor` | `ObjectType.armor`: final parsed rules `Armor=` raw string; defaults to `none` | empty answers missing |
+//!
+//!   `Name` and `UiName` are returned as stored; the engine does not resolve
+//!   them through the CSF string table here, so a typical value is the string
+//!   table ID (or the raw display text when authored directly). `Image` is
+//!   the **rules** image/section key, not the ART `Image=` override.
+//! * **ART keys** (from `RuleSet::art().get(&ObjectType.image)`, the bound
+//!   [`ArtRegistry`](crate::rules::art_data::ArtRegistry) entry for the rules
+//!   image key):
+//!
+//!   | key | `ArtEntry` field | ART key |
+//!   |-----|------------------|---------|
+//!   | `ArtImage` | `image` | `Image=` (body/alias override) |
+//!   | `Cameo` | `cameo` | `Cameo=` |
+//!   | `AltCameo` | `alt_cameo` | `AltCameo=` |
+//!   | `CameoPCX` | `cameo_pcx` | `CameoPCX=` (Ares) |
+//!   | `AltCameoPCX` | `alt_cameo_pcx` | `AltCameoPCX=` (Ares) |
+//!   | `CameoPicture` | `cameo_picture` | `CameoPicture=` (VERA picture/model art) |
+//!   | `AltCameoPicture` | `alt_cameo_picture` | `AltCameoPicture=` (VERA picture/model art) |
+//!
+//!   `ArtImage` names the ART `Image=` field; it is distinct from the
+//!   `Image` key above (the rules `Image=` that selects the ART section). An
+//!   unbound/absent ART entry, an absent `Option` field or an empty string
+//!   answers missing.
+//! * **Raw final strings.** Values are the strings the engine holds after
+//!   its normal rules/ART parsing and layer resolution, verbatim: file names
+//!   and case are not normalized, and no asset file is probed, resolved,
+//!   loaded or checked for existence. This channel performs no CSF
+//!   resolution, no path joining and no typed validation.
+//! * **Lifetime.** Computed on every read from the already loaded, read-only
+//!   `RuleSet` (the `ObjectType` list and bound ART registry); it never reads
+//!   disk and defines no reload API. Like category 1, ART-derived answers
+//!   follow the ART registry currently bound by
+//!   [`RuleSet::install_art_data`](crate::rules::ruleset::RuleSet::install_art_data).
+//! * **SDK.** `ExtensionContext.TryReadTypeText(typeNameHash, key, out value)`
+//!   returns `OreoTypeTextStatus` (Found / Missing / invalid argument / host
+//!   availability), and `Techno.TryReadTypeText(key, out value)` uses the
+//!   object's own `TypeNameHash`. Additive only: the Host API/ABI struct and
+//!   its `IniValue` callback are unchanged; only the meaning of the
+//!   previously reserved category byte `5` is defined.
+//!
 //! ## Key and value canonicalization
 //!
 //! * For categories 0-3 only sections of registered/allocated types are
@@ -193,10 +266,16 @@
 //! folds the sorted category-1 entries when any are present; the multiplayer
 //! digest already hashes the raw ART source. See
 //! [`RuleSet::extension_ini_value`](crate::rules::ruleset::RuleSet::extension_ini_value).
+//! Category 5 adds no stored entries and no identity input: it is computed
+//! on read from the resolved `ObjectType` fields (rules-authored, already
+//! covered by the rules layer stack) and the bound ART registry (the same
+//! ART input as categories 1 and the other ART-derived projections).
 
 use std::collections::BTreeMap;
 
+use crate::rules::art_data::ArtRegistry;
 use crate::rules::ini_parser::{IniFile, IniSection};
+use crate::rules::object_type::ObjectType;
 
 /// Extension INI category for Techno/object types: Infantry, Vehicle,
 /// Aircraft and Building registrations (`[InfantryTypes]`, `[VehicleTypes]`,
@@ -230,6 +309,40 @@ pub const EXTENSION_INI_CATEGORY_SUPERWEAPON: u8 = 3;
 /// (missing-versus-explicit-empty is not yet distinguishable).
 pub const EXTENSION_INI_CATEGORY_FEATURE: u8 = 4;
 
+/// Round 86: extension INI category for read-only resolved type/ART **text
+/// metadata**. Unlike categories 0-4 this is not a stored namespace: the Host
+/// `IniValue` callback resolves keys on read through
+/// `RuleSet::type_text_metadata` from the resolved `ObjectType` and the bound
+/// ART registry. `type_name_hash` is the FNV-1a 64-bit hash of the type's
+/// rules ID (`ObjectType.id`); keys are matched ASCII case-insensitively and
+/// are listed in [`EXTENSION_INI_TYPE_TEXT_KEYS`]. Values are final parsed
+/// strings, never asset-probed; unknown type/key or a `None`/empty field
+/// answers missing. Category `5`.
+pub const EXTENSION_INI_CATEGORY_TYPE_TEXT: u8 = 5;
+
+/// Canonical key spellings served by [`EXTENSION_INI_CATEGORY_TYPE_TEXT`]
+/// (lookup itself is ASCII case-insensitive). Object metadata from the
+/// resolved `ObjectType`: `Id`, `GroupAs`, `Name`, `UiName`, `Image`, `Armor`.
+/// ART metadata from the `ArtEntry` bound for the rules `Image` key:
+/// `ArtImage` (ART `Image=`), `Cameo`, `AltCameo`, `CameoPCX`,
+/// `AltCameoPCX`, `CameoPicture`, `AltCameoPicture`. See the module docs for
+/// the exact field mapping and missing-value semantics.
+pub const EXTENSION_INI_TYPE_TEXT_KEYS: &[&str] = &[
+    "Id",
+    "GroupAs",
+    "Name",
+    "UiName",
+    "Image",
+    "Armor",
+    "ArtImage",
+    "Cameo",
+    "AltCameo",
+    "CameoPCX",
+    "AltCameoPCX",
+    "CameoPicture",
+    "AltCameoPicture",
+];
+
 /// Lowercase form of the reserved functional feature section namespace. The
 /// comparison is ASCII-case-insensitive by lowercasing the authored full
 /// section name with [`str::to_ascii_lowercase`].
@@ -239,6 +352,8 @@ const FEATURE_SECTION_PREFIX: &str = "oreo.extensions.";
 ///
 /// For category [`EXTENSION_INI_CATEGORY_FEATURE`] the middle field is
 /// [`feature_section_hash`] of the section name instead of a type-name hash.
+/// Category [`EXTENSION_INI_CATEGORY_TYPE_TEXT`] is computed on read and never
+/// appears in this map.
 pub type ExtensionIniKey = (u8, u64, String);
 
 /// FNV-1a 64-bit hash of a type name, matching Host `TypeNameHash`
@@ -264,6 +379,51 @@ pub fn type_name_hash(name: &str) -> u64 {
 /// [`type_name_hash`] of `"oreo.extensions.demo"`.
 pub fn feature_section_hash(name: &str) -> u64 {
     type_name_hash(&name.to_ascii_lowercase())
+}
+
+/// Round 86: resolve one category-5 type/ART text metadata value for `object`
+/// and the bound `art` registry. `key` is matched ASCII case-insensitively;
+/// the returned `&str` is borrowed from `object` or `art` (no allocation on
+/// success and no storage). `None` covers an unsupported key, a missing ART
+/// entry, a `None` `Option` field and an empty string.
+///
+/// Supported keys: `Id`, `GroupAs`, `Name`, `UiName`, `Image`, `Armor`
+/// (object fields) and `ArtImage`, `Cameo`, `AltCameo`, `CameoPCX`,
+/// `AltCameoPCX`, `CameoPicture`, `AltCameoPicture` (ART fields of the entry
+/// named by `object.image`). See [`EXTENSION_INI_CATEGORY_TYPE_TEXT`] and the
+/// module docs for field semantics. Values are returned verbatim: no CSF
+/// lookup, no asset probing and no path handling.
+pub(crate) fn type_text_value<'a>(
+    object: &'a ObjectType,
+    art: &'a ArtRegistry,
+    key: &str,
+) -> Option<&'a str> {
+    let key = key.to_ascii_lowercase();
+    let non_empty = |text: Option<&'a str>| text.filter(|value| !value.is_empty());
+    match key.as_str() {
+        "id" => non_empty(Some(object.id.as_str())),
+        "groupas" => non_empty(Some(object.type_selection_key())),
+        "name" => non_empty(object.name.as_deref()),
+        "uiname" => non_empty(object.ui_name.as_deref()),
+        "image" => non_empty(Some(object.image.as_str())),
+        "armor" => non_empty(Some(object.armor.as_str())),
+        "artimage" | "cameo" | "altcameo" | "cameopcx" | "altcameopcx" | "cameopicture"
+        | "altcameopicture" => {
+            let entry = art.get(&object.image)?;
+            let value = match key.as_str() {
+                "artimage" => entry.image.as_deref(),
+                "cameo" => entry.cameo.as_deref(),
+                "altcameo" => entry.alt_cameo.as_deref(),
+                "cameopcx" => entry.cameo_pcx.as_deref(),
+                "altcameopcx" => entry.alt_cameo_pcx.as_deref(),
+                "cameopicture" => entry.cameo_picture.as_deref(),
+                "altcameopicture" => entry.alt_cameo_picture.as_deref(),
+                _ => return None,
+            };
+            non_empty(value)
+        }
+        _ => None,
+    }
 }
 
 /// Round 86 (C1 alpha): retain every final merged rules section in the

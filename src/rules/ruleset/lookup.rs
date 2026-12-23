@@ -1514,7 +1514,11 @@ impl RuleSet {
     ///   (`3`) or
     ///   [`EXTENSION_INI_CATEGORY_FEATURE`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_FEATURE)
     ///   (`4`, Round 86 C1 alpha: raw strings of final merged
-    ///   `[Oreo.Extensions.<...>]` functional feature sections).
+    ///   `[Oreo.Extensions.<...>]` functional feature sections). Category 5
+    ///   ([`EXTENSION_INI_CATEGORY_TYPE_TEXT`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_TYPE_TEXT))
+    ///   is computed on read and is **not** stored here: this method always
+    ///   answers `None` for it; use [`Self::type_text_metadata`] (or the Host
+    ///   `IniValue` callback) instead.
     /// * `type_name_hash`: for categories 0-3, FNV-1a 64-bit hash of the
     ///   canonical type name, as [`crate::rules::extension_ini::type_name_hash`]
     ///   computes it and as Host `TypeNameHash` reports it. For category 4 it
@@ -1540,6 +1544,38 @@ impl RuleSet {
     ) -> Option<&str> {
         let lookup = (category, type_name_hash, key.to_ascii_lowercase());
         self.extension_ini.get(&lookup).map(String::as_str)
+    }
+
+    /// Round 86: final resolved, read-only type/ART **text metadata** for the
+    /// object type whose rules ID (`ObjectType.id`) hashes to
+    /// `type_name_hash` (FNV-1a 64-bit, exactly
+    /// [`crate::rules::extension_ini::type_name_hash`], so `"MTNK"` and
+    /// `"mtnk"` differ). `key` is matched ASCII case-insensitively.
+    ///
+    /// Computed on read from the resolved `ObjectType` and the currently bound
+    /// ART registry; nothing is stored and no asset file is probed, resolved
+    /// or loaded. The returned `&str` is borrowed from those owners.
+    ///
+    /// Object keys: `Id` (`ObjectType.id`), `GroupAs`
+    /// (`ObjectType::type_selection_key()`: the final selection-group key,
+    /// the Ares `GroupAs=` override when active and non-empty, otherwise
+    /// `Id`), `Name` (`ObjectType.name`), `UiName` (`ObjectType.ui_name`),
+    /// `Image` (`ObjectType.image`, the rules image/ART section key) and
+    /// `Armor` (`ObjectType.armor`). ART keys from
+    /// `self.art().get(&object.image)`: `ArtImage` (`ArtEntry.image`, the ART
+    /// `Image=` override), `Cameo`, `AltCameo`, `CameoPCX`, `AltCameoPCX`,
+    /// `CameoPicture` and `AltCameoPicture`. See
+    /// [`crate::rules::extension_ini`] for the full contract.
+    ///
+    /// `None` when the type hash is unknown, the key is unsupported, the ART
+    /// entry is absent, an `Option` field is `None`, or the value is empty.
+    /// `Name`/`UiName` are raw stored texts (typically CSF IDs), not localized
+    /// here. This is the category-5 source of the Host `IniValue` callback.
+    pub(crate) fn type_text_metadata(&self, type_name_hash: u64, key: &str) -> Option<&str> {
+        let object = self.object_list.iter().find(|object| {
+            crate::rules::extension_ini::type_name_hash(&object.id) == type_name_hash
+        })?;
+        crate::rules::extension_ini::type_text_value(object, self.art(), key)
     }
 
     /// Round 55: whether the final merged section of the registered type

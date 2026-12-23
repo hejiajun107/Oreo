@@ -26,8 +26,13 @@
 //! Round 86: `host_ini_value_reads_final_merged_extension_metadata` also
 //! covers category 4 functional feature sections (`[Oreo.Extensions.<...>]`)
 //! through the real Host callback.
+//! Round 86: `host_ini_value_reads_resolved_type_text_metadata_category_five`
+//! covers the computed category 5 type/ART text metadata through the same
+//! callback and a real rules + fixed-ART RuleSet world.
 
+use vera20k_core::rules::art_data::ArtRegistry;
 use vera20k_core::rules::extension_ini::{feature_section_hash, type_name_hash};
+use vera20k_core::rules::ini_parser::IniFile;
 use vera20k_core::rules::ruleset::RuleSet;
 use vera20k_core::sim::arena_fixture::{clear_ground_ini, rival_arena};
 use vera20k_core::sim::ext_native::test_support as host;
@@ -276,6 +281,11 @@ fn host_ini_value_reads_final_merged_extension_metadata() {
         assert_eq!(
             host::host_ini_value(5, mtnk, key, IniValueBuffer::Sizing),
             0,
+            "an unsupported category-5 key answers missing"
+        );
+        assert_eq!(
+            host::host_ini_value(6, mtnk, key, IniValueBuffer::Sizing),
+            0,
             "a reserved category byte answers missing"
         );
         // Invalid arguments: null key, empty key, non-UTF-8 key, category > 255.
@@ -313,6 +323,208 @@ fn host_ini_value_reads_final_merged_extension_metadata() {
             || host::host_ini_value(0, mtnk, key, IniValueBuffer::Sizing),
         );
         assert_eq!(refused, -7, "over-deep access is refused");
+    });
+    assert_eq!(host::world_depth(), 0);
+}
+
+/// Round 86: category 5 (`EXTENSION_INI_CATEGORY_TYPE_TEXT`) resolves
+/// read-only type/ART text metadata on read through the real Host `IniValue`
+/// callback and a rules + fixed-ART `RuleSet` world. Values are final parsed
+/// strings (borrowed from the resolved `ObjectType`/bound ART registry), keys
+/// are ASCII case-insensitive, and unknown types/keys or `None`/empty fields
+/// answer `0` like other missing values. Category 5 is never stored and does
+/// not alter categories 0-4.
+#[test]
+fn host_ini_value_reads_resolved_type_text_metadata_category_five() {
+    let rules_ini = clear_ground_ini(
+        "[General]\nBaseUnit=AMCV\n\
+         [VehicleTypes]\n0=MTNK\n1=GHOST\n\
+         [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+         AuraRange=12\n\
+         Name=Name:MTNK\nUIName=Name:MTNKDisplay\nImage=HTNK\nArmor=heavy\n\
+         [GHOST]\nStrength=200\n",
+    );
+    let art_ini = IniFile::from_str(
+        "[HTNK]\n\
+         Image=BODY\n\
+         Cameo=cameo.shp\n\
+         AltCameo=altcameo.shp\n\
+         CameoPCX=cameo.pcx\n\
+         AltCameoPCX=altcameo.pcx\n\
+         CameoPicture=cameo.png\n\
+         AltCameoPicture=altcameo.png\n",
+    );
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini)
+        .expect("category-5 host rules load");
+    rules.install_art_data(ArtRegistry::from_ini(&art_ini));
+    let mtnk = type_name_hash("MTNK");
+    let ghost = type_name_hash("GHOST");
+    // Category 5 is computed on read, not retained in the extension INI map.
+    assert_eq!(rules.extension_ini_value(5, mtnk, "Id"), None);
+    assert!(
+        rules
+            .extension_ini_entries()
+            .all(|(category, _, _, _)| category < 5)
+    );
+
+    let mut sim = Simulation::new();
+    host::with_world_guard(&mut sim, &rules, || {
+        for (key, expected) in [
+            ("Id", "MTNK"),
+            ("GroupAs", "MTNK"),
+            ("Name", "Name:MTNK"),
+            ("UiName", "Name:MTNKDisplay"),
+            ("Image", "HTNK"),
+            ("Armor", "heavy"),
+            ("ArtImage", "BODY"),
+            ("Cameo", "cameo.shp"),
+            ("AltCameo", "altcameo.shp"),
+            ("CameoPCX", "cameo.pcx"),
+            ("AltCameoPCX", "altcameo.pcx"),
+            ("CameoPicture", "cameo.png"),
+            ("AltCameoPicture", "altcameo.png"),
+        ] {
+            let mut buffer = [0u8; 64];
+            let written = host::host_ini_value(
+                5,
+                mtnk,
+                key.as_bytes(),
+                IniValueBuffer::Buffer(&mut buffer[..]),
+            );
+            assert_eq!(
+                written,
+                expected.len() as i32,
+                "category-5 {key} required byte length"
+            );
+            assert_eq!(
+                &buffer[..written as usize],
+                expected.as_bytes(),
+                "category-5 {key} value bytes"
+            );
+        }
+        // Sizing query writes nothing.
+        assert_eq!(
+            host::host_ini_value(5, mtnk, b"CameoPCX", IniValueBuffer::Sizing),
+            "cameo.pcx".len() as i32
+        );
+        // A too-small buffer returns the required length and is left untouched.
+        let mut tiny = [0xAAu8; 3];
+        let required = host::host_ini_value(
+            5,
+            mtnk,
+            b"AltCameoPicture",
+            IniValueBuffer::Buffer(&mut tiny[..]),
+        );
+        assert_eq!(required, "altcameo.png".len() as i32);
+        assert_eq!(tiny, [0xAA; 3], "a too-small buffer is left untouched");
+        // Key lookup is ASCII case-insensitive.
+        let mut group = [0u8; 8];
+        let written = host::host_ini_value(
+            5,
+            mtnk,
+            b"groupas",
+            IniValueBuffer::Buffer(&mut group[..]),
+        );
+        assert_eq!(written, 4);
+        assert_eq!(&group[..4], b"MTNK");
+        let mut art_image = [0u8; 8];
+        let written = host::host_ini_value(
+            5,
+            mtnk,
+            b"ARTIMAGE",
+            IniValueBuffer::Buffer(&mut art_image[..]),
+        );
+        assert_eq!(written, 4);
+        assert_eq!(&art_image[..4], b"BODY");
+
+        // GHOST keeps the rules defaults (Image defaults to the id, Armor to
+        // "none") and has no ART section: its ART keys are `None` -> missing.
+        let mut buffer = [0u8; 32];
+        let written =
+            host::host_ini_value(5, ghost, b"Image", IniValueBuffer::Buffer(&mut buffer[..]));
+        assert_eq!(written, 5);
+        assert_eq!(&buffer[..5], b"GHOST");
+        let written =
+            host::host_ini_value(5, ghost, b"Armor", IniValueBuffer::Buffer(&mut buffer[..]));
+        assert_eq!(written, 4);
+        assert_eq!(&buffer[..4], b"none");
+        for key in [
+            &b"Name"[..],
+            &b"UiName"[..],
+            &b"ArtImage"[..],
+            &b"Cameo"[..],
+            &b"CameoPCX"[..],
+        ] {
+            assert_eq!(
+                host::host_ini_value(5, ghost, key, IniValueBuffer::Sizing),
+                0,
+                "GHOST has no resolved {} for category 5",
+                String::from_utf8_lossy(key)
+            );
+        }
+
+        // Unknown type hash, case-mismatched type hash, unsupported key and
+        // raw rules keys that are not part of category 5 all answer 0.
+        for key in [&b"Id"[..], &b"GroupAs"[..], &b"Image"[..], &b"Armor"[..]] {
+            assert_eq!(
+                host::host_ini_value(
+                    5,
+                    type_name_hash("NoSuchType"),
+                    key,
+                    IniValueBuffer::Sizing
+                ),
+                0,
+                "unknown type hash is missing"
+            );
+        }
+        assert_eq!(
+            host::host_ini_value(
+                5,
+                type_name_hash("mtnk"),
+                b"Id",
+                IniValueBuffer::Sizing
+            ),
+            0,
+            "type-name hash lookup is byte-exact and case-sensitive"
+        );
+        for key in [&b"AuraRange"[..], &b"Strength"[..], &b"NotAKey"[..]] {
+            assert_eq!(
+                host::host_ini_value(5, mtnk, key, IniValueBuffer::Sizing),
+                0,
+                "unsupported category-5 key is missing"
+            );
+        }
+        // Generic argument validation still applies to category 5.
+        assert_eq!(
+            host::host_ini_value(5, mtnk, &[], IniValueBuffer::Sizing),
+            -1,
+            "empty key is rejected for category 5"
+        );
+        assert_eq!(
+            host::host_ini_value(6, mtnk, b"Id", IniValueBuffer::Sizing),
+            0,
+            "category bytes above 5 remain reserved and answer missing"
+        );
+
+        // Categories 0-4 keep their existing behavior; computed category-5
+        // keys are not stored there.
+        let mut raw = [0u8; 8];
+        let written =
+            host::host_ini_value(0, mtnk, b"AuraRange", IniValueBuffer::Buffer(&mut raw[..]));
+        assert_eq!(written, 2);
+        assert_eq!(&raw[..2], b"12");
+        for key in [&b"Id"[..], &b"GroupAs"[..], &b"ArtImage"[..], &b"Cameo"[..]] {
+            assert_eq!(
+                host::host_ini_value(0, mtnk, key, IniValueBuffer::Sizing),
+                0,
+                "category-5 key is not stored under category 0"
+            );
+            assert_eq!(
+                host::host_ini_value(1, mtnk, key, IniValueBuffer::Sizing),
+                0,
+                "category-5 key is not stored under category 1"
+            );
+        }
     });
     assert_eq!(host::world_depth(), 0);
 }

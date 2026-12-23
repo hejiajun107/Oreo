@@ -1640,8 +1640,11 @@ unsafe extern "C" fn host_type_scripts(
 
 /// Round 57: raw final merged extension INI value for
 /// `(category, type_name_hash, key)`, backed by the Round 55 retention store
-/// ([`crate::rules::ruleset::RuleSet::extension_ini_value`]). Read-only; the rules pointer is
-/// installed by the hook WorldGuard and the value is never re-read from disk.
+/// ([`crate::rules::ruleset::RuleSet::extension_ini_value`]); category 5
+/// ([`crate::rules::extension_ini::EXTENSION_INI_CATEGORY_TYPE_TEXT`]) answers
+/// resolved type/ART text metadata computed on read from the loaded rules
+/// instead. Read-only; the rules pointer is installed by the hook WorldGuard
+/// and the value is never re-read from disk.
 ///
 /// Return value:
 /// * `> 0`: the key is present; the result is the required UTF-8 byte length.
@@ -1657,19 +1660,31 @@ unsafe extern "C" fn host_type_scripts(
 ///   `host_type_scripts`; note `HOST_WORLD_REFUSED` is the positive `7` used by
 ///   the older world-callback status convention).
 ///
-/// Categories are the Round 55 extension categories: 0 Techno rules, 1 Anim
-/// ART, 2 Projectile canonical authored section, 3 SuperWeapon rules, and
-/// (Round 86, C1 alpha) 4 functional feature sections `[Oreo.Extensions.<...>]`
-/// from the final merged rules, keyed by
-/// [`crate::rules::extension_ini::feature_section_hash`] of the
-/// ASCII-lowercased full section name rather than by a type name. Category 4
-/// needs no behavior change here: the `category` byte already allows `4` and
-/// `type_name_hash` is the generic name-hash operand. Other byte values are
-/// reserved and answer `0`. Key lookup is ASCII case-insensitive, and values
-/// are the final merged non-empty raw strings. As in categories 0-3, an
-/// authored empty value is not retained by the INI parser, so it answers `0`
-/// exactly like a missing key (documented alpha limitation: missing versus
-/// explicit empty is not yet distinguishable).
+/// Categories:
+/// * 0 Techno rules, 1 Anim ART, 2 Projectile canonical authored section,
+///   3 SuperWeapon rules (Round 55 raw extension INI store).
+/// * 4 (Round 86, C1 alpha) functional feature sections
+///   `[Oreo.Extensions.<...>]` from the final merged rules, keyed by
+///   [`crate::rules::extension_ini::feature_section_hash`] of the
+///   ASCII-lowercased full section name rather than by a type name. Category
+///   4 needs no special handling here.
+/// * 5 (Round 86) resolved, read-only type/ART **text metadata**, keyed by the
+///   FNV-1a type-name hash of the rules ID (`ObjectType.id`) and resolved on
+///   read by [`crate::rules::ruleset::RuleSet::type_text_metadata`]. Keys are
+///   `Id`, `GroupAs`, `Name`, `UiName`, `Image`, `Armor`, `ArtImage`,
+///   `Cameo`, `AltCameo`, `CameoPCX`, `AltCameoPCX`, `CameoPicture`,
+///   `AltCameoPicture` (ASCII case-insensitive; see
+///   [`crate::rules::extension_ini::EXTENSION_INI_TYPE_TEXT_KEYS`]). Values
+///   are final parsed strings borrowed from the resolved `ObjectType` or
+///   bound ART registry, never asset-probed and never stored in the extension
+///   INI map. An unknown type hash, unsupported key, `None` `Option` field or
+///   empty field answers `0`.
+/// * Other byte values are reserved and answer `0`.
+///
+/// Key lookup is ASCII case-insensitive, and values are the final non-empty
+/// strings. For categories 0-4 an authored empty value is not retained by the
+/// INI parser, so it answers `0` exactly like a missing key (documented alpha
+/// limitation: missing versus explicit empty is not yet distinguishable).
 unsafe extern "C" fn host_ini_value(
     _ctx: *mut c_void,
     category: u32,
@@ -1699,7 +1714,12 @@ unsafe extern "C" fn host_ini_value(
     }
     // SAFETY: WorldGuard owns the rules reference for the synchronous callback.
     let rules = unsafe { &*rules_pointer };
-    let Some(value) = rules.extension_ini_value(category, type_name_hash, key) else {
+    let value = if category == crate::rules::extension_ini::EXTENSION_INI_CATEGORY_TYPE_TEXT {
+        rules.type_text_metadata(type_name_hash, key)
+    } else {
+        rules.extension_ini_value(category, type_name_hash, key)
+    };
+    let Some(value) = value else {
         return 0;
     };
     let bytes = value.as_bytes();

@@ -8,7 +8,8 @@ use crate::rules::art_data::ArtRegistry;
 use crate::rules::extension_ini::{
     EXTENSION_INI_CATEGORY_ANIM, EXTENSION_INI_CATEGORY_FEATURE,
     EXTENSION_INI_CATEGORY_PROJECTILE, EXTENSION_INI_CATEGORY_SUPERWEAPON,
-    EXTENSION_INI_CATEGORY_TECHNO, feature_section_hash, type_name_hash,
+    EXTENSION_INI_CATEGORY_TECHNO, EXTENSION_INI_CATEGORY_TYPE_TEXT,
+    EXTENSION_INI_TYPE_TEXT_KEYS, feature_section_hash, type_name_hash,
 };
 use crate::rules::ini_parser::IniFile;
 use crate::rules::ini_parser::directives::{DirectiveOptions, process_directives};
@@ -20,6 +21,7 @@ const ANIM: u8 = EXTENSION_INI_CATEGORY_ANIM;
 const PROJECTILE: u8 = EXTENSION_INI_CATEGORY_PROJECTILE;
 const SUPERWEAPON: u8 = EXTENSION_INI_CATEGORY_SUPERWEAPON;
 const FEATURE: u8 = EXTENSION_INI_CATEGORY_FEATURE;
+const TYPE_TEXT: u8 = EXTENSION_INI_CATEGORY_TYPE_TEXT;
 
 fn hash(name: &str) -> u64 {
     type_name_hash(name)
@@ -1188,4 +1190,284 @@ fn functional_feature_metadata_is_covered_by_raw_rules_identity() {
     );
     // Same value in a non-extension section does not change feature metadata.
     assert_eq!(feature(&alpha, "General", "Mode"), None);
+}
+
+// ---------------------------------------------------------------------------
+// Round 86: category 5 resolved type/ART text metadata (computed on read).
+// ---------------------------------------------------------------------------
+
+fn type_text<'a>(rules: &'a RuleSet, type_name: &str, key: &str) -> Option<&'a str> {
+    rules.type_text_metadata(hash(type_name), key)
+}
+
+/// Real rules + fixed ART fixture covering every category-5 key and its
+/// missing-value cases:
+/// * `MTNK`: rules `Image=HTNK` selects ART `[HTNK]`, which authors every ART
+///   field; rules author `Name`, `UIName`, `Image` and `Armor`.
+/// * `GHOST`: rules defaults apply (`Image=GHOST`, `Armor=none`, no
+///   `Name`/`UIName`); its own ART `[GHOST]` entry has only `Cameo=`, so the
+///   other ART `Option` fields are `None`.
+/// * `PLAIN`: no ART section at all, so every ART key is missing.
+fn type_text_fixture() -> RuleSet {
+    let rules_ini = IniFile::from_str(
+        "[VehicleTypes]\n\
+         0=MTNK\n\
+         1=GHOST\n\
+         2=PLAIN\n\
+         [MTNK]\n\
+         Strength=400\n\
+         Name=Name:MTNK\n\
+         UIName=Name:MTNKDisplay\n\
+         Image=HTNK\n\
+         Armor=heavy\n\
+         [GHOST]\n\
+         Strength=200\n\
+         [PLAIN]\n\
+         Strength=150\n",
+    );
+    let art_ini = IniFile::from_str(
+        "[HTNK]\n\
+         Image=BODY\n\
+         Cameo=cameo.shp\n\
+         AltCameo=altcameo.shp\n\
+         CameoPCX=cameo.pcx\n\
+         AltCameoPCX=altcameo.pcx\n\
+         CameoPicture=cameo.png\n\
+         AltCameoPicture=altcameo.png\n\
+         [GHOST]\n\
+         Cameo=ghosticon.shp\n",
+    );
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini)
+        .expect("resolved type/ART text fixture loads");
+    rules.install_art_data(ArtRegistry::from_ini(&art_ini));
+    rules
+}
+
+const MTNK_TYPE_TEXT: [(&str, &str); 13] = [
+    ("Id", "MTNK"),
+    ("GroupAs", "MTNK"),
+    ("Name", "Name:MTNK"),
+    ("UiName", "Name:MTNKDisplay"),
+    ("Image", "HTNK"),
+    ("Armor", "heavy"),
+    ("ArtImage", "BODY"),
+    ("Cameo", "cameo.shp"),
+    ("AltCameo", "altcameo.shp"),
+    ("CameoPCX", "cameo.pcx"),
+    ("AltCameoPCX", "altcameo.pcx"),
+    ("CameoPicture", "cameo.png"),
+    ("AltCameoPicture", "altcameo.png"),
+];
+
+#[test]
+fn type_text_metadata_exposes_resolved_object_and_art_strings() {
+    let rules = type_text_fixture();
+    let documented_keys = MTNK_TYPE_TEXT.map(|(key, _)| key);
+    assert_eq!(
+        EXTENSION_INI_TYPE_TEXT_KEYS,
+        &documented_keys[..],
+        "the documented canonical key list stays in sync with the tests"
+    );
+
+    for (key, expected) in MTNK_TYPE_TEXT {
+        assert_eq!(
+            type_text(&rules, "MTNK", key),
+            Some(expected),
+            "canonical key {key}"
+        );
+        // ASCII case-insensitive key lookup: lower, upper and mixed casing.
+        for spelling in [
+            key.to_ascii_lowercase(),
+            key.to_ascii_uppercase(),
+            format!("{}{}", &key[..1].to_ascii_lowercase(), &key[1..]),
+        ] {
+            assert_eq!(
+                type_text(&rules, "MTNK", &spelling),
+                Some(expected),
+                "key spelling {spelling} of {key}"
+            );
+        }
+    }
+
+    // Rules Image=HTNK is the ART section key (ObjectType.image); ART
+    // [HTNK] Image=BODY is the separate ArtEntry.image override.
+    assert_eq!(type_text(&rules, "MTNK", "Image"), Some("HTNK"));
+    assert_eq!(type_text(&rules, "MTNK", "ArtImage"), Some("BODY"));
+
+    // GHOST: an existing ART entry whose other optional fields are absent, and
+    // rules defaults (image defaults to the id; armor defaults to "none").
+    assert_eq!(type_text(&rules, "GHOST", "Id"), Some("GHOST"));
+    assert_eq!(type_text(&rules, "GHOST", "GroupAs"), Some("GHOST"));
+    assert_eq!(type_text(&rules, "GHOST", "Image"), Some("GHOST"));
+    assert_eq!(type_text(&rules, "GHOST", "Armor"), Some("none"));
+    assert_eq!(type_text(&rules, "GHOST", "Cameo"), Some("ghosticon.shp"));
+    for key in [
+        "Name",
+        "UiName",
+        "ArtImage",
+        "AltCameo",
+        "CameoPCX",
+        "AltCameoPCX",
+        "CameoPicture",
+        "AltCameoPicture",
+    ] {
+        assert_eq!(
+            type_text(&rules, "GHOST", key),
+            None,
+            "GHOST has no resolved {key}"
+        );
+    }
+
+    // PLAIN: no ART section at all. Object fields still resolve; every
+    // ART-sourced key is missing.
+    assert_eq!(type_text(&rules, "PLAIN", "Id"), Some("PLAIN"));
+    assert_eq!(type_text(&rules, "PLAIN", "GroupAs"), Some("PLAIN"));
+    assert_eq!(type_text(&rules, "PLAIN", "Image"), Some("PLAIN"));
+    assert_eq!(type_text(&rules, "PLAIN", "Armor"), Some("none"));
+    for key in [
+        "Name",
+        "UiName",
+        "ArtImage",
+        "Cameo",
+        "AltCameo",
+        "CameoPCX",
+        "AltCameoPCX",
+        "CameoPicture",
+        "AltCameoPicture",
+    ] {
+        assert_eq!(
+            type_text(&rules, "PLAIN", key),
+            None,
+            "PLAIN has no resolved {key}"
+        );
+    }
+
+    // Unknown key, empty key, unknown type hash and case-mismatched type hash
+    // all answer None (the type hash is byte-exact).
+    assert_eq!(type_text(&rules, "MTNK", "NotAKey"), None);
+    assert_eq!(type_text(&rules, "MTNK", ""), None);
+    assert_eq!(rules.type_text_metadata(hash("NoSuchType"), "Id"), None);
+    assert_eq!(rules.type_text_metadata(hash("mtnk"), "Id"), None);
+    assert_eq!(rules.type_text_metadata(0, "Id"), None);
+}
+
+#[test]
+fn type_text_metadata_group_as_is_the_final_resolved_selection_key() {
+    let source = "[General]\nTypeSelectUseDeploy=no\n\
+                  [VehicleTypes]\n0=ALPHA\n1=BETA\n\
+                  [ALPHA]\nGroupAs=COMMON\n\
+                  [BETA]\nGroupAs=beta\n";
+
+    // Stock (non-Ares) rules way: GroupAs is not an active override, so the
+    // selection key falls back to the rules ID even when the raw key is
+    // authored in the section.
+    let stock = {
+        let _stock_way = crate::rules::ares_switch::read_ares_way(false);
+        RuleSet::from_ini(&IniFile::from_str(source)).expect("stock rules load")
+    };
+    assert_eq!(type_text(&stock, "ALPHA", "Id"), Some("ALPHA"));
+    assert_eq!(
+        type_text(&stock, "ALPHA", "GroupAs"),
+        Some("ALPHA"),
+        "without the Ares rules way GroupAs resolves to the rules id"
+    );
+    assert_eq!(type_text(&stock, "BETA", "GroupAs"), Some("BETA"));
+
+    // Ares rules way: the authored GroupAs override is the final grouping key.
+    let ares = {
+        let _ares_way = crate::rules::ares_switch::read_ares_way(true);
+        RuleSet::from_ini(&IniFile::from_str(source)).expect("ares rules load")
+    };
+    assert_eq!(type_text(&ares, "ALPHA", "Id"), Some("ALPHA"));
+    assert_eq!(
+        type_text(&ares, "ALPHA", "GroupAs"),
+        Some("COMMON"),
+        "Ares SelectionGroup override is the resolved GroupAs value"
+    );
+    assert_eq!(type_text(&ares, "ALPHA", "groupas"), Some("COMMON"));
+    assert_eq!(
+        type_text(&ares, "BETA", "GroupAs"),
+        Some("beta"),
+        "the override keeps its authored casing"
+    );
+    assert_eq!(type_text(&ares, "BETA", "Id"), Some("BETA"));
+    assert_eq!(type_text(&ares, "BETA", "Image"), Some("BETA"));
+}
+
+#[test]
+fn type_text_metadata_is_computed_on_read_without_polluting_the_ini_store() {
+    let rules = type_text_fixture();
+    let before: Vec<_> = rules
+        .extension_ini_entries()
+        .map(|(category, type_hash, key, value)| {
+            (category, type_hash, key.to_owned(), value.to_owned())
+        })
+        .collect();
+    assert!(
+        before.iter().all(|(category, _, _, _)| *category < TYPE_TEXT),
+        "the stored extension INI map only holds categories 0-4"
+    );
+
+    for (key, expected) in MTNK_TYPE_TEXT {
+        // Every category-5 value resolves through the dedicated reader...
+        assert_eq!(type_text(&rules, "MTNK", key), Some(expected));
+        // ...but category 5 is never a stored namespace.
+        assert_eq!(
+            rules.extension_ini_value(TYPE_TEXT, hash("MTNK"), key),
+            None,
+            "category 5 must not be stored ({key})"
+        );
+        assert!(!rules.has_extension_ini(TYPE_TEXT, hash("MTNK"), key));
+    }
+
+    // Computed keys were not written into categories 0-4 either. In
+    // particular, the computed-only keys (Id, GroupAs, ArtImage, Cameo...) do
+    // not appear under the Techno or Anim stores; authored raw keys that share
+    // a name with a computed key stay exactly the raw rules text.
+    for category in [TECHNO, ANIM, PROJECTILE, SUPERWEAPON, FEATURE] {
+        for key in ["Id", "GroupAs", "ArtImage", "Cameo", "CameoPCX"] {
+            assert_eq!(
+                rules.extension_ini_value(category, hash("MTNK"), key),
+                None,
+                "computed key {key} leaked into stored category {category}"
+            );
+        }
+    }
+    assert_eq!(rules.extension_ini_value(TECHNO, hash("MTNK"), "Id"), None);
+    assert_eq!(
+        rules.extension_ini_value(TECHNO, hash("MTNK"), "GroupAs"),
+        None
+    );
+    assert_eq!(
+        rules.extension_ini_value(TECHNO, hash("MTNK"), "ArtImage"),
+        None
+    );
+    assert_eq!(
+        rules.extension_ini_value(TECHNO, hash("MTNK"), "Cameo"),
+        None
+    );
+    assert_eq!(
+        rules.extension_ini_value(TECHNO, hash("MTNK"), "Name"),
+        Some("Name:MTNK"),
+        "the Techno store keeps only the authored raw Name= text"
+    );
+    assert_eq!(
+        rules.extension_ini_value(TECHNO, hash("MTNK"), "Image"),
+        Some("HTNK"),
+        "the Techno store keeps only the authored raw Image= text"
+    );
+    // ART cameo text resolved for a vehicle is not copied into the Anim ART
+    // store (categories 1 and 5 stay isolated).
+    assert_eq!(rules.extension_ini_value(ANIM, hash("MTNK"), "Cameo"), None);
+    assert_eq!(rules.extension_ini_value(ANIM, hash("HTNK"), "Cameo"), None);
+
+    // Reading category 5 is side-effect free: the stored entry list is
+    // identical before and after the computed reads above.
+    let after: Vec<_> = rules
+        .extension_ini_entries()
+        .map(|(category, type_hash, key, value)| {
+            (category, type_hash, key.to_owned(), value.to_owned())
+        })
+        .collect();
+    assert_eq!(before, after, "category-5 reads do not mutate the store");
 }

@@ -197,6 +197,12 @@ const EXT_NATIVE_STATE: u32 = 0xA070_B1DF;
 // and committed GrantCredits totals). Older worlds hold none: every source
 // starts at sequence one with no receipts and no committed grants.
 const EXT_UI_COMMANDS_STATE: u32 = 0xA050_6ED1;
+// Round 86 C1: each saved `IniFile` carries its reserved feature sections'
+// authored key order and explicit-empty state (`IniFile::feature_state`).
+// Older worlds have no feature metadata: their stored feature values still
+// load, while keys cleared by an explicit empty read as missing rather than
+// resurrecting an earlier value.
+const FEATURE_EMPTY_STATE: u32 = 0xE621_A2A9;
 // The audited writer immediately before SuperWeapon generation.
 const PRE_SUPERWEAPON_GENERATION: u32 = 0x990D_9F3C;
 
@@ -238,7 +244,7 @@ pub fn supports(header: &GameSnapshotHeader) -> bool {
         && previous_layout(header.layout).is_some()
         && header.compatibility().matches_build()
         && SNAPSHOT_ENVELOPE_VERSION == MIGRATION_ENVELOPE_VERSION
-    && snapshot_layout() == EXT_UI_COMMANDS_STATE
+    && snapshot_layout() == FEATURE_EMPTY_STATE
 }
 
 pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout> {
@@ -337,9 +343,14 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
     const EXT_NATIVE_STATE_FIELD: (&str, &[&str]) = ("GameSnapshot", &["ext_native_state"]);
     const GENERATION_FIELD: (&str, &[&str]) = ("SuperWeaponInstance", &["generation"]);
     const EXT_COMMANDS_FIELD: (&str, &[&str]) = ("Simulation", &["ext_commands"]);
+    // Round 86 C1: feature-only explicit-empty state saved on every IniFile.
+    // Older writers stored the native fields only; their feature sections
+    // fall back to stored non-empty values (cleared keys read as missing).
+    // The manual decoder's saved shape carries this same serde struct name.
+    const FEATURE_STATE_FIELD: (&str, &[&str]) = ("IniFile", &["feature_state"]);
     macro_rules! absent_superweapon_strikes {
         ($($field:expr),* $(,)?) => {
-            &[$($field,)* DOMINATOR_MORE, NUKE_OWNER, BOLT_WEAPON, TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD]
+            &[$($field,)* DOMINATOR_MORE, NUKE_OWNER, BOLT_WEAPON, TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD, FEATURE_STATE_FIELD]
         };
     }
     macro_rules! absent {
@@ -1172,11 +1183,12 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
         PHOBOS_AIRSTRIKE_MARKER => absent![],
         BEFORE_ARES_WEAPON_MANAGERS => absent_superweapon_strikes![TEMPORAL_GUNNER, PARASITE_SLOT],
         ARES_WEAPON_MANAGERS => absent_superweapon_strikes![],
-        EXT_NATIVE_STATE => &[EXT_COMMANDS_FIELD],
-        SUPERWEAPON_STRIKES => &[TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD],
-        INFANTRY_DEATH_ANIMS => &[TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD],
-        ARES_TEMPORAL_EFFECT_VISIBILITY => &[EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD],
-        PRE_SUPERWEAPON_GENERATION => &[GENERATION_FIELD, EXT_COMMANDS_FIELD],
+        EXT_UI_COMMANDS_STATE => absent![],
+        EXT_NATIVE_STATE => &[EXT_COMMANDS_FIELD, FEATURE_STATE_FIELD],
+        SUPERWEAPON_STRIKES => &[TYPE_DEATH_ANIMS, TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD, FEATURE_STATE_FIELD],
+        INFANTRY_DEATH_ANIMS => &[TEMPORAL_EFFECT_VISIBILITY, EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD, FEATURE_STATE_FIELD],
+        ARES_TEMPORAL_EFFECT_VISIBILITY => &[EXT_NATIVE_STATE_FIELD, GENERATION_FIELD, EXT_COMMANDS_FIELD, FEATURE_STATE_FIELD],
+        PRE_SUPERWEAPON_GENERATION => &[GENERATION_FIELD, EXT_COMMANDS_FIELD, FEATURE_STATE_FIELD],
         _ => return None,
     };
     Some(save_codec::PreviousLayout {
@@ -1193,6 +1205,7 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
             | SUPERWEAPON_STRIKES
             | INFANTRY_DEATH_ANIMS
             | EXT_NATIVE_STATE
+            | EXT_UI_COMMANDS_STATE
             | PRE_SUPERWEAPON_GENERATION => &[],
             _ => &[(
                 "GameEntity",
@@ -1228,6 +1241,7 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
             | SUPERWEAPON_STRIKES
             | INFANTRY_DEATH_ANIMS
             | EXT_NATIVE_STATE
+            | EXT_UI_COMMANDS_STATE
             | PRE_SUPERWEAPON_GENERATION => &[],
             _ => &[("WeaponSlot", "BunkerAir")],
         },
@@ -1257,7 +1271,7 @@ pub fn migrate(bytes: &mut Vec<u8>) -> Result<(), MigrationError> {
     // from its own bytes, so drop that state before this decode can add to it.
     crate::sim::game_entity::clear_legacy_bomb_decode();
     let target = snapshot_layout();
-    if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION || target != EXT_UI_COMMANDS_STATE {
+    if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION || target != FEATURE_EMPTY_STATE {
         return Err(MigrationError::UnsupportedTarget(target));
     }
 
@@ -1474,7 +1488,7 @@ mod tests {
 
     #[test]
     fn the_current_writer_layout_is_the_audited_migration_target() {
-        assert_eq!(snapshot_layout(), EXT_UI_COMMANDS_STATE);
+        assert_eq!(snapshot_layout(), FEATURE_EMPTY_STATE);
         assert_ne!(snapshot_layout(), EXT_NATIVE_STATE);
     }
 
@@ -1488,7 +1502,10 @@ mod tests {
         let previous = previous_layout(EXT_NATIVE_STATE).unwrap();
         assert_eq!(
             previous.absent_fields,
-            &[("Simulation", &["ext_commands"][..])]
+            &[
+                ("Simulation", &["ext_commands"][..]),
+                ("IniFile", &["feature_state"][..]),
+            ]
         );
         assert!(previous.removed_fields.is_empty());
         assert!(previous.absent_variants.is_empty());
@@ -1502,9 +1519,13 @@ mod tests {
             old.sim.ext_commands,
             crate::sim::ext_commands::ExtensionCommandState::default()
         );
-        assert_eq!(missing.len(), 1, "only ext_commands is absent");
-        let (insert_at, width) = missing[0];
-        assert_eq!(width, 24, "empty state writes three zero-length maps");
+        let commands: Vec<_> = missing
+            .iter()
+            .copied()
+            .filter(|&(_, width)| width == 24)
+            .collect();
+        assert_eq!(commands.len(), 1, "only ext_commands has three empty maps");
+        let (insert_at, width) = commands[0];
         assert!(insert_at < bytes.len(), "ext_commands precedes envelope fields");
         let old_preamble = save_codec::serialize(&GameSnapshotPreamble {
             product_magic: SNAPSHOT_PRODUCT_MAGIC,
@@ -1525,12 +1546,24 @@ mod tests {
             ))
         ));
         assert_eq!(bytes, before);
-        // The migrated wire form is the previous bytes with 24 zero bytes at
-        // the absent field's recorded offset, and decodes as the new layout.
-        let mut converted = Vec::with_capacity(before.len() + 24);
-        converted.extend_from_slice(&before[..insert_at]);
-        converted.extend_from_slice(&[0u8; 24]);
-        converted.extend_from_slice(&before[insert_at..]);
+        // The migrated wire form is the previous bytes with zero bytes at
+        // every absent field's recorded offset, and decodes as the new layout.
+        let mut missing = missing;
+        missing.sort_by_key(|&(offset, _)| offset);
+        assert!(
+            missing.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "absent fields are distinct and in wire order"
+        );
+        let mut converted = Vec::with_capacity(
+            before.len() + missing.iter().map(|&(_, width)| width).sum::<usize>(),
+        );
+        let mut cursor = 0;
+        for (offset, width) in missing {
+            converted.extend_from_slice(&before[cursor..offset]);
+            converted.resize(converted.len() + width, 0);
+            cursor = offset;
+        }
+        converted.extend_from_slice(&before[cursor..]);
         let target_preamble = save_codec::serialize(&GameSnapshotPreamble {
             product_magic: SNAPSHOT_PRODUCT_MAGIC,
             envelope_version: SNAPSHOT_ENVELOPE_VERSION,
@@ -1655,6 +1688,7 @@ mod tests {
                 ("GameSnapshot", &["ext_native_state"][..]),
                 ("SuperWeaponInstance", &["generation"][..]),
                 ("Simulation", &["ext_commands"][..]),
+                ("IniFile", &["feature_state"][..]),
             ]
         );
         assert!(previous.removed_fields.is_empty());
@@ -1690,6 +1724,7 @@ mod tests {
                 ("GameSnapshot", &["ext_native_state"][..]),
                 ("SuperWeaponInstance", &["generation"][..]),
                 ("Simulation", &["ext_commands"][..]),
+                ("IniFile", &["feature_state"][..]),
                 ]
             );
             assert!(previous.removed_fields.is_empty());
@@ -1729,7 +1764,7 @@ mod tests {
             let mut updated = original.to_vec();
             migrate(&mut updated).unwrap();
             let migrated = GameSnapshot::read_preamble(&updated).unwrap();
-            assert_eq!(migrated.layout, EXT_UI_COMMANDS_STATE);
+            assert_eq!(migrated.layout, FEATURE_EMPTY_STATE);
             GameSnapshot::load_with_resources(&updated).unwrap();
         });
     }
@@ -1815,6 +1850,7 @@ mod tests {
                 "GameSnapshot",
                 "SuperWeaponInstance",
                 "Simulation",
+                "IniFile",
             ]
         );
         // A Building stamps all six facts; nesting them one struct deeper
@@ -1847,7 +1883,7 @@ mod tests {
         let error = migrate(&mut bytes).unwrap_err();
         assert_eq!(bytes, original);
         if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION
-        || snapshot_layout() != EXT_UI_COMMANDS_STATE
+        || snapshot_layout() != FEATURE_EMPTY_STATE
         {
             assert!(matches!(error, MigrationError::UnsupportedTarget(_)));
             return;

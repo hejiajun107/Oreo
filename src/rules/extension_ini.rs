@@ -33,8 +33,8 @@
 //! feature-only presence channel and the three-way
 //! `RuleSet::extension_ini_state`; typed validation, defaults and policy live
 //! in the managed SDK (`FeatureIniSchema` / `FeatureKey<T>` /
-//! `TypedFeatureSection`). Scenario/epoch reload rules are still not
-//! provided.
+//! `TypedFeatureSection`). Saved processed rules persist the state; scenario
+//! and epoch reload rules are still not provided.
 //!
 //! Round 86 also adds category 5: resolved, read-only type/ART **text
 //! metadata** computed on read from the loaded `ObjectType` and the bound ART
@@ -123,11 +123,14 @@
 //!   `RuleSet::extension_ini_value` still returns only non-empty text
 //!   (`None` for Empty) and `RuleSet::has_extension_ini` reports both as
 //!   authored. Categories 0-3 keep the native empty-dropping behavior.
-//!   The side channel is in-memory only, like the extension store itself: it
-//!   is not serialized, so an existing save layout is unchanged and a
-//!   restored projection reads previously cleared keys as `Missing` (never
-//!   as the cleared earlier value). Explicit-empty state across save/reload
-//!   and scenario epochs remains pending C1 work.
+//!   Binary-processed-rules persistence (Round 86 C1): `IniFile` saves each
+//!   reserved feature section's authored key order and final explicit-empty
+//!   state beside its native sections. A restored projection therefore keeps
+//!   `Empty` as `Empty` and values as `Value`, and never resurrects a cleared
+//!   earlier value. The native raw `SaveToPipe` bytes, CRC and multiplayer
+//!   digest remain unchanged. Older saves have no such metadata; their stored
+//!   non-empty values survive and previously cleared keys read as `Missing`.
+//!   Scenario/epoch reprocessing itself remains outside this read-only store.
 //! * **Host wire marker.** The Host `IniValue` callback keeps its signature.
 //!   For category 4 only an explicit empty answers required length `1` and
 //!   the one-byte NUL text [`EXTENSION_FEATURE_EMPTY_WIRE`]; missing still

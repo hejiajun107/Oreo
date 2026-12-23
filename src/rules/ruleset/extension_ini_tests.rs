@@ -1645,20 +1645,24 @@ fn functional_feature_empty_clears_are_not_resurrected_by_save_and_work_in_ares_
         ExtensionIniState::Empty
     );
 
-    // Save round trip limitation (remaining C1 reload/epoch work): the
-    // feature-only empty side channel is not serialized, so the existing save
-    // layout stays byte-compatible. What a save must never do is resurrect the
-    // cleared earlier value: the restored projection reads those keys as
-    // Missing, while non-empty values survive unchanged.
+    // Round 86 C1 persistence: saved rules retain the feature-only authored
+    // order and explicit-empty state. The binary round trip must keep Empty
+    // as Empty (never Missing or the cleared earlier value), preserve values
+    // and leave keys no layer authored Missing.
     let encoded = crate::util::save_codec::serialize(&processed).expect("encode processed rules");
     let restored: crate::rules::native_processing::ProcessedRulesLayers =
         crate::util::save_codec::deserialize(&encoded).expect("decode processed rules");
+    assert_eq!(
+        restored.ini().content_hash(),
+        processed.ini().content_hash(),
+        "the feature side channel is part of the projection identity after reload"
+    );
     let rules = RuleSet::from_processed_rules(&restored).expect("restored feature rules load");
-    assert_eq!(feature_state(&rules, "Oreo.Extensions.Demo", "Mode"), ExtensionIniState::Missing);
-    assert_eq!(feature_state(&rules, "Oreo.Extensions.Demo", "Title"), ExtensionIniState::Missing);
+    assert_eq!(feature_state(&rules, "Oreo.Extensions.Demo", "Mode"), ExtensionIniState::Empty);
+    assert_eq!(feature_state(&rules, "Oreo.Extensions.Demo", "Title"), ExtensionIniState::Empty);
     assert_eq!(
         feature_state(&rules, "Oreo.Extensions.Demo", "OnlyEmpty"),
-        ExtensionIniState::Missing
+        ExtensionIniState::Empty
     );
     assert_eq!(
         feature_state(&rules, "Oreo.Extensions.Demo", "Keep"),
@@ -1666,6 +1670,61 @@ fn functional_feature_empty_clears_are_not_resurrected_by_save_and_work_in_ares_
     );
     assert_eq!(
         feature_state(&rules, "Oreo.Extensions.Demo", "MissingKey"),
+        ExtensionIniState::Missing
+    );
+    // Case-insensitive lookups see the restored state too, and the raw
+    // value-only API still returns None for explicit empties.
+    assert_eq!(feature_state(&rules, "Oreo.Extensions.Demo", "mode"), ExtensionIniState::Empty);
+    assert_eq!(
+        rules.extension_ini_value(
+            crate::rules::extension_ini::EXTENSION_INI_CATEGORY_FEATURE,
+            crate::rules::extension_ini::feature_section_hash("Oreo.Extensions.Demo"),
+            "Mode",
+        ),
+        None
+    );
+
+    // An older writer stored no feature state. Such bytes must still decode
+    // (through the layout conversion path) with their non-empty values, and
+    // an explicit empty can never resurrect the cleared earlier value.
+    let legacy_layout = crate::util::save_codec::PreviousLayout {
+        absent_fields: &[("IniFile", &["feature_state"])],
+        removed_fields: &[],
+        absent_variants: &[],
+    };
+    let legacy = crate::util::save_codec::serialize_previous(&processed, &legacy_layout)
+        .expect("encode legacy processed rules");
+    let mut missing = Vec::new();
+    let (legacy_restored, rest) = crate::util::save_codec::deserialize_previous::<
+        crate::rules::native_processing::ProcessedRulesLayers,
+    >(&legacy, legacy_layout, &mut missing)
+    .expect("decode legacy processed rules");
+    assert!(rest.is_empty());
+    assert!(
+        !missing.is_empty() && missing.iter().all(|&(_, width)| width == 8),
+        "the absent feature-state field is supplied as an empty vector"
+    );
+    let legacy_rules =
+        RuleSet::from_processed_rules(&legacy_restored).expect("legacy feature rules load");
+    assert_eq!(
+        feature_state(&legacy_rules, "Oreo.Extensions.Demo", "Mode"),
+        ExtensionIniState::Missing,
+        "a pre-C1 save has no explicit-empty metadata and never sees the cleared value"
+    );
+    assert_eq!(
+        feature_state(&legacy_rules, "Oreo.Extensions.Demo", "Title"),
+        ExtensionIniState::Missing
+    );
+    assert_eq!(
+        feature_state(&legacy_rules, "Oreo.Extensions.Demo", "OnlyEmpty"),
+        ExtensionIniState::Missing
+    );
+    assert_eq!(
+        feature_state(&legacy_rules, "Oreo.Extensions.Demo", "Keep"),
+        ExtensionIniState::Value("still")
+    );
+    assert_eq!(
+        feature_state(&legacy_rules, "Oreo.Extensions.Demo", "MissingKey"),
         ExtensionIniState::Missing
     );
 
@@ -1734,6 +1793,110 @@ fn functional_feature_empty_clears_are_not_resurrected_by_save_and_work_in_ares_
         base
     };
     assert_eq!(feature_state(&ares, "Oreo.Extensions.Ares", "Mode"), ExtensionIniState::Value("Alpha"));
+}
+
+#[test]
+fn functional_feature_authored_order_and_revivals_survive_binary_reload() {
+    // Multiple exact spellings of one lowercase key and an empty-only section
+    // make the saved authored order observable after reload: GAMMA is authored
+    // last and clears gamma, while zeta revives the key after ZETA cleared it.
+    let mut layers = RulesLayerStack::new(IniFile::from_str(
+        "[VehicleTypes]\n\
+         0=MTNK\n\
+         [MTNK]\n\
+         Strength=400\n\
+         [Oreo.Extensions.Order]\n\
+         Alpha=one\n\
+         beta=two\n\
+         Gamma=three\n\
+         Revived=first\n\
+         EmptyOnly=\n\
+         Zeta=old\n\
+         [Oreo.Extensions.EmptyOnlySection]\n\
+         Only=\n",
+    ));
+    layers.push(
+        RulesLayerKind::LangRule,
+        IniFile::from_str(
+            "[Oreo.Extensions.Order]\n\
+             Alpha=\n\
+             gamma=second\n\
+             GAMMA=\n\
+             Revived=\n\
+             Revived=again\n\
+             ZETA=\n\
+             zeta=last\n",
+        ),
+    );
+    let processed = layers.process().expect("layered feature rules");
+    let live = RuleSet::from_processed_rules(&processed).expect("live layered rules");
+    let expected = |label: &str, rules: &RuleSet| {
+        assert_eq!(
+            feature_state(rules, "Oreo.Extensions.Order", "Alpha"),
+            ExtensionIniState::Empty,
+            "{label}: cleared base value stays empty"
+        );
+        assert_eq!(
+            feature_state(rules, "Oreo.Extensions.Order", "gamma"),
+            ExtensionIniState::Empty,
+            "{label}: GAMMA authored after gamma=second clears it"
+        );
+        assert_eq!(
+            feature_state(rules, "Oreo.Extensions.Order", "beta"),
+            ExtensionIniState::Value("two"),
+            "{label}: untouched value survives"
+        );
+        assert_eq!(
+            feature_state(rules, "Oreo.Extensions.Order", "revived"),
+            ExtensionIniState::Value("again"),
+            "{label}: latest value wins after the empty/revive sequence"
+        );
+        assert_eq!(
+            feature_state(rules, "Oreo.Extensions.Order", "emptyonly"),
+            ExtensionIniState::Empty,
+            "{label}: empty-only key stays empty"
+        );
+        assert_eq!(
+            feature_state(rules, "Oreo.Extensions.Order", "zeta"),
+            ExtensionIniState::Value("last"),
+            "{label}: later value revives a cleared key"
+        );
+        assert_eq!(
+            feature_state(rules, "Oreo.Extensions.Order", "Missing"),
+            ExtensionIniState::Missing,
+            "{label}: never-authored key remains missing"
+        );
+        assert_eq!(
+            feature_state(rules, "Oreo.Extensions.EmptyOnlySection", "Only"),
+            ExtensionIniState::Empty,
+            "{label}: authored empty-only section survives"
+        );
+    };
+    expected("live", &live);
+
+    // The serialized rules are the actual wire payload of SavedScenarioResources.
+    let encoded = crate::util::save_codec::serialize(&processed).expect("encode processed rules");
+    let restored: crate::rules::native_processing::ProcessedRulesLayers =
+        crate::util::save_codec::deserialize(&encoded).expect("decode processed rules");
+    assert_eq!(restored.content_hash(), processed.content_hash());
+    assert_eq!(
+        restored.ini().content_hash(),
+        processed.ini().content_hash(),
+        "saved feature authored order and state are part of projection identity"
+    );
+    let reloaded = RuleSet::from_processed_rules(&restored).expect("reloaded layered rules");
+    expected("reloaded", &reloaded);
+    // A second save/reload keeps the same restored projection identity (map
+    // iteration order is not part of the format's byte equality guarantee).
+    let reencoded =
+        crate::util::save_codec::serialize(&restored).expect("re-encode restored rules");
+    let twice: crate::rules::native_processing::ProcessedRulesLayers =
+        crate::util::save_codec::deserialize(&reencoded).expect("decode twice-restored rules");
+    assert_eq!(twice.ini().content_hash(), processed.ini().content_hash());
+    expected(
+        "twice-reloaded",
+        &RuleSet::from_processed_rules(&twice).expect("twice-reloaded rules"),
+    );
 }
 
 // ---------------------------------------------------------------------------

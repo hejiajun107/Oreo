@@ -97,6 +97,67 @@ fn saved_standalone_reader_body_rejects_inconsistent_indexes() {
     }
 }
 
+/// Round 86 C1: a saved `IniFile` carries reserved feature sections' authored
+/// order and final explicit-empty state. Raw sections may hold both a native
+/// earlier value and a later final empty marker; the feature channel keeps
+/// the final empty state and the binary round trip never resurrects the value.
+#[test]
+fn saved_ini_round_trips_feature_authored_state() {
+    let ini = IniFile::from_str(
+        "[General]\nBuildSpeed=.7\n\
+         [Oreo.Extensions.Raw]\n\
+         Value=old\n\
+         Value=\n\
+         Empty=\n\
+         Revived=\n\
+         Revived=new\n",
+    );
+    let section = ini.section("Oreo.Extensions.Raw").unwrap();
+    assert_eq!(
+        section.feature_authored_entries(),
+        vec![("Value", None), ("Empty", None), ("Revived", Some("new"))]
+    );
+    let bytes = save_codec::serialize(&ini).unwrap();
+    let restored: IniFile = save_codec::deserialize(&bytes).unwrap();
+    assert_eq!(restored.content_hash(), ini.content_hash());
+    assert_eq!(
+        restored
+            .section("Oreo.Extensions.Raw")
+            .unwrap()
+            .feature_authored_entries(),
+        section.feature_authored_entries()
+    );
+    let again = save_codec::serialize(&restored).unwrap();
+    let twice: IniFile = save_codec::deserialize(&again).unwrap();
+    assert_eq!(twice.content_hash(), ini.content_hash());
+    // A format without the appended field still decodes through the layout
+    // path: raw stored values survive and no final empty was recorded before C1.
+    let previous = save_codec::PreviousLayout {
+        absent_fields: &[("IniFile", &["feature_state"])],
+        removed_fields: &[],
+        absent_variants: &[],
+    };
+    let legacy = save_codec::serialize_previous(&ini, &previous).unwrap();
+    let mut missing = Vec::new();
+    let (legacy_restored, rest) =
+        save_codec::deserialize_previous::<IniFile>(&legacy, previous, &mut missing).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].1, 8, "an empty feature-state vector is appended");
+    assert_ne!(
+        legacy_restored.content_hash(),
+        ini.content_hash(),
+        "the older wire format carries no explicit-empty identity"
+    );
+    assert_eq!(
+        legacy_restored
+            .section("Oreo.Extensions.Raw")
+            .unwrap()
+            .feature_authored_entries(),
+        vec![("Value", Some("old")), ("Revived", Some("new"))]
+    );
+}
+
 /// `content_hash` is deterministic and sensitive to every value — a scalar
 /// override changes it (the gap that left a registry-only rules hash blind to
 /// map value overrides), while comment/whitespace-only differences do not.

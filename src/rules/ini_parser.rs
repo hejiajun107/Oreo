@@ -549,50 +549,140 @@ impl IniSection {
     }
 }
 
+/// Round 86 C1: feature-only explicit-empty metadata saved beside the native
+/// `IniFile` sections. It is stored for reserved feature sections only; all
+/// native section storage, hashes and `SaveToPipe` bytes stay untouched.
+/// `index` is the section's position in `IniFile::sections`; `key_order` is
+/// the feature channel's first-authored exact spelling order (values and
+/// explicit empties together), and `empty_keys` is the exact spellings whose
+/// final authored state is explicit empty.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SavedFeatureSection {
+    index: u32,
+    key_order: Vec<String>,
+    empty_keys: Vec<String>,
+}
+
 /// Physical section occurrences and their native fresh-load CRC lookup order.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone)]
 pub struct IniFile {
     sections: Vec<IniSection>,
     /// Exact first occurrences used by explicit compatibility projections.
-    #[serde(skip)]
     first_section: HashMap<String, usize>,
     /// FindPair52B620 sorts signed hashes through52B720/CRT7C8B48. Removing
     /// a section preserves this permutation instead of sorting survivors.
     /// None denotes a compatibility projection, including saved reader views.
-    #[serde(skip)]
     fresh_section_index: Option<Vec<(i32, usize)>>,
     /// The next Ares `+` key number. Only loads read it, so a saved INI,
     /// which nothing loads into again, does not keep it.
-    #[serde(skip)]
     next_iterator_key: i32,
     /// The text loaded into this INI and the Ares `[Child]:[Base]` copies
     /// charged against it. Only loads read it, like the `+` counter.
-    #[serde(skip)]
     ares_copies: ares_syntax::CopyBudget,
+}
+
+impl serde::Serialize for IniFile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut feature_state = Vec::new();
+        for (index, section) in self.sections.iter().enumerate() {
+            if !section.is_feature_section()
+                || (section.feature_key_order.is_empty() && section.feature_empty_keys.is_empty())
+            {
+                continue;
+            }
+            let index = u32::try_from(index).map_err(serde::ser::Error::custom)?;
+            feature_state.push(SavedFeatureSection {
+                index,
+                key_order: section.feature_key_order.clone(),
+                empty_keys: section.feature_empty_keys.clone(),
+            });
+        }
+        let mut state = serializer.serialize_struct("IniFile", 2)?;
+        state.serialize_field("sections", &self.sections)?;
+        state.serialize_field("feature_state", &feature_state)?;
+        state.end()
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for IniFile {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
+        #[serde(rename = "IniFile")]
         struct SavedIni {
             sections: Vec<IniSection>,
+            #[serde(default)]
+            feature_state: Vec<SavedFeatureSection>,
         }
         let saved = <SavedIni as serde::Deserialize>::deserialize(deserializer)?;
         let mut first_section = HashMap::new();
         for (index, section) in saved.sections.iter().enumerate() {
             first_section.entry(section.name.clone()).or_insert(index);
         }
-        Ok(Self {
+        let mut ini = Self {
             sections: saved.sections,
             first_section,
             fresh_section_index: None,
             next_iterator_key: 0,
             ares_copies: ares_syntax::CopyBudget::default(),
-        })
+        };
+        // The layout tracer feeds made-up feature records to learn their wire
+        // shape; validation belongs to real decodes only.
+        if !crate::util::save_codec::layout::describing() {
+            ini.restore_saved_feature_state(saved.feature_state)
+                .map_err(serde::de::Error::custom)?;
+        }
+        Ok(ini)
     }
 }
 
 impl IniFile {
+    /// Round 86 C1: reattach feature-only authored order and explicit-empty
+    /// state after decoding `SavedFeatureSection` records. Older saves have
+    /// no records and keep the legacy fallback (stored non-empty entries
+    /// only, so cleared keys read as missing rather than an earlier value).
+    fn restore_saved_feature_state(
+        &mut self,
+        saved: Vec<SavedFeatureSection>,
+    ) -> Result<(), String> {
+        let mut seen = vec![false; self.sections.len()];
+        for state in saved {
+            let index = usize::try_from(state.index)
+                .map_err(|_| "invalid saved feature section index".to_owned())?;
+            let Some(section) = self.sections.get_mut(index) else {
+                return Err("saved feature section index is out of range".into());
+            };
+            if !section.is_feature_section() || std::mem::replace(&mut seen[index], true) {
+                return Err("saved feature state names a non-feature or repeated section".into());
+            }
+            let ordered: std::collections::HashSet<&str> =
+                state.key_order.iter().map(String::as_str).collect();
+            let empties: std::collections::HashSet<&str> =
+                state.empty_keys.iter().map(String::as_str).collect();
+            // A processed projection drops an earlier value when a later
+            // pass authors an explicit empty, but a raw section keeps the
+            // native stored entry beside its final-empty marker; overlap is
+            // therefore valid, while every listed key must belong to one of
+            // the two native/feature stores.
+            if ordered.len() != state.key_order.len()
+                || empties.len() != state.empty_keys.len()
+                || !empties.is_subset(&ordered)
+                || section
+                    .entries
+                    .keys()
+                    .any(|key| !ordered.contains(key.as_str()))
+                || ordered.iter().any(|key| {
+                    !section.entries.contains_key(*key) && !empties.contains(*key)
+                })
+            {
+                return Err("invalid saved feature authored state".into());
+            }
+            section.feature_key_order = state.key_order;
+            section.feature_empty_keys = state.empty_keys;
+        }
+        Ok(())
+    }
+
     pub fn empty() -> Self {
         Self {
             sections: Vec::new(),

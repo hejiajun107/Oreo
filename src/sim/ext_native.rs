@@ -1658,9 +1658,18 @@ unsafe extern "C" fn host_type_scripts(
 ///   the older world-callback status convention).
 ///
 /// Categories are the Round 55 extension categories: 0 Techno rules, 1 Anim
-/// ART, 2 Projectile canonical authored section, 3 SuperWeapon rules; other
-/// byte values are reserved and answer `0`. Key lookup is ASCII
-/// case-insensitive, and values are the final merged raw strings.
+/// ART, 2 Projectile canonical authored section, 3 SuperWeapon rules, and
+/// (Round 86, C1 alpha) 4 functional feature sections `[Oreo.Extensions.<...>]`
+/// from the final merged rules, keyed by
+/// [`crate::rules::extension_ini::feature_section_hash`] of the
+/// ASCII-lowercased full section name rather than by a type name. Category 4
+/// needs no behavior change here: the `category` byte already allows `4` and
+/// `type_name_hash` is the generic name-hash operand. Other byte values are
+/// reserved and answer `0`. Key lookup is ASCII case-insensitive, and values
+/// are the final merged non-empty raw strings. As in categories 0-3, an
+/// authored empty value is not retained by the INI parser, so it answers `0`
+/// exactly like a missing key (documented alpha limitation: missing versus
+/// explicit empty is not yet distinguishable).
 unsafe extern "C" fn host_ini_value(
     _ctx: *mut c_void,
     category: u32,

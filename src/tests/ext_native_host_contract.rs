@@ -22,8 +22,12 @@
 //! Round 61 second slice (moved from `sim::ext_native::tests`, assertions and
 //! comments preserved; only private-state setup uses the extended facade):
 //! * `host_money_read_and_action_prevalidation_contract`
+//!
+//! Round 86: `host_ini_value_reads_final_merged_extension_metadata` also
+//! covers category 4 functional feature sections (`[Oreo.Extensions.<...>]`)
+//! through the real Host callback.
 
-use vera20k_core::rules::extension_ini::type_name_hash;
+use vera20k_core::rules::extension_ini::{feature_section_hash, type_name_hash};
 use vera20k_core::rules::ruleset::RuleSet;
 use vera20k_core::sim::arena_fixture::{clear_ground_ini, rival_arena};
 use vera20k_core::sim::ext_native::test_support as host;
@@ -97,12 +101,36 @@ fn host_ini_value_reads_final_merged_extension_metadata() {
         "[General]\nBaseUnit=AMCV\n\
          [VehicleTypes]\n0=MTNK\n\
          [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
-         AuraRange=12\nEnabled=yes\nTag=alpha\nNote=αβ\n",
+         AuraRange=12\nEnabled=yes\nTag=alpha\nNote=αβ\n\
+         [Oreo.Extensions.Mars.UI.UnitFilterBar]\n\
+         Enabled=yes\nOrder=name, count ,asc\n\
+         [Oreo.Extensions.Demo]\n\
+         Mode=Alpha\nEmptyKey=\n",
     ))
     .expect("ini-value host rules");
     let mtnk = type_name_hash("MTNK");
+    let demo = feature_section_hash("Oreo.Extensions.Demo");
+    let filter_bar = feature_section_hash("Oreo.Extensions.Mars.UI.UnitFilterBar");
     assert_eq!(rules.extension_ini_value(0, mtnk, "AuraRange"), Some("12"));
     assert_eq!(rules.extension_ini_value(0, mtnk, "Tag"), Some("alpha"));
+    // Round 86 (C1 alpha): category 4 retains final merged functional feature
+    // sections keyed by FNV-1a of the ASCII-lowercased full section name.
+    assert_eq!(rules.extension_ini_value(4, demo, "Mode"), Some("Alpha"));
+    assert_eq!(
+        rules.extension_ini_value(4, demo, "mode"),
+        Some("Alpha"),
+        "feature key lookup is ASCII case-insensitive"
+    );
+    assert_eq!(
+        rules.extension_ini_value(4, filter_bar, "ORDER"),
+        Some("name, count ,asc"),
+        "raw list spacing is preserved"
+    );
+    assert_eq!(
+        rules.extension_ini_value(4, demo, "EmptyKey"),
+        None,
+        "authored empty value is not retained (documented alpha limitation)"
+    );
     let mut sim = Simulation::new();
     let key = b"AuraRange";
     let mut out = [0u8; 32];
@@ -150,6 +178,84 @@ fn host_ini_value_reads_final_merged_extension_metadata() {
         assert_eq!(note_required, "αβ".len() as i32);
         assert_eq!(note_written, note_required);
         assert_eq!(&note[..note_written as usize], "αβ".as_bytes());
+        // Round 86 (C1 alpha): category 4 reads functional feature sections
+        // through this same callback. The hash operand is the
+        // feature-section hash (lowercased full section name), not a type
+        // name; keys are ASCII case-insensitive and values are raw strings.
+        let mut mode = [0u8; 16];
+        let mode_written =
+            host::host_ini_value(4, demo, b"mode", IniValueBuffer::Buffer(&mut mode[..]));
+        assert_eq!(mode_written, 5, "Mode=Alpha requires five UTF-8 bytes");
+        assert_eq!(&mode[..mode_written as usize], b"Alpha");
+        let order_required = "name, count ,asc".len() as i32;
+        assert_eq!(
+            host::host_ini_value(4, filter_bar, b"ORDER", IniValueBuffer::Sizing),
+            order_required,
+            "feature keys are ASCII case-insensitive"
+        );
+        let mut order = [0u8; 32];
+        let order_written = host::host_ini_value(
+            4,
+            filter_bar,
+            b"ORDER",
+            IniValueBuffer::Buffer(&mut order[..]),
+        );
+        assert_eq!(order_written, order_required);
+        assert_eq!(
+            &order[..order_written as usize],
+            b"name, count ,asc",
+            "feature values are final merged raw strings"
+        );
+        assert_eq!(
+            host::host_ini_value(
+                4,
+                type_name_hash("Oreo.Extensions.Demo"),
+                b"Mode",
+                IniValueBuffer::Sizing
+            ),
+            0,
+            "the raw-cased section name is not the feature lookup hash"
+        );
+        assert_eq!(
+            host::host_ini_value(
+                4,
+                feature_section_hash("OREO.EXTENSIONS.DEMO"),
+                b"Mode",
+                IniValueBuffer::Sizing
+            ),
+            5,
+            "section names hash ASCII-case-insensitively"
+        );
+        assert_eq!(
+            host::host_ini_value(4, demo, b"MissingKey", IniValueBuffer::Sizing),
+            0,
+            "a missing feature key answers missing"
+        );
+        assert_eq!(
+            host::host_ini_value(4, demo, b"EmptyKey", IniValueBuffer::Sizing),
+            0,
+            "an authored empty value answers missing (alpha limitation)"
+        );
+        assert_eq!(
+            host::host_ini_value(4, mtnk, key, IniValueBuffer::Sizing),
+            0,
+            "a type-name hash does not alias category 4"
+        );
+        assert_eq!(
+            host::host_ini_value(0, demo, b"Mode", IniValueBuffer::Sizing),
+            0,
+            "a feature-section hash does not alias the Techno category"
+        );
+        assert_eq!(
+            host::host_ini_value(
+                4,
+                feature_section_hash("Oreo.Extensions.NotAuthored"),
+                key,
+                IniValueBuffer::Sizing
+            ),
+            0,
+            "an unauthored feature section answers missing"
+        );
         // Missing key / unknown type / reserved category all answer 0.
         let missing_key = b"NotAuthored";
         assert_eq!(
@@ -168,7 +274,7 @@ fn host_ini_value_reads_final_merged_extension_metadata() {
             "an unknown type hash is missing"
         );
         assert_eq!(
-            host::host_ini_value(4, mtnk, key, IniValueBuffer::Sizing),
+            host::host_ini_value(5, mtnk, key, IniValueBuffer::Sizing),
             0,
             "a reserved category byte answers missing"
         );

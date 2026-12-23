@@ -75,8 +75,9 @@ pub use sound_names::{SoundName, SoundNameId, SoundNames};
 /// Round 55: extension INI category bytes, shared with
 /// [`crate::rules::extension_ini`] and the Host's type-kind mapping.
 pub use crate::rules::extension_ini::{
-    EXTENSION_INI_CATEGORY_ANIM, EXTENSION_INI_CATEGORY_PROJECTILE,
-    EXTENSION_INI_CATEGORY_SUPERWEAPON, EXTENSION_INI_CATEGORY_TECHNO,
+    EXTENSION_INI_CATEGORY_ANIM, EXTENSION_INI_CATEGORY_FEATURE,
+    EXTENSION_INI_CATEGORY_PROJECTILE, EXTENSION_INI_CATEGORY_SUPERWEAPON,
+    EXTENSION_INI_CATEGORY_TECHNO,
 };
 
 #[cfg(any(test, feature = "test-support"))]

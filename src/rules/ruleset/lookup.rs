@@ -1511,10 +1511,16 @@ impl RuleSet {
     ///   [`EXTENSION_INI_CATEGORY_PROJECTILE`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_PROJECTILE)
     ///   (`2`) or
     ///   [`EXTENSION_INI_CATEGORY_SUPERWEAPON`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_SUPERWEAPON)
-    ///   (`3`).
-    /// * `type_name_hash`: FNV-1a 64-bit hash of the canonical type name, as
-    ///   [`crate::rules::extension_ini::type_name_hash`] computes it and as
-    ///   Host `TypeNameHash` reports it.
+    ///   (`3`) or
+    ///   [`EXTENSION_INI_CATEGORY_FEATURE`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_FEATURE)
+    ///   (`4`, Round 86 C1 alpha: raw strings of final merged
+    ///   `[Oreo.Extensions.<...>]` functional feature sections).
+    /// * `type_name_hash`: for categories 0-3, FNV-1a 64-bit hash of the
+    ///   canonical type name, as [`crate::rules::extension_ini::type_name_hash`]
+    ///   computes it and as Host `TypeNameHash` reports it. For category 4 it
+    ///   is [`crate::rules::extension_ini::feature_section_hash`]: FNV-1a
+    ///   64-bit over the ASCII-lowercased full feature section name (the Host
+    ///   `IniValue` callback's name-hash operand carries it there).
     /// * `key`: looked up ASCII case-insensitively; the value is returned
     ///   verbatim as the final INI store holds it.
     ///
@@ -1522,7 +1528,10 @@ impl RuleSet {
     /// [`Self::install_art_data`] when ART is bound). It is read-only
     /// thereafter: callers get one immutable final value per type, shared by
     /// every object of that type, and a type conversion reads the new type's
-    /// own entry. Values are not re-read from disk at runtime.
+    /// own entry. Values are not re-read from disk at runtime. Category 4
+    /// follows the same lifetime (built once with the rules, read-only raw
+    /// strings); it does not distinguish a missing key from an authored empty
+    /// value yet (C1 alpha limitation).
     pub fn extension_ini_value(
         &self,
         category: u8,

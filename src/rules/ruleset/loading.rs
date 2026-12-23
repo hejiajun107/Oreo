@@ -9,8 +9,8 @@ use crate::rules::crate_rules::CrateRules;
 use crate::rules::error::RulesError;
 use crate::rules::extension_ini::{
     EXTENSION_INI_CATEGORY_PROJECTILE, EXTENSION_INI_CATEGORY_SUPERWEAPON,
-    EXTENSION_INI_CATEGORY_TECHNO, ExtensionIniKey, retain_section_entries,
-    type_name_hash as type_name_fnv,
+    EXTENSION_INI_CATEGORY_TECHNO, ExtensionIniKey, retain_feature_sections,
+    retain_section_entries, type_name_hash as type_name_fnv,
 };
 use crate::rules::ini_parser::{IniFile, IniSection};
 use crate::rules::ini_value::NPATCH_ACTION_NAMES;
@@ -1461,6 +1461,12 @@ impl RuleSet {
             std::collections::HashMap::new();
         // Round 55: generic extension INI metadata ([`crate::rules::extension_ini`]).
         let mut extension_ini: BTreeMap<ExtensionIniKey, String> = BTreeMap::new();
+        // Round 86 (C1 alpha): read-only functional feature sections from the
+        // final merged rules (`[Oreo.Extensions.<...>]`, category 4). The
+        // processed projection already folded same-spelled layers in pass
+        // order; `feature_section_hash` keys by the ASCII-lowercased full
+        // section name and excludes every section outside the namespace.
+        retain_feature_sections(&mut extension_ini, ini);
         let mut object_index: LookupMap<String, TypeHandle> = LookupMap::default();
         let mut object_category_index: CategoryIndex<TypeHandle> = CategoryIndex::default();
         let mut type_array_indices: CategoryIndex<i32> = CategoryIndex::default();

@@ -26,10 +26,18 @@
 //! [`RuleSet::extension_ini_value`](crate::rules::ruleset::RuleSet::extension_ini_value)
 //! (or [`RuleSet::has_extension_ini`](crate::rules::ruleset::RuleSet::has_extension_ini)).
 //!
+//! Round 86 adds the first C1 alpha slice: official read-only functional
+//! feature sections (`[Oreo.Extensions.<...>]`, category 4) read as raw
+//! strings from the final merged rules. See "Functional feature sections"
+//! below. This is a deliberately narrow alpha: typed validation,
+//! missing-versus-explicit-empty distinction and scenario/epoch reload rules
+//! are not provided.
+//!
 //! ## Categories
 //!
-//! The category bytes line up with the Host's extension type kinds
-//! (`sim::ext_native` script/extension categories):
+//! The category bytes 0-3 line up with the Host's extension type kinds
+//! (`sim::ext_native` script/extension categories); category 4 is the
+//! functional feature-section namespace:
 //!
 //! | byte | constant | populated from |
 //! |------|----------|----------------|
@@ -37,16 +45,88 @@
 //! | 1 | [`EXTENSION_INI_CATEGORY_ANIM`] | ART INI sections of allocated AnimTypes, bound by [`RuleSet::install_art_data`](crate::rules::ruleset::RuleSet::install_art_data) |
 //! | 2 | [`EXTENSION_INI_CATEGORY_PROJECTILE`] | rules INI sections of Bullet/Projectile types (weapon `Projectile=` references and `[Projectiles]`) |
 //! | 3 | [`EXTENSION_INI_CATEGORY_SUPERWEAPON`] | rules INI sections of registered `[SuperWeaponTypes]` |
+//! | 4 | [`EXTENSION_INI_CATEGORY_FEATURE`] | final merged rules INI sections whose full name starts ASCII-case-insensitively with `Oreo.Extensions.`, keyed by [`feature_section_hash`] of the ASCII-lowercased full section name |
 //!
-//! Other category bytes are reserved and currently always answer `None`.
+//! Category bytes other than `0..=4` are reserved and currently always answer
+//! `None`.
 //! Anims live in ART: their rules `[Animations]` section only registers the
 //! name; the section body is read from ART (`artmd.ini`), so their metadata
 //! is retained from the bound ART registry and not from the rules text.
 //!
+//! ## Functional feature sections (Round 86, C1 alpha)
+//!
+//! Extension packs that own functional settings (instead of per-type
+//! metadata) author them in their own namespaced rules sections:
+//!
+//! ```ini
+//! [Oreo.Extensions.Mars.UI.UnitFilterBar]
+//! Enabled=yes
+//! Order=name, count ,asc
+//! [Oreo.Extensions.Demo]
+//! Mode=Alpha
+//! ```
+//!
+//! * **Convention.** The full section name, without brackets, is
+//!   `Oreo.Extensions.<...>` and must be authored in the final merged rules
+//!   (base rules, language/mode/map layers, `$Include` and `$Inherits`
+//!   processed as for every other rules section). The namespace is reserved
+//!   for extension feature settings; an extension does not scan files and
+//!   does not read anything private. The SDK form is
+//!   `ExtensionContext.TryReadFeatureIni(section, key, out value)` with the
+//!   section name spelled as inside the brackets.
+//! * **Which sections are retained.** Every rules section whose
+//!   ASCII-lowercased full name starts with `oreo.extensions.` is retained
+//!   under category 4. Matching the prefix is ASCII case-insensitive and the
+//!   whole name is compared, so `[Oreo.Extensions.Demo]`,
+//!   `[OREO.EXTENSIONS.DEMO]` and `[oreo.extensions.demo]` are the same
+//!   feature namespace, while `[Oreo.Extensions]`, `[Oreo.ExtensionsX.Demo]`
+//!   and `[Other.Oreo.Extensions.Demo]` are ordinary rules sections and are
+//!   not retained by this channel. Unlike categories 0-3 the section does not
+//!   have to be registered as a type: the `Oreo.Extensions.` prefix is the
+//!   registration.
+//! * **Section hash.** The store key for category 4 is
+//!   [`feature_section_hash`]: FNV-1a 64-bit over the **ASCII-lowercased full
+//!   section name** (the same FNV-1a function as [`type_name_hash`], fed the
+//!   lowercase name). The original section casing therefore never matters,
+//!   and the Host `IniValue` callback's name-hash operand carries this
+//!   feature-section hash when its category is 4. It is not a type name and
+//!   never aliases a type entry: categories remain isolated.
+//! * **Keys and values.** Keys are ASCII case-insensitive exactly as in
+//!   categories 0-3 (lowercased into the store, last stored spelling wins).
+//!   Values are the final merged non-empty raw strings, verbatim apart from
+//!   the INI parser's surrounding-whitespace/comment removal: no type, range
+//!   or enumeration validation is done here, and lists stay raw comma
+//!   strings. All raw entries of the section are retained, including
+//!   engine-looking keys; the reader decides which keys it declares.
+//! * **Alpha limitation: empty is indistinguishable from missing.** The INI
+//!   parser does not store empty values, so an authored `Key=` is not
+//!   retained and reads back exactly like an absent key (`None` in Rust,
+//!   `Missing` in the SDK). An empty override in a later layer likewise does
+//!   not clear an earlier non-empty value. Distinguishing a missing key from
+//!   an explicit empty value is part of the full C1 target and is **not**
+//!   claimed by this slice.
+//! * **Duplicates and layers.** Retention runs over the processed final
+//!   projection (`ProcessedRulesLayers::ini`), not over raw files. Layers
+//!   that spell a section name identically are already folded into one final
+//!   section in pass order; later values replace earlier ones, and a later
+//!   layer's key with a new casing is appended so it is the last occurrence
+//!   for the case-insensitive lookup. Sections whose names differ only in
+//!   ASCII case are distinct native INI sections and stay distinct in the
+//!   projection; they hash to the same feature key, so they are visited in
+//!   the projection's stored section order (first-seen order) and a key in a
+//!   later visited section overwrites the earlier one. The result is always
+//!   deterministic for a given layer stack.
+//! * **Lifetime.** Like categories 0, 2 and 3, category 4 is built once when
+//!   the [`RuleSet`](crate::rules::ruleset::RuleSet) is projected from the
+//!   processed rules and is read-only thereafter; values are not re-read from
+//!   disk at runtime, and this slice defines no scenario/epoch reload API.
+//!
 //! ## Key and value canonicalization
 //!
-//! * Only sections of registered/allocated types are retained. Arbitrary
-//!   unregistered sections are never copied.
+//! * For categories 0-3 only sections of registered/allocated types are
+//!   retained; arbitrary unregistered sections are never copied. Category 4
+//!   is the explicit exception: every rules section in the reserved
+//!   `Oreo.Extensions.` namespace is retained as described above.
 //! * All raw entries of a retained section are copied, including engine keys
 //!   such as `Strength=` and directive keys such as `$Inherits=`. The reader
 //!   decides which keys it declares; the engine does not filter by semantics.
@@ -54,7 +134,8 @@
 //!   are already removed by the INI parser, lists stay raw comma strings
 //!   (`a, b ,c` keeps its spacing), and empty values are not stored by the
 //!   INI parser, so an authored `Key=` is indistinguishable from a missing
-//!   key (`None`). Every other value is kept verbatim, case included.
+//!   key (`None`). This is also the documented C1 alpha limitation for
+//!   category 4. Every other value is kept verbatim, case included.
 //! * Lookup is ASCII case-insensitive on the key. The value retained for a
 //!   lowercase key is the value of the **last** exact spelling encountered
 //!   when walking the final section in its stored key order (Round 58, QA
@@ -93,23 +174,29 @@
 //!   the authored section that holds entries); superweapons use the registry
 //!   id; AnimTypes use the allocated native AnimType name and require the
 //!   exact-named ART section.
+//!   Functional feature sections (category 4) instead use
+//!   [`feature_section_hash`], the same FNV-1a 64-bit function over the
+//!   ASCII-lowercased full section name rather than over a type name.
 //!
 //! ## Identity
 //!
-//! Rules-authored sections (categories 0, 2, 3) are already covered by the
+//! Rules-authored sections (categories 0, 2, 3 and 4, including the
+//! functional `[Oreo.Extensions.<...>]` sections) are already covered by the
 //! rules layer stack's raw content hash, which [`RuleSet::source_ini_hash`]
 //! and [`RuleSet::simulation_config_hash`] fold, and by the multiplayer rules
-//! digest over the raw rules/mode INIs. Changing a retained custom key
-//! therefore changes those identities without double-folding it into a typed
-//! field hash. ART-authored Anim metadata is not part of the rules source
-//! hash, so [`RuleSet::simulation_config_hash`] additionally folds the sorted
-//! category-1 entries when any are present; the multiplayer digest already
-//! hashes the raw ART source. See
+//! digest over the raw rules/mode INIs. Changing a retained custom key or a
+//! functional feature value therefore changes those identities through the
+//! raw rules text without double-folding it into a typed field hash;
+//! the rules-authored categories 0, 2, 3 and 4 are not ART inputs and are not
+//! folded as category-1 entries. ART-authored Anim metadata is not part of
+//! the rules source hash, so [`RuleSet::simulation_config_hash`] additionally
+//! folds the sorted category-1 entries when any are present; the multiplayer
+//! digest already hashes the raw ART source. See
 //! [`RuleSet::extension_ini_value`](crate::rules::ruleset::RuleSet::extension_ini_value).
 
 use std::collections::BTreeMap;
 
-use crate::rules::ini_parser::IniSection;
+use crate::rules::ini_parser::{IniFile, IniSection};
 
 /// Extension INI category for Techno/object types: Infantry, Vehicle,
 /// Aircraft and Building registrations (`[InfantryTypes]`, `[VehicleTypes]`,
@@ -132,7 +219,26 @@ pub const EXTENSION_INI_CATEGORY_PROJECTILE: u8 = 2;
 /// Host's SuperWeapon kind (`3`).
 pub const EXTENSION_INI_CATEGORY_SUPERWEAPON: u8 = 3;
 
+/// Round 86 (C1 alpha): extension INI category for functional feature
+/// sections. Populated from every final merged rules section whose full name
+/// starts ASCII-case-insensitively with `Oreo.Extensions.` (the convention is
+/// `[Oreo.Extensions.<...>]`), and keyed by [`feature_section_hash`] of the
+/// ASCII-lowercased full section name rather than by a type name. Values are
+/// the final merged non-empty raw strings. Category `4`; the Host `IniValue`
+/// callback's `type_name_hash` operand carries the feature-section hash for
+/// this category. See the module docs for the alpha limitations
+/// (missing-versus-explicit-empty is not yet distinguishable).
+pub const EXTENSION_INI_CATEGORY_FEATURE: u8 = 4;
+
+/// Lowercase form of the reserved functional feature section namespace. The
+/// comparison is ASCII-case-insensitive by lowercasing the authored full
+/// section name with [`str::to_ascii_lowercase`].
+const FEATURE_SECTION_PREFIX: &str = "oreo.extensions.";
+
 /// Sorted store key: `(category, type-name FNV-1a hash, lowercase key)`.
+///
+/// For category [`EXTENSION_INI_CATEGORY_FEATURE`] the middle field is
+/// [`feature_section_hash`] of the section name instead of a type-name hash.
 pub type ExtensionIniKey = (u8, u64, String);
 
 /// FNV-1a 64-bit hash of a type name, matching Host `TypeNameHash`
@@ -146,6 +252,62 @@ pub fn type_name_hash(name: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// Round 86: FNV-1a 64-bit hash of a functional feature section name, matching
+/// the Host/SDK feature-section hash. The **full** section name (as written
+/// inside the brackets, without the brackets) is ASCII-lowercased first and
+/// then hashed with the same FNV-1a function as [`type_name_hash`]. Section
+/// spelling therefore never changes the key:
+/// `feature_section_hash("Oreo.Extensions.Demo") ==
+/// feature_section_hash("oreo.extensions.demo")`, which is
+/// [`type_name_hash`] of `"oreo.extensions.demo"`.
+pub fn feature_section_hash(name: &str) -> u64 {
+    type_name_hash(&name.to_ascii_lowercase())
+}
+
+/// Round 86 (C1 alpha): retain every final merged rules section in the
+/// reserved `[Oreo.Extensions.<...>]` namespace under
+/// [`EXTENSION_INI_CATEGORY_FEATURE`].
+///
+/// Sections are visited in `ini.section_names()` order (the processed
+/// projection's stored first-seen section order). A section is retained when
+/// its ASCII-lowercased full name starts with `oreo.extensions.`; its store
+/// hash is [`feature_section_hash`] of that name. Every raw entry of the
+/// section is copied through [`retain_section_entries`], so keys are ASCII
+/// case-insensitive with the last stored spelling winning and values are the
+/// final merged non-empty raw strings.
+///
+/// The INI passed here is the processed final projection
+/// (`ProcessedRulesLayers::ini`), where passes sharing an exact section
+/// spelling have already been folded in layer order. Section names that
+/// differ only in ASCII case remain separate projection sections but hash to
+/// the same feature key; visiting them in stored order lets the later section
+/// overwrite colliding lowercased keys, deterministically for a given layer
+/// stack. Native duplicate sections/keys inside one pass are likewise
+/// resolved by the projection's selected final section before this copy.
+///
+/// Empty values are not stored by the INI parser, so `Key=` is skipped; the
+/// missing-versus-explicit-empty distinction is a documented alpha limitation
+/// and not claimed here.
+pub(crate) fn retain_feature_sections(
+    store: &mut BTreeMap<ExtensionIniKey, String>,
+    ini: &IniFile,
+) {
+    for name in ini.section_names() {
+        if !name.to_ascii_lowercase().starts_with(FEATURE_SECTION_PREFIX) {
+            continue;
+        }
+        let Some(section) = ini.section(name) else {
+            continue;
+        };
+        retain_section_entries(
+            store,
+            EXTENSION_INI_CATEGORY_FEATURE,
+            feature_section_hash(name),
+            section,
+        );
+    }
 }
 
 /// Retain one raw key/value pair under `(category, type_name_hash, key)`.

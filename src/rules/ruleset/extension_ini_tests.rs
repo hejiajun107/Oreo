@@ -6,8 +6,9 @@
 
 use crate::rules::art_data::ArtRegistry;
 use crate::rules::extension_ini::{
-    EXTENSION_INI_CATEGORY_ANIM, EXTENSION_INI_CATEGORY_PROJECTILE,
-    EXTENSION_INI_CATEGORY_SUPERWEAPON, EXTENSION_INI_CATEGORY_TECHNO, type_name_hash,
+    EXTENSION_INI_CATEGORY_ANIM, EXTENSION_INI_CATEGORY_FEATURE,
+    EXTENSION_INI_CATEGORY_PROJECTILE, EXTENSION_INI_CATEGORY_SUPERWEAPON,
+    EXTENSION_INI_CATEGORY_TECHNO, feature_section_hash, type_name_hash,
 };
 use crate::rules::ini_parser::IniFile;
 use crate::rules::ini_parser::directives::{DirectiveOptions, process_directives};
@@ -18,6 +19,7 @@ const TECHNO: u8 = EXTENSION_INI_CATEGORY_TECHNO;
 const ANIM: u8 = EXTENSION_INI_CATEGORY_ANIM;
 const PROJECTILE: u8 = EXTENSION_INI_CATEGORY_PROJECTILE;
 const SUPERWEAPON: u8 = EXTENSION_INI_CATEGORY_SUPERWEAPON;
+const FEATURE: u8 = EXTENSION_INI_CATEGORY_FEATURE;
 
 fn hash(name: &str) -> u64 {
     type_name_hash(name)
@@ -25,6 +27,10 @@ fn hash(name: &str) -> u64 {
 
 fn value<'a>(rules: &'a RuleSet, category: u8, type_name: &str, key: &str) -> Option<&'a str> {
     rules.extension_ini_value(category, hash(type_name), key)
+}
+
+fn feature<'a>(rules: &'a RuleSet, section: &str, key: &str) -> Option<&'a str> {
+    rules.extension_ini_value(FEATURE, feature_section_hash(section), key)
 }
 
 #[test]
@@ -793,4 +799,393 @@ fn extension_metadata_enters_rules_and_save_identity() {
         IniFile::from_str("[FIRE]\nEnd=20\nAuraRange=7\n").multiplayer_digest(),
         IniFile::from_str("[FIRE]\nEnd=20\nAuraRange=8\n").multiplayer_digest(),
     );
+}
+
+#[test]
+fn functional_feature_sections_are_retained_read_only_under_category_four() {
+    // Round 86 (C1 alpha): `[Oreo.Extensions.<...>]` sections are read-only
+    // raw strings under category 4, keyed by FNV-1a of the ASCII-lowercased
+    // full section name. Reference hashes below were computed independently
+    // and are also pinned by the managed SDK harness.
+    const DEMO_HASH: u64 = 0x7163_2d9e_1394_42c9;
+    const FILTER_HASH: u64 = 0x5cc4_29e2_6dd3_2db6;
+    const MIXED_HASH: u64 = 0x0c99_48f3_dd28_dcf9;
+
+    let ini = IniFile::from_str(
+        "[General]\n\
+         SomeKey=1\n\
+         [VehicleTypes]\n\
+         0=MTNK\n\
+         [MTNK]\n\
+         Strength=400\n\
+         AuraRange=5\n\
+         [Oreo.Extensions.Mars.UI.UnitFilterBar]\n\
+         Enabled=yes\n\
+         ShowCount=true\n\
+         Order=name, count ,asc\n\
+         Threshold=5\n\
+         [Oreo.Extensions.Demo]\n\
+         Mode=Alpha\n\
+         Title=Demo Feature\n\
+         EmptyKey=\n\
+         [oReO.eXtEnSiOnS.Mixed.Case]\n\
+         Value=kept\n\
+         [Oreo.Extensions]\n\
+         NotAFeature=1\n\
+         [Oreo.ExtensionsX.Demo]\n\
+         NotAFeature=2\n\
+         [OreoExtension.Demo]\n\
+         NotAFeature=3\n\
+         [Other.Oreo.Extensions.Demo]\n\
+         NotAFeature=4\n",
+    );
+    let rules = RuleSet::from_ini(&ini).expect("feature sections load");
+
+    // `feature_section_hash` is the existing FNV-1a over the ASCII-lowercased
+    // full section name. Original section casing never changes the hash.
+    assert_eq!(feature_section_hash("Oreo.Extensions.Demo"), DEMO_HASH);
+    assert_eq!(feature_section_hash("oreo.extensions.demo"), DEMO_HASH);
+    assert_eq!(feature_section_hash("OREO.EXTENSIONS.DEMO"), DEMO_HASH);
+    assert_eq!(type_name_hash("oreo.extensions.demo"), DEMO_HASH);
+    assert_eq!(
+        feature_section_hash("Oreo.Extensions.Mars.UI.UnitFilterBar"),
+        FILTER_HASH
+    );
+    assert_eq!(
+        feature_section_hash("oreo.extensions.mars.ui.unitfilterbar"),
+        FILTER_HASH
+    );
+    assert_eq!(
+        feature_section_hash("oReO.eXtEnSiOnS.Mixed.Case"),
+        MIXED_HASH
+    );
+    // ASCII case folding, not the byte-exact type-name hash: `UI` folds too.
+    assert_eq!(
+        feature_section_hash("Oreo.Extensions.UI"),
+        0x3813_e40e_953f_bec0
+    );
+    assert_ne!(
+        type_name_hash("Oreo.Extensions.UI"),
+        feature_section_hash("Oreo.Extensions.UI")
+    );
+    assert_ne!(type_name_hash("Oreo.Extensions.Demo"), DEMO_HASH);
+    // Only ASCII letters fold; other characters are hashed as their UTF-8
+    // bytes, the same as the managed `ExtensionContext.FeatureSectionHash`.
+    assert_eq!(
+        feature_section_hash("Oreo.Extensions.\u{00c4}PI.\u{6f14}\u{793a}"),
+        0xfc86_5350_9e4b_ea69
+    );
+
+    // Canonical mixed-case feature section and its keys.
+    let filter_bar = "Oreo.Extensions.Mars.UI.UnitFilterBar";
+    assert_eq!(feature(&rules, filter_bar, "Enabled"), Some("yes"));
+    for key in ["enabled", "ENABLED", "EnAbLeD"] {
+        assert_eq!(
+            feature(&rules, filter_bar, key),
+            Some("yes"),
+            "case-insensitive key {key}"
+        );
+    }
+    assert!(rules.has_extension_ini(FEATURE, FILTER_HASH, "enabled"));
+    // Raw strings stay raw: booleans, numbers and comma-list spacing included.
+    assert_eq!(feature(&rules, filter_bar, "ShowCount"), Some("true"));
+    assert_eq!(
+        feature(&rules, filter_bar, "Order"),
+        Some("name, count ,asc")
+    );
+    assert_eq!(feature(&rules, filter_bar, "Threshold"), Some("5"));
+    assert_eq!(
+        feature(&rules, "oreo.extensions.mars.ui.unitfilterbar", "order"),
+        Some("name, count ,asc")
+    );
+    assert_eq!(
+        feature(&rules, "OREO.EXTENSIONS.MARS.UI.UNITFILTERBAR", "ORDER"),
+        Some("name, count ,asc")
+    );
+    assert_eq!(
+        rules.extension_ini_value(FEATURE, FILTER_HASH, "Enabled"),
+        Some("yes")
+    );
+    // The raw cased section name is not the lookup hash: the hash is always
+    // taken over the lowercased full name.
+    assert_eq!(
+        rules.extension_ini_value(
+            FEATURE,
+            type_name_hash("Oreo.Extensions.Mars.UI.UnitFilterBar"),
+            "Enabled",
+        ),
+        None
+    );
+
+    // `[Oreo.Extensions.Demo]`.
+    assert_eq!(feature(&rules, "Oreo.Extensions.Demo", "Mode"), Some("Alpha"));
+    assert_eq!(feature(&rules, "oreo.extensions.demo", "mode"), Some("Alpha"));
+    assert_eq!(feature(&rules, "OREO.EXTENSIONS.DEMO", "MODE"), Some("Alpha"));
+    assert_eq!(
+        feature(&rules, "Oreo.Extensions.Demo", "Title"),
+        Some("Demo Feature")
+    );
+    assert_eq!(
+        rules.extension_ini_value(FEATURE, DEMO_HASH, "Mode"),
+        Some("Alpha")
+    );
+    assert_eq!(
+        rules.extension_ini_value(FEATURE, type_name_hash("Oreo.Extensions.Demo"), "Mode"),
+        None
+    );
+
+    // Section names match the namespace and hash ASCII-case-insensitively,
+    // including a mixed-case prefix and feature name.
+    assert_eq!(
+        feature(&rules, "Oreo.Extensions.Mixed.Case", "Value"),
+        Some("kept")
+    );
+    assert_eq!(
+        feature(&rules, "oreo.extensions.mixed.case", "value"),
+        Some("kept")
+    );
+    assert_eq!(
+        feature(&rules, "OREO.EXTENSIONS.MIXED.CASE", "VALUE"),
+        Some("kept")
+    );
+    assert_eq!(
+        rules.extension_ini_value(FEATURE, MIXED_HASH, "value"),
+        Some("kept")
+    );
+
+    // Missing key -> None. Explicitly empty value -> None as well: this is
+    // the documented C1 alpha limitation (the parser does not retain `Key=`).
+    assert_eq!(feature(&rules, "Oreo.Extensions.Demo", "MissingKey"), None);
+    assert!(!rules.has_extension_ini(FEATURE, DEMO_HASH, "MissingKey"));
+    assert_eq!(feature(&rules, "Oreo.Extensions.Demo", "EmptyKey"), None);
+    assert_eq!(feature(&rules, "Oreo.Extensions.Demo", "EMPTYKEY"), None);
+    assert!(!rules.has_extension_ini(FEATURE, DEMO_HASH, "EmptyKey"));
+    assert_eq!(
+        feature(&rules, "Oreo.Extensions.NotAuthored", "Mode"),
+        None
+    );
+
+    // Only namespaced rules sections reach category 4. Near-miss sections are
+    // ordinary rules sections, not features.
+    let feature_entries: Vec<_> = rules
+        .extension_ini_entries()
+        .filter(|(category, _, _, _)| *category == FEATURE)
+        .collect();
+    assert_eq!(feature_entries.len(), 7, "{feature_entries:?}");
+    let mut sorted = feature_entries.clone();
+    sorted.sort_unstable();
+    assert_eq!(feature_entries, sorted, "category-4 entries are sorted");
+    assert!(
+        feature_entries
+            .iter()
+            .all(|(_, section_hash, _, _)| {
+                [FILTER_HASH, DEMO_HASH, MIXED_HASH].contains(section_hash)
+            }),
+        "{feature_entries:?}"
+    );
+    assert!(feature_entries.iter().all(|(_, _, key, _)| *key != "emptykey"));
+    assert!(feature_entries.iter().all(|(_, _, key, _)| *key != "notafeature"));
+    for excluded in [
+        "Oreo.Extensions",
+        "Oreo.ExtensionsX.Demo",
+        "OreoExtension.Demo",
+        "Other.Oreo.Extensions.Demo",
+    ] {
+        assert_eq!(
+            feature(&rules, excluded, "NotAFeature"),
+            None,
+            "[{excluded}] is outside the feature namespace"
+        );
+    }
+
+    // Categories stay isolated: a feature section/hash is never a type entry
+    // and category 4 never exposes a type section.
+    assert_eq!(
+        rules.extension_ini_value(FEATURE, hash("MTNK"), "AuraRange"),
+        None
+    );
+    assert_eq!(feature(&rules, "MTNK", "AuraRange"), None);
+    assert_eq!(
+        rules.extension_ini_value(TECHNO, DEMO_HASH, "Mode"),
+        None
+    );
+    assert_eq!(rules.extension_ini_value(9, DEMO_HASH, "Mode"), None);
+    assert_eq!(value(&rules, TECHNO, "MTNK", "AuraRange"), Some("5"));
+    assert_eq!(
+        value(&rules, TECHNO, "MTNK", "Strength"),
+        Some("400")
+    );
+}
+
+#[test]
+fn functional_feature_sections_follow_final_merged_layers_and_section_order() {
+    let root = IniFile::from_str(
+        "[VehicleTypes]\n\
+         0=MTNK\n\
+         [MTNK]\n\
+         Strength=400\n\
+         [Oreo.Extensions.Demo]\n\
+         Mode=Alpha\n\
+         Enabled=yes\n\
+         List=a, b ,c\n\
+         Owner=base\n\
+         Title=Base Title\n",
+    );
+    let mut layers = RulesLayerStack::new(root);
+    let demo = "Oreo.Extensions.Demo";
+    let demo_hash = feature_section_hash(demo);
+
+    let base = RuleSet::from_rules_layers(&layers).expect("base feature rules load");
+    assert_eq!(feature(&base, demo, "Mode"), Some("Alpha"));
+    assert_eq!(feature(&base, demo, "Enabled"), Some("yes"));
+    assert_eq!(feature(&base, demo, "List"), Some("a, b ,c"));
+    assert_eq!(feature(&base, demo, "Owner"), Some("base"));
+    assert_eq!(feature(&base, demo, "Title"), Some("Base Title"));
+
+    // A language layer overrides with a new key casing; the processed section
+    // keeps both exact spellings and the later stored one wins.
+    layers.push(
+        RulesLayerKind::LangRule,
+        IniFile::from_str("[Oreo.Extensions.Demo]\nmode=Beta\nFromLang=yes\n"),
+    );
+    let lang = RuleSet::from_rules_layers(&layers).expect("lang feature rules load");
+    for key in ["Mode", "mode", "MODE", "mOdE"] {
+        assert_eq!(feature(&lang, demo, key), Some("Beta"), "lang {key}");
+    }
+    assert_eq!(feature(&lang, demo, "Enabled"), Some("yes"));
+    assert_eq!(feature(&lang, demo, "FromLang"), Some("yes"));
+    assert_eq!(feature(&lang, demo, "List"), Some("a, b ,c"));
+    let mode_entries: Vec<_> = lang
+        .extension_ini_entries()
+        .filter(|(category, section_hash, key, _)| {
+            *category == FEATURE && *section_hash == demo_hash && *key == "mode"
+        })
+        .collect();
+    assert_eq!(mode_entries, vec![(FEATURE, demo_hash, "mode", "Beta")]);
+
+    // A later mode layer overrides another key with a new casing and replaces
+    // an existing exact spelling in place; both are the final value.
+    layers.push(
+        RulesLayerKind::GameMode,
+        IniFile::from_str(
+            "[Oreo.Extensions.Demo]\nENABLED=no\nOwner=game-mode\n",
+        ),
+    );
+    let mode = RuleSet::from_rules_layers(&layers).expect("game-mode feature rules load");
+    for key in ["Enabled", "enabled", "ENABLED", "EnAbLeD"] {
+        assert_eq!(feature(&mode, demo, key), Some("no"), "game-mode {key}");
+    }
+    assert_eq!(feature(&mode, demo, "Owner"), Some("game-mode"));
+    assert_eq!(feature(&mode, demo, "Mode"), Some("Beta"));
+    assert_eq!(feature(&mode, demo, "FromLang"), Some("yes"));
+
+    // The scenario layer authors both an exact-spelling section and a
+    // case-variant section name. The processed projection keeps them as two
+    // sections (the lowercase one is new, hence stored later); both hash to
+    // the same feature key and the later visited section's key wins.
+    layers.push(
+        RulesLayerKind::Scenario,
+        IniFile::from_str(
+            "[Oreo.Extensions.Demo]\n\
+             MODE=Gamma\n\
+             List=map, list\n\
+             MapOnly=yes\n\
+             Title=\n\
+             [oreo.extensions.demo]\n\
+             Mode=lower-section\n\
+             LowerOnly=yes\n",
+        ),
+    );
+    let scenario = RuleSet::from_rules_layers(&layers).expect("scenario feature rules load");
+    for key in ["Mode", "mode", "MODE", "mOdE"] {
+        assert_eq!(
+            feature(&scenario, demo, key),
+            Some("lower-section"),
+            "scenario {key}"
+        );
+    }
+    assert_eq!(feature(&scenario, demo, "Enabled"), Some("no"));
+    assert_eq!(feature(&scenario, demo, "Owner"), Some("game-mode"));
+    assert_eq!(feature(&scenario, demo, "List"), Some("map, list"));
+    assert_eq!(feature(&scenario, demo, "MapOnly"), Some("yes"));
+    assert_eq!(feature(&scenario, demo, "LowerOnly"), Some("yes"));
+    assert_eq!(feature(&scenario, demo, "FromLang"), Some("yes"));
+    // Alpha limitation: an authored `Title=` in the later layer is not retained
+    // and does not clear the earlier non-empty value.
+    assert_eq!(feature(&scenario, demo, "Title"), Some("Base Title"));
+    let mode_entries: Vec<_> = scenario
+        .extension_ini_entries()
+        .filter(|(category, section_hash, key, _)| {
+            *category == FEATURE && *section_hash == demo_hash && *key == "mode"
+        })
+        .collect();
+    assert_eq!(
+        mode_entries,
+        vec![(FEATURE, demo_hash, "mode", "lower-section")]
+    );
+
+    // Which of two case-variant section names supplies a colliding key is
+    // purely the processed stored order: reversing the authored first-seen
+    // order reverses the winner, and non-colliding keys from both survive.
+    let lowercase_first = RuleSet::from_ini(&IniFile::from_str(
+        "[oreo.extensions.demo]\n\
+         Mode=lower-section\n\
+         LowerOnly=yes\n\
+         [Oreo.Extensions.Demo]\n\
+         Mode=Canonical\n\
+         Enabled=yes\n",
+    ))
+    .expect("case-variant feature sections load");
+    assert_eq!(
+        feature(&lowercase_first, demo, "Mode"),
+        Some("Canonical"),
+        "the later stored section wins"
+    );
+    assert_eq!(
+        feature(&lowercase_first, "OREO.EXTENSIONS.DEMO", "mode"),
+        Some("Canonical")
+    );
+    assert_eq!(feature(&lowercase_first, demo, "LowerOnly"), Some("yes"));
+    assert_eq!(feature(&lowercase_first, demo, "Enabled"), Some("yes"));
+    let mode_entries: Vec<_> = lowercase_first
+        .extension_ini_entries()
+        .filter(|(category, section_hash, key, _)| {
+            *category == FEATURE && *section_hash == demo_hash && *key == "mode"
+        })
+        .collect();
+    assert_eq!(
+        mode_entries,
+        vec![(FEATURE, demo_hash, "mode", "Canonical")]
+    );
+}
+
+#[test]
+fn functional_feature_metadata_is_covered_by_raw_rules_identity() {
+    let feature_rules = |value: &str| {
+        RuleSet::from_ini(&IniFile::from_str(&format!(
+            "[VehicleTypes]\n\
+             0=MTNK\n\
+             [MTNK]\n\
+             Strength=400\n\
+             [Oreo.Extensions.Demo]\n\
+             Mode={value}\n"
+        )))
+        .expect("feature rules load")
+    };
+    let alpha = feature_rules("alpha");
+    let beta = feature_rules("beta");
+    assert_eq!(feature(&alpha, "Oreo.Extensions.Demo", "Mode"), Some("alpha"));
+    assert_eq!(feature(&beta, "Oreo.Extensions.Demo", "Mode"), Some("beta"));
+
+    // Rules-authored category-4 text is covered by the raw layer-stack hash
+    // (which simulation_config_hash folds) and by the raw multiplayer digest.
+    // No separate typed-field or ART/category-1 fold is involved or needed.
+    assert_ne!(alpha.source_ini_hash(), beta.source_ini_hash());
+    assert_ne!(alpha.simulation_config_hash(), beta.simulation_config_hash());
+    assert_ne!(
+        IniFile::from_str("[Oreo.Extensions.Demo]\nMode=alpha\n").multiplayer_digest(),
+        IniFile::from_str("[Oreo.Extensions.Demo]\nMode=beta\n").multiplayer_digest(),
+    );
+    // Same value in a non-extension section does not change feature metadata.
+    assert_eq!(feature(&alpha, "General", "Mode"), None);
 }

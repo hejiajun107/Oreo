@@ -79,6 +79,19 @@ pub struct IniSection {
     /// Raw INIs leave this empty. The compatibility projection retains it so
     /// typed readers can use the current live field as the next pass default.
     projected_values: HashMap<String, Vec<String>>,
+    /// Round 86 C1: exact key spellings authored in this reserved
+    /// `[Oreo.Extensions.<...>]` feature section, in first-authored order.
+    /// Includes spellings whose final authored state is explicit empty.
+    /// Always empty for every section outside the feature namespace, so their
+    /// native behavior, hashes and serialization are unchanged.
+    #[serde(skip)]
+    feature_key_order: Vec<String>,
+    /// Round 86 C1: exact spellings among `feature_key_order` whose final
+    /// authored state is an explicit empty value (`Key=`). Native storage
+    /// (`entries`, `key_order`, `physical_entries`, CRC) is not changed for
+    /// any section; this is the feature-only presence channel.
+    #[serde(skip)]
+    feature_empty_keys: Vec<String>,
     /// Later copies of a key in a fresh load, which native keeps in its
     /// entry list (`LoadFromStraw` `0x00525A60`) and `SaveToPipe` writes:
     /// `(physical index, key, value)`. Fresh CRC lookups may select them.
@@ -106,6 +119,8 @@ impl PartialEq for IniSection {
             && self.entries == other.entries
             && self.key_order == other.key_order
             && self.projected_values == other.projected_values
+            && self.feature_key_order == other.feature_key_order
+            && self.feature_empty_keys == other.feature_empty_keys
             && self.duplicate_entries == other.duplicate_entries
     }
 }
@@ -139,6 +154,8 @@ impl<'de> serde::Deserialize<'de> for IniSection {
             entries: saved.entries,
             key_order: saved.key_order,
             projected_values: saved.projected_values,
+            feature_key_order: Vec::new(),
+            feature_empty_keys: Vec::new(),
             duplicate_entries: Vec::new(),
             fresh_index: None,
         })
@@ -152,12 +169,27 @@ impl IniSection {
             entries: HashMap::new(),
             key_order: Vec::new(),
             projected_values: HashMap::new(),
+            feature_key_order: Vec::new(),
+            feature_empty_keys: Vec::new(),
             duplicate_entries: Vec::new(),
             fresh_index: None,
         }
     }
 
     pub(super) fn overlay_rules_pass(&mut self, patch: &IniSection) {
+        if patch.is_feature_section() {
+            // Round 86 C1: a later rules pass overrides an earlier feature
+            // value with an explicit empty too, and may revive an emptied key
+            // with a new non-empty value. Apply the patch in its own authored
+            // order so case-variant spellings keep last-occurrence semantics.
+            for (key, value) in patch.feature_authored_entries() {
+                match value {
+                    Some(value) => self.set_projected(key, value),
+                    None => self.clear_projected_feature_value(key),
+                }
+            }
+            return;
+        }
         for key in patch.keys() {
             if let Some(value) = patch.get(key) {
                 self.set_projected(key, value);
@@ -165,7 +197,87 @@ impl IniSection {
         }
     }
 
+    /// Whether this section is in the reserved functional feature namespace.
+    pub(crate) fn is_feature_section(&self) -> bool {
+        crate::rules::extension_ini::is_feature_section_name(&self.name)
+    }
+
+    /// Round 86 C1: record that a feature section authored `key`, either with
+    /// a non-empty value (`empty == false`) or as an explicit empty
+    /// (`empty == true`, `Key=`). A no-op for every other section. The native
+    /// `entries`/`key_order` payload is never changed here.
+    pub(crate) fn record_feature_authored(&mut self, key: &str, empty: bool) {
+        if !self.is_feature_section() {
+            return;
+        }
+        if !self.feature_key_order.iter().any(|stored| stored == key) {
+            self.feature_key_order.push(key.to_owned());
+        }
+        if empty {
+            if !self.feature_empty_keys.iter().any(|stored| stored == key) {
+                self.feature_empty_keys.push(key.to_owned());
+            }
+        } else {
+            self.feature_empty_keys.retain(|stored| stored != key);
+        }
+    }
+
+    /// Round 86 C1: drop one exact feature key after a native CRC-collision
+    /// replacement deleted its entry. A no-op for other sections.
+    pub(crate) fn forget_feature_key(&mut self, key: &str) {
+        if !self.is_feature_section() {
+            return;
+        }
+        self.feature_key_order.retain(|stored| stored != key);
+        self.feature_empty_keys.retain(|stored| stored != key);
+    }
+
+    /// Round 86 C1: whether this feature section retains any authored key,
+    /// including a section whose only authored lines are explicit empties
+    /// (which native storage would otherwise discard as entry-less).
+    pub(crate) fn has_authored_feature_entries(&self) -> bool {
+        !self.feature_key_order.is_empty()
+    }
+
+    /// Round 86 C1: whether `key` (exact spelling) was authored in this
+    /// feature section, counting an explicit empty as authored and ignoring a
+    /// key whose entry was displaced. Used by `$Inherits` suppression.
+    pub(crate) fn feature_has_authored_key(&self, key: &str) -> bool {
+        self.is_feature_section()
+            && (self.feature_empty_keys.iter().any(|stored| stored == key)
+                || self.entries.contains_key(key))
+    }
+
+    /// Round 86 C1: the feature channel's authored entries in first-authored
+    /// order: `(exact key, Some(value))` for a final non-empty value and
+    /// `(exact key, None)` for an explicit empty. A feature section saved by
+    /// an older build has no side metadata; its stored non-empty entries are
+    /// then reported from the native key order, so old saves read as before.
+    pub(crate) fn feature_authored_entries(&self) -> Vec<(&str, Option<&str>)> {
+        if self.feature_key_order.is_empty() {
+            return self
+                .key_order
+                .iter()
+                .filter_map(|key| {
+                    self.entries
+                        .get(key)
+                        .map(|value| (key.as_str(), Some(value.as_str())))
+                })
+                .collect();
+        }
+        let mut entries = Vec::with_capacity(self.feature_key_order.len());
+        for key in &self.feature_key_order {
+            if self.feature_empty_keys.iter().any(|empty| empty == key) {
+                entries.push((key.as_str(), None));
+            } else if let Some(value) = self.entries.get(key) {
+                entries.push((key.as_str(), Some(value.as_str())));
+            }
+        }
+        entries
+    }
+
     fn set_projected(&mut self, key: &str, value: &str) {
+        self.record_feature_authored(key, value.is_empty());
         self.fresh_index = None;
         if !self.entries.contains_key(key) {
             self.key_order.push(key.to_string());
@@ -177,8 +289,22 @@ impl IniSection {
             .push(value.to_string());
     }
 
+    /// Round 86 C1: a later pass's explicit empty removes the earlier
+    /// projected value for that exact key before recording the empty marker,
+    /// so the compatibility projection never carries a stale live value. Raw
+    /// layer stores keep their native entries; only the processed projection
+    /// is cleared here.
+    fn clear_projected_feature_value(&mut self, key: &str) {
+        self.record_feature_authored(key, true);
+        self.fresh_index = None;
+        self.entries.remove(key);
+        self.key_order.retain(|stored| stored != key);
+        self.projected_values.remove(key);
+    }
+
     /// Insert during a fresh file load, before building its lookup index.
     fn insert_initial(&mut self, key: &str, value: &str) {
+        self.record_feature_authored(key, value.is_empty());
         if self.entries.contains_key(key) {
             let index = self.key_order.len() + self.duplicate_entries.len();
             self.duplicate_entries
@@ -192,6 +318,7 @@ impl IniSection {
     /// Apply a later load/rules pass. Existing exact keys are replaced and new
     /// keys retain layer source order.
     pub fn set(&mut self, key: &str, value: &str) {
+        self.record_feature_authored(key, value.is_empty());
         self.fresh_index = None;
         if !self.entries.contains_key(key) {
             self.key_order.push(key.to_string());
@@ -202,6 +329,17 @@ impl IniSection {
 
     /// [`Self::set`] each of a later layer's entries in its source order.
     pub(crate) fn overlay(&mut self, patch: &IniSection) {
+        if patch.is_feature_section() {
+            // Round 86 C1: compatibility merges (includes, composed roots)
+            // carry explicit feature empties over later layers as well.
+            for (key, value) in patch.feature_authored_entries() {
+                match value {
+                    Some(value) => self.set(key, value),
+                    None => self.record_feature_authored(key, true),
+                }
+            }
+            return;
+        }
         for key in patch.keys() {
             if let Some(value) = patch.entries.get(key) {
                 self.set(key, value);
@@ -212,29 +350,43 @@ impl IniSection {
     /// Edit the value the physical source actually selects, keeping unrelated
     /// duplicate-key choices intact instead of changing to dictionary lookup.
     fn overlay_source(&mut self, patch: &IniSection) {
+        if patch.is_feature_section() {
+            for (key, value) in patch.feature_authored_entries() {
+                match value {
+                    Some(value) => self.overlay_source_value(key, value),
+                    None => self.record_feature_authored(key, true),
+                }
+            }
+            return;
+        }
         for key in patch.keys() {
             let Some(value) = patch.get(key) else {
                 continue;
             };
-            let Some(index) = self.fresh_index.as_mut() else {
-                self.set(key, value);
-                continue;
-            };
-            let crc = ini_name_crc(key);
-            match find_crc_index_value(index, crc).copied() {
-                Some(PhysicalEntry::First(at)) => {
-                    *self
-                        .entries
-                        .get_mut(&self.key_order[at])
-                        .expect("every key_order key has its entry") = value.to_owned();
-                }
-                Some(PhysicalEntry::Duplicate(at)) => {
-                    self.duplicate_entries[at].2 = value.to_owned();
-                }
-                None => {
-                    insert_source_index(index, crc, PhysicalEntry::First(self.key_order.len()));
-                    self.insert_initial(key, value);
-                }
+            self.overlay_source_value(key, value);
+        }
+    }
+
+    fn overlay_source_value(&mut self, key: &str, value: &str) {
+        self.record_feature_authored(key, value.is_empty());
+        let Some(index) = self.fresh_index.as_mut() else {
+            self.set(key, value);
+            return;
+        };
+        let crc = ini_name_crc(key);
+        match find_crc_index_value(index, crc).copied() {
+            Some(PhysicalEntry::First(at)) => {
+                *self
+                    .entries
+                    .get_mut(&self.key_order[at])
+                    .expect("every key_order key has its entry") = value.to_owned();
+            }
+            Some(PhysicalEntry::Duplicate(at)) => {
+                self.duplicate_entries[at].2 = value.to_owned();
+            }
+            None => {
+                insert_source_index(index, crc, PhysicalEntry::First(self.key_order.len()));
+                self.insert_initial(key, value);
             }
         }
     }
@@ -519,7 +671,13 @@ impl IniFile {
                 }
                 Some(NativeLine::Entry { key, value }) => {
                     if let Some(index) = current_section {
-                        ini.sections[index].insert_initial(key, value);
+                        if value.is_empty() {
+                            // Round 86 C1: native storage still drops `Key=`,
+                            // but the feature channel retains its presence.
+                            ini.sections[index].record_feature_authored(key, true);
+                        } else {
+                            ini.sections[index].insert_initial(key, value);
+                        }
                     }
                 }
                 None => {}
@@ -553,7 +711,8 @@ impl IniFile {
 
     fn discard_entryless_sections(&mut self) {
         self.fresh_section_index = None;
-        self.sections.retain(|section| section.entry_count() != 0);
+        self.sections
+            .retain(|section| section.entry_count() != 0 || section.has_authored_feature_entries());
         self.rebuild_first_sections();
     }
 
@@ -694,6 +853,7 @@ impl IniFile {
                 body.entries.remove(key);
                 body.key_order.retain(|stored| stored.as_str() != key);
                 body.projected_values.remove(key);
+                body.forget_feature_key(key);
             }
         }
         ini.discard_entryless_sections();
@@ -819,6 +979,19 @@ impl IniFile {
                 key.hash(&mut hasher);
                 if let Some(value) = section.get(key) {
                     value.hash(&mut hasher);
+                }
+            }
+            // Round 86 C1: explicit feature-empty authoring is an identity
+            // input even though native storage drops the line. Only sections
+            // with an authored empty add anything, so existing hashes are
+            // unchanged. The full authored order is folded because relative
+            // order decides which case-variant spelling wins the feature
+            // channel (for example `A=1, a=` versus `a=, A=1`).
+            if !section.feature_empty_keys.is_empty() {
+                "VERA20K_FEATURE_EMPTY_V1".hash(&mut hasher);
+                for key in &section.feature_key_order {
+                    key.hash(&mut hasher);
+                    section.feature_empty_keys.iter().any(|empty| empty == key).hash(&mut hasher);
                 }
             }
         }
@@ -1032,9 +1205,13 @@ fn lex_line(raw_line: &str) -> Option<NativeLine<'_>> {
     let (key, value) = payload.split_once('=')?;
     let key = strtrim_ascii(key);
     let value = strtrim_ascii(value);
-    if key.is_empty() || value.is_empty() {
+    if key.is_empty() {
         return None;
     }
+    // Round 86 C1: an empty value is still classified as an entry here so a
+    // reserved feature section can record its presence. Native loaders keep
+    // dropping it exactly as before (`value.is_empty()` checks at each call
+    // site); only the feature channel records `Key=` as an explicit empty.
     Some(NativeLine::Entry { key, value })
 }
 

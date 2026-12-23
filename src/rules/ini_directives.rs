@@ -735,22 +735,50 @@ fn inherit(
         let (entries, copied) = {
             let parent = &ini.sections[parent_index];
             let child = &ini.sections[index];
-            let mut entries = Vec::new();
+            let mut entries: Vec<(String, Option<String>)> = Vec::new();
             let mut copied = 0;
-            for key in &parent.key_order {
-                if matches!(key.as_str(), INHERITS | PHOBOS | ARES) || child.is_present(key) {
+            // Round 86 C1: a reserved feature section's explicit-empty keys
+            // are authored keys too. They suppress an identically spelled
+            // parent key, are inherited when the child does not author the
+            // key, and keep their authored order relative to copied values.
+            let child_feature = child.is_feature_section();
+            let parent_entries: Vec<(String, Option<String>)> = if parent.is_feature_section() {
+                parent
+                    .feature_authored_entries()
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.map(str::to_owned)))
+                    .collect()
+            } else {
+                parent
+                    .key_order
+                    .iter()
+                    .filter_map(|key| {
+                        parent
+                            .entries
+                            .get(key)
+                            .map(|value| (key.clone(), Some(value.clone())))
+                    })
+                    .collect()
+            };
+            for (key, value) in parent_entries {
+                if matches!(key.as_str(), INHERITS | PHOBOS | ARES)
+                    || child.is_present(&key)
+                    || (child_feature && child.feature_has_authored_key(&key))
+                {
                     continue;
                 }
-                let value = &parent.entries[key];
-                copied += key.len() + value.len();
-                entries.push((key.clone(), value.clone()));
+                copied += key.len() + value.as_ref().map_or(0, String::len);
+                entries.push((key, value));
             }
             (entries, copied)
         };
         traversal.reserve_inherited_text(copied)?;
         let child = &mut ini.sections[index];
         for (key, value) in entries {
-            child.set(&key, &value);
+            match value {
+                Some(value) => child.set(&key, &value),
+                None => child.record_feature_authored(&key, true),
+            }
         }
     }
     if success {

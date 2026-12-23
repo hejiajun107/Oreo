@@ -1663,11 +1663,14 @@ unsafe extern "C" fn host_type_scripts(
 /// Categories:
 /// * 0 Techno rules, 1 Anim ART, 2 Projectile canonical authored section,
 ///   3 SuperWeapon rules (Round 55 raw extension INI store).
-/// * 4 (Round 86, C1 alpha) functional feature sections
+/// * 4 (Round 86, C1) functional feature sections
 ///   `[Oreo.Extensions.<...>]` from the final merged rules, keyed by
 ///   [`crate::rules::extension_ini::feature_section_hash`] of the
-///   ASCII-lowercased full section name rather than by a type name. Category
-///   4 needs no special handling here.
+///   ASCII-lowercased full section name rather than by a type name. An
+///   authored explicit empty (`Key=`) answers the one-byte NUL wire marker
+///   [`crate::rules::extension_ini::EXTENSION_FEATURE_EMPTY_WIRE`] (required
+///   length `1`) so the SDK can report `Empty` separately from missing (`0`);
+///   the callback signature and ABI layout are unchanged.
 /// * 5 (Round 86) resolved, read-only type/ART **text metadata**, keyed by the
 ///   FNV-1a type-name hash of the rules ID (`ObjectType.id`) and resolved on
 ///   read by [`crate::rules::ruleset::RuleSet::type_text_metadata`]. Keys are
@@ -1682,9 +1685,11 @@ unsafe extern "C" fn host_type_scripts(
 /// * Other byte values are reserved and answer `0`.
 ///
 /// Key lookup is ASCII case-insensitive, and values are the final non-empty
-/// strings. For categories 0-4 an authored empty value is not retained by the
-/// INI parser, so it answers `0` exactly like a missing key (documented alpha
-/// limitation: missing versus explicit empty is not yet distinguishable).
+/// strings. Categories 0-3 keep the native parser behavior: an authored empty
+/// value is not retained and answers `0` exactly like a missing key. Category
+/// 4 (Round 86 C1) distinguishes them: explicit empty answers `1` with the
+/// NUL wire byte, missing answers `0`, and a non-empty value answers its
+/// UTF-8 byte length and copies its raw bytes.
 unsafe extern "C" fn host_ini_value(
     _ctx: *mut c_void,
     category: u32,
@@ -1717,7 +1722,17 @@ unsafe extern "C" fn host_ini_value(
     let value = if category == crate::rules::extension_ini::EXTENSION_INI_CATEGORY_TYPE_TEXT {
         rules.type_text_metadata(type_name_hash, key)
     } else {
-        rules.extension_ini_value(category, type_name_hash, key)
+        // Round 86 C1: category 4 distinguishes an explicit empty (`Key=`)
+        // from a missing key by answering the one-byte NUL wire marker; the
+        // SDK decodes it to `OreoFeatureIniStatus.Empty`. Categories 0-3
+        // never store `Empty`, so their `0` missing contract is unchanged.
+        match rules.extension_ini_state(category, type_name_hash, key) {
+            crate::rules::extension_ini::ExtensionIniState::Value(value) => Some(value),
+            crate::rules::extension_ini::ExtensionIniState::Empty => {
+                Some(crate::rules::extension_ini::EXTENSION_FEATURE_EMPTY_WIRE)
+            }
+            crate::rules::extension_ini::ExtensionIniState::Missing => None,
+        }
     };
     let Some(value) = value else {
         return 0;

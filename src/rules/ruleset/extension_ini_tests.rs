@@ -9,7 +9,7 @@ use crate::rules::extension_ini::{
     EXTENSION_INI_CATEGORY_ANIM, EXTENSION_INI_CATEGORY_FEATURE,
     EXTENSION_INI_CATEGORY_PROJECTILE, EXTENSION_INI_CATEGORY_SUPERWEAPON,
     EXTENSION_INI_CATEGORY_TECHNO, EXTENSION_INI_CATEGORY_TYPE_TEXT,
-    EXTENSION_INI_TYPE_TEXT_KEYS, feature_section_hash, type_name_hash,
+    EXTENSION_INI_TYPE_TEXT_KEYS, ExtensionIniState, feature_section_hash, type_name_hash,
 };
 use crate::rules::ini_parser::IniFile;
 use crate::rules::ini_parser::directives::{DirectiveOptions, process_directives};
@@ -955,13 +955,25 @@ fn functional_feature_sections_are_retained_read_only_under_category_four() {
         Some("kept")
     );
 
-    // Missing key -> None. Explicitly empty value -> None as well: this is
-    // the documented C1 alpha limitation (the parser does not retain `Key=`).
+    // Round 86 C1: missing and explicit empty are distinct. The raw value API
+    // still returns only non-empty strings (`None` for both), while the state
+    // API and presence report the authored explicit empty.
     assert_eq!(feature(&rules, "Oreo.Extensions.Demo", "MissingKey"), None);
     assert!(!rules.has_extension_ini(FEATURE, DEMO_HASH, "MissingKey"));
+    assert_eq!(
+        rules.extension_ini_state(FEATURE, DEMO_HASH, "MissingKey"),
+        ExtensionIniState::Missing
+    );
     assert_eq!(feature(&rules, "Oreo.Extensions.Demo", "EmptyKey"), None);
     assert_eq!(feature(&rules, "Oreo.Extensions.Demo", "EMPTYKEY"), None);
-    assert!(!rules.has_extension_ini(FEATURE, DEMO_HASH, "EmptyKey"));
+    assert!(rules.has_extension_ini(FEATURE, DEMO_HASH, "EmptyKey"));
+    for spelling in ["EmptyKey", "emptykey", "EMPTYKEY"] {
+        assert_eq!(
+            rules.extension_ini_state(FEATURE, DEMO_HASH, spelling),
+            ExtensionIniState::Empty,
+            "explicit empty is reported for {spelling}"
+        );
+    }
     assert_eq!(
         feature(&rules, "Oreo.Extensions.NotAuthored", "Mode"),
         None
@@ -1112,9 +1124,18 @@ fn functional_feature_sections_follow_final_merged_layers_and_section_order() {
     assert_eq!(feature(&scenario, demo, "MapOnly"), Some("yes"));
     assert_eq!(feature(&scenario, demo, "LowerOnly"), Some("yes"));
     assert_eq!(feature(&scenario, demo, "FromLang"), Some("yes"));
-    // Alpha limitation: an authored `Title=` in the later layer is not retained
-    // and does not clear the earlier non-empty value.
-    assert_eq!(feature(&scenario, demo, "Title"), Some("Base Title"));
+    // Round 86 C1: an authored `Title=` in the later scenario layer clears the
+    // earlier non-empty value and is reported as explicit empty, not missing.
+    assert_eq!(feature(&scenario, demo, "Title"), None);
+    assert_eq!(
+        scenario.extension_ini_state(FEATURE, demo_hash, "Title"),
+        ExtensionIniState::Empty
+    );
+    assert_eq!(
+        scenario.extension_ini_state(FEATURE, demo_hash, "title"),
+        ExtensionIniState::Empty
+    );
+    assert!(scenario.has_extension_ini(FEATURE, demo_hash, "Title"));
     let mode_entries: Vec<_> = scenario
         .extension_ini_entries()
         .filter(|(category, section_hash, key, _)| {
@@ -1188,8 +1209,531 @@ fn functional_feature_metadata_is_covered_by_raw_rules_identity() {
         IniFile::from_str("[Oreo.Extensions.Demo]\nMode=alpha\n").multiplayer_digest(),
         IniFile::from_str("[Oreo.Extensions.Demo]\nMode=beta\n").multiplayer_digest(),
     );
+    // Round 86 C1: explicit feature-empty authoring is also an identity input.
+    // The rules layer hash covers the authored marker (the raw multiplayer
+    // digest is native SaveToPipe bytes and keeps dropping empty lines).
+    let missing = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n\
+         0=MTNK\n\
+         [MTNK]\n\
+         Strength=400\n",
+    ))
+    .expect("rules without the feature section load");
+    let empty = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n\
+         0=MTNK\n\
+         [MTNK]\n\
+         Strength=400\n\
+         [Oreo.Extensions.Demo]\n\
+         Mode=\n",
+    ))
+    .expect("rules with an explicit feature empty load");
+    assert_eq!(
+        empty.extension_ini_state(FEATURE, feature_section_hash("Oreo.Extensions.Demo"), "Mode"),
+        ExtensionIniState::Empty
+    );
+    assert_ne!(empty.source_ini_hash(), missing.source_ini_hash());
+    assert_ne!(empty.simulation_config_hash(), missing.simulation_config_hash());
+    assert_ne!(empty.source_ini_hash(), alpha.source_ini_hash());
+    assert_ne!(alpha.source_ini_hash(), missing.source_ini_hash());
     // Same value in a non-extension section does not change feature metadata.
     assert_eq!(feature(&alpha, "General", "Mode"), None);
+}
+
+// ---------------------------------------------------------------------------
+// Round 86 C1: missing vs explicit empty, layers, inheritance, save identity.
+// ---------------------------------------------------------------------------
+
+fn feature_state<'a>(rules: &'a RuleSet, section: &str, key: &str) -> ExtensionIniState<'a> {
+    rules.extension_ini_state(FEATURE, feature_section_hash(section), key)
+}
+
+#[test]
+fn functional_feature_sections_distinguish_missing_empty_and_values() {
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n\
+         0=MTNK\n\
+         [MTNK]\n\
+         Strength=400\n\
+         AuraRange=\n\
+         [Oreo.Extensions.Demo]\n\
+         Mode=Alpha\n\
+         EmptyKey=\n\
+         SpacedEmpty=   \n\
+         CommentEmpty= ; trailing comment only\n\
+         HashValue=#not-a-comment\n\
+         LaterEmpty=first\n\
+         LaterEmpty=\n\
+         Revived=\n\
+         Revived=second\n\
+         [Oreo.Extensions.EmptyOnly]\n\
+         Only=\n\
+         [Oreo.ExtensionsX.Demo]\n\
+         Outside=\n",
+    ))
+    .expect("feature empty/value rules load");
+    let demo = feature_section_hash("Oreo.Extensions.Demo");
+
+    // Non-empty final values stay raw strings.
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Demo", "Mode"),
+        ExtensionIniState::Value("Alpha")
+    );
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Demo", "HashValue"),
+        ExtensionIniState::Value("#not-a-comment")
+    );
+    // Empty then non-empty under the same spelling is a value.
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Demo", "Revived"),
+        ExtensionIniState::Value("second")
+    );
+    // Non-empty then empty under the same spelling is explicit empty.
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Demo", "LaterEmpty"),
+        ExtensionIniState::Empty
+    );
+    // Missing, bare `Key=`, whitespace-only and comment-only are all distinct
+    // from a value; the three explicit-empty spellings all answer Empty.
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Demo", "MissingKey"),
+        ExtensionIniState::Missing
+    );
+    for key in ["EmptyKey", "EMPTYKEY", "SpacedEmpty", "CommentEmpty"] {
+        assert_eq!(
+            feature_state(&rules, "Oreo.Extensions.Demo", key),
+            ExtensionIniState::Empty,
+            "{key} is an authored explicit empty"
+        );
+        assert_eq!(feature(&rules, "Oreo.Extensions.Demo", key), None);
+        assert!(rules.has_extension_ini(FEATURE, demo, key));
+    }
+    // A feature section whose only content is explicit empties still exists
+    // and is retained; raw value listing excludes the empty entries.
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.EmptyOnly", "Only"),
+        ExtensionIniState::Empty
+    );
+    let raw_keys: Vec<&str> = rules
+        .extension_ini_entries()
+        .filter(|(category, section_hash, _, _)| {
+            *category == FEATURE && *section_hash == demo
+        })
+        .map(|(_, _, key, _)| key)
+        .collect();
+    assert_eq!(raw_keys, vec!["hashvalue", "mode", "revived"]);
+    // Out-of-namespace sections never get the feature channel, even with an
+    // authored empty; categories 0-3 keep dropping empty values natively.
+    assert_eq!(
+        rules.extension_ini_state(FEATURE, feature_section_hash("Oreo.ExtensionsX.Demo"), "Outside"),
+        ExtensionIniState::Missing
+    );
+    assert_eq!(
+        rules.extension_ini_state(TECHNO, type_name_hash("MTNK"), "AuraRange"),
+        ExtensionIniState::Missing
+    );
+    assert!(!rules.has_extension_ini(TECHNO, type_name_hash("MTNK"), "AuraRange"));
+
+    // Same-section case-variant ordering: the last authored occurrence wins.
+    let ordered = RuleSet::from_ini(&IniFile::from_str(
+        "[Oreo.Extensions.Order]\n\
+         A=1\n\
+         a=\n\
+         B=\n\
+         b=2\n\
+         C=\n\
+         C=3\n\
+         D=4\n\
+         D=\n",
+    ))
+    .expect("case-variant feature order loads");
+    assert_eq!(feature_state(&ordered, "Oreo.Extensions.Order", "A"), ExtensionIniState::Empty);
+    assert_eq!(
+        feature_state(&ordered, "Oreo.Extensions.Order", "B"),
+        ExtensionIniState::Value("2")
+    );
+    assert_eq!(
+        feature_state(&ordered, "Oreo.Extensions.Order", "C"),
+        ExtensionIniState::Value("3")
+    );
+    assert_eq!(feature_state(&ordered, "Oreo.Extensions.Order", "D"), ExtensionIniState::Empty);
+}
+
+#[test]
+fn functional_feature_empty_overrides_follow_layer_order_and_case_rules() {
+    let root = IniFile::from_str(
+        "[VehicleTypes]\n\
+         0=MTNK\n\
+         [MTNK]\n\
+         Strength=400\n\
+         [Oreo.Extensions.Demo]\n\
+         Mode=Alpha\n\
+         Title=Base Title\n\
+         Owner=base\n\
+         Enabled=yes\n\
+         Revive=old\n\
+         Case=base\n",
+    );
+    let mut layers = RulesLayerStack::new(root);
+    let demo = "Oreo.Extensions.Demo";
+    let demo_hash = feature_section_hash(demo);
+
+    // A later language layer with the same exact spellings clears earlier
+    // values explicitly; omitted keys stay, and a new key authored only empty
+    // is retained as explicit empty.
+    layers.push(
+        RulesLayerKind::LangRule,
+        IniFile::from_str(
+            "[Oreo.Extensions.Demo]\n\
+             Mode=\n\
+             Title=\n\
+             Revive=\n\
+             NewEmpty=\n\
+             Case=lang\n",
+        ),
+    );
+    let lang = RuleSet::from_rules_layers(&layers).expect("lang empty feature rules load");
+    for key in ["Mode", "mode", "MODE"] {
+        assert_eq!(
+            feature_state(&lang, demo, key),
+            ExtensionIniState::Empty,
+            "lang clears {key}"
+        );
+        assert_eq!(feature(&lang, demo, key), None);
+        assert!(lang.has_extension_ini(FEATURE, demo_hash, key));
+    }
+    assert_eq!(feature_state(&lang, demo, "Title"), ExtensionIniState::Empty);
+    assert_eq!(feature_state(&lang, demo, "Revive"), ExtensionIniState::Empty);
+    assert_eq!(feature_state(&lang, demo, "NewEmpty"), ExtensionIniState::Empty);
+    assert_eq!(
+        feature_state(&lang, demo, "Owner"),
+        ExtensionIniState::Value("base"),
+        "an omitted key is inherited from the earlier layer"
+    );
+    assert_eq!(
+        feature_state(&lang, demo, "Enabled"),
+        ExtensionIniState::Value("yes")
+    );
+    assert_eq!(
+        feature_state(&lang, demo, "Case"),
+        ExtensionIniState::Value("lang")
+    );
+    assert_eq!(feature_state(&lang, demo, "MissingKey"), ExtensionIniState::Missing);
+
+    // Game-mode layer: fills a previously empty key, empties another, adds a
+    // new case-variant of an existing key (appended, so it is the last stored
+    // occurrence and wins every casing), and revives a key under the same
+    // spelling a later scenario layer uses.
+    layers.push(
+        RulesLayerKind::GameMode,
+        IniFile::from_str(
+            "[Oreo.Extensions.Demo]\n\
+             mode=Gamma\n\
+             Owner=\n\
+             NewEmpty=revived\n\
+             ENABLED=no\n",
+        ),
+    );
+    let mode = RuleSet::from_rules_layers(&layers).expect("game-mode feature rules load");
+    assert_eq!(
+        feature_state(&mode, demo, "Mode"),
+        ExtensionIniState::Value("Gamma"),
+        "a later new-casing value follows the earlier empty spelling and wins"
+    );
+    for key in ["Enabled", "enabled", "ENABLED"] {
+        assert_eq!(
+            feature_state(&mode, demo, key),
+            ExtensionIniState::Value("no"),
+            "new-casing override {key}"
+        );
+    }
+    assert_eq!(feature_state(&mode, demo, "Owner"), ExtensionIniState::Empty);
+    assert_eq!(
+        feature_state(&mode, demo, "NewEmpty"),
+        ExtensionIniState::Value("revived")
+    );
+    assert_eq!(feature_state(&mode, demo, "Title"), ExtensionIniState::Empty);
+    assert_eq!(feature_state(&mode, demo, "Revive"), ExtensionIniState::Empty);
+
+    // Scenario layer: a later non-empty value under the exact same spelling
+    // revives an emptied key; an omitted key keeps its empty state; the
+    // previously appended `Mode` (canonical at root, lowercase later) keeps
+    // the native last-stored-spelling winner until the last spelling itself
+    // is overridden with an empty.
+    layers.push(
+        RulesLayerKind::Scenario,
+        IniFile::from_str(
+            "[Oreo.Extensions.Demo]\n\
+             Revive=fresh\n\
+             Owner=\n\
+             Mode=\n\
+             Title=Restored\n",
+        ),
+    );
+    let scenario = RuleSet::from_rules_layers(&layers).expect("scenario feature rules load");
+    assert_eq!(
+        feature_state(&scenario, demo, "Revive"),
+        ExtensionIniState::Value("fresh")
+    );
+    assert_eq!(feature_state(&scenario, demo, "Owner"), ExtensionIniState::Empty);
+    assert_eq!(feature_state(&scenario, demo, "NewEmpty"), ExtensionIniState::Value("revived"));
+    // `Mode` was set to Gamma by the mode layer under the exact lowercase
+    // spelling `mode`, which is the last stored occurrence for the key.
+    // Writing canonical `Mode=` in a later layer updates the earlier canonical
+    // entry in place, so the lowercase Gamma still wins (native projection
+    // order). `Title` has no later lowercase spelling: Restored wins.
+    assert_eq!(
+        feature_state(&scenario, demo, "Mode"),
+        ExtensionIniState::Value("Gamma")
+    );
+    assert_eq!(
+        feature_state(&scenario, demo, "Title"),
+        ExtensionIniState::Value("Restored")
+    );
+    assert_eq!(feature_state(&scenario, demo, "MissingKey"), ExtensionIniState::Missing);
+
+    // Clearing the last stored lowercase spelling finally clears Mode.
+    layers.push(
+        RulesLayerKind::Scenario,
+        IniFile::from_str("[Oreo.Extensions.Demo]\nmode=\nTitle=\n"),
+    );
+    let cleared = RuleSet::from_rules_layers(&layers).expect("cleared feature rules load");
+    assert_eq!(feature_state(&cleared, demo, "Mode"), ExtensionIniState::Empty);
+    assert_eq!(feature_state(&cleared, demo, "Title"), ExtensionIniState::Empty);
+    assert_eq!(feature_state(&cleared, demo, "Revive"), ExtensionIniState::Value("fresh"));
+}
+
+#[test]
+fn functional_feature_empty_keys_flow_through_inheritance_and_includes() {
+    let expanded = process_directives(
+        IniFile::from_str(
+            "[VehicleTypes]\n\
+             0=MTNK\n\
+             [MTNK]\n\
+             Strength=400\n\
+             [Oreo.Extensions.Child]\n\
+             $Inherits=Oreo.Extensions.Parent\n\
+             ChildEmpty=\n\
+             Shared=\n\
+             [Oreo.Extensions.Parent]\n\
+             ParentValue=from-parent\n\
+             ParentEmpty=\n\
+             Shared=parent-value\n\
+             Variant=parent-exact\n\
+             [Oreo.Extensions.CaseChild]\n\
+             $Inherits=Oreo.Extensions.CaseParent\n\
+             shared=\n\
+             [Oreo.Extensions.CaseParent]\n\
+             Shared=parent-value\n",
+        ),
+        "rulesmd.ini",
+        |_| Ok(None),
+        DirectiveOptions::default(),
+    )
+    .expect("$Inherits feature sections expand");
+    assert!(expanded.diagnostics.is_empty());
+    let rules = RuleSet::from_ini(&expanded.ini).expect("inherited feature rules load");
+
+    // Parent plain value and empty marker both reach a child that does not
+    // author the key. A child explicit empty under the parent's exact spelling
+    // suppresses the parent copy and stays Empty.
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Child", "ParentValue"),
+        ExtensionIniState::Value("from-parent")
+    );
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Child", "ParentEmpty"),
+        ExtensionIniState::Empty
+    );
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Child", "ChildEmpty"),
+        ExtensionIniState::Empty
+    );
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Child", "Shared"),
+        ExtensionIniState::Empty,
+        "the child's explicit empty suppresses the parent's Shared value"
+    );
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Child", "Variant"),
+        ExtensionIniState::Value("parent-exact")
+    );
+    // A child only authoring a case-variant empty does not suppress the
+    // parent's exact spelling; the inherited value is appended last and wins.
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.CaseChild", "Shared"),
+        ExtensionIniState::Value("parent-value")
+    );
+
+    // $Include: the included document is a later layer. Its explicit empties
+    // clear root values and introduce new explicit-empty keys.
+    let include_root = "[$Include]\n\
+                        0=extra.ini\n\
+                        [VehicleTypes]\n\
+                        0=MTNK\n\
+                        [MTNK]\n\
+                        Strength=400\n\
+                        [Oreo.Extensions.Included]\n\
+                        Mode=Root\n\
+                        Title=Root Title\n\
+                        EmptyRoot=\n\
+                        Keep=root\n";
+    let include_file =
+        b"[Oreo.Extensions.Included]\nMode=\nFromInclude=\nAdded=include-value\n";
+    let expanded_include = process_directives(
+        IniFile::from_str(include_root),
+        "rulesmd.ini",
+        |name| Ok((name == "extra.ini").then(|| include_file.to_vec())),
+        DirectiveOptions::default(),
+    )
+    .expect("$Include feature empties expand");
+    assert!(expanded_include.diagnostics.is_empty());
+    let included = RuleSet::from_ini(&expanded_include.ini).expect("included feature rules load");
+    assert_eq!(
+        feature_state(&included, "Oreo.Extensions.Included", "Mode"),
+        ExtensionIniState::Empty
+    );
+    assert_eq!(
+        feature_state(&included, "Oreo.Extensions.Included", "EmptyRoot"),
+        ExtensionIniState::Empty
+    );
+    assert_eq!(
+        feature_state(&included, "Oreo.Extensions.Included", "FromInclude"),
+        ExtensionIniState::Empty
+    );
+    assert_eq!(
+        feature_state(&included, "Oreo.Extensions.Included", "Title"),
+        ExtensionIniState::Value("Root Title")
+    );
+    assert_eq!(
+        feature_state(&included, "Oreo.Extensions.Included", "Added"),
+        ExtensionIniState::Value("include-value")
+    );
+    assert_eq!(
+        feature_state(&included, "Oreo.Extensions.Included", "Keep"),
+        ExtensionIniState::Value("root")
+    );
+}
+
+#[test]
+fn functional_feature_empty_clears_are_not_resurrected_by_save_and_work_in_ares_syntax() {
+    // Live projection before any save: explicit empty overrides are Empty and
+    // the cleared earlier values are no longer part of the projection.
+    let layers = RulesLayerStack::new(IniFile::from_str(
+        "[VehicleTypes]\n\
+         0=MTNK\n\
+         [MTNK]\n\
+         Strength=400\n\
+         [Oreo.Extensions.Demo]\n\
+         Mode=Alpha\n\
+         Title=Base Title\n\
+         Keep=yes\n",
+    ));
+    let mut layers = layers;
+    layers.push(
+        RulesLayerKind::LangRule,
+        IniFile::from_str(
+            "[Oreo.Extensions.Demo]\nMode=\nTitle=\nOnlyEmpty=\nKeep=still\n",
+        ),
+    );
+    let processed = layers.process().expect("processed feature rules");
+    let live = RuleSet::from_processed_rules(&processed).expect("live processed feature rules load");
+    assert_eq!(feature_state(&live, "Oreo.Extensions.Demo", "Mode"), ExtensionIniState::Empty);
+    assert_eq!(feature_state(&live, "Oreo.Extensions.Demo", "Title"), ExtensionIniState::Empty);
+    assert_eq!(
+        feature_state(&live, "Oreo.Extensions.Demo", "OnlyEmpty"),
+        ExtensionIniState::Empty
+    );
+
+    // Save round trip limitation (remaining C1 reload/epoch work): the
+    // feature-only empty side channel is not serialized, so the existing save
+    // layout stays byte-compatible. What a save must never do is resurrect the
+    // cleared earlier value: the restored projection reads those keys as
+    // Missing, while non-empty values survive unchanged.
+    let encoded = crate::util::save_codec::serialize(&processed).expect("encode processed rules");
+    let restored: crate::rules::native_processing::ProcessedRulesLayers =
+        crate::util::save_codec::deserialize(&encoded).expect("decode processed rules");
+    let rules = RuleSet::from_processed_rules(&restored).expect("restored feature rules load");
+    assert_eq!(feature_state(&rules, "Oreo.Extensions.Demo", "Mode"), ExtensionIniState::Missing);
+    assert_eq!(feature_state(&rules, "Oreo.Extensions.Demo", "Title"), ExtensionIniState::Missing);
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Demo", "OnlyEmpty"),
+        ExtensionIniState::Missing
+    );
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Demo", "Keep"),
+        ExtensionIniState::Value("still")
+    );
+    assert_eq!(
+        feature_state(&rules, "Oreo.Extensions.Demo", "MissingKey"),
+        ExtensionIniState::Missing
+    );
+
+    // Ares rules way: raw parsing goes through the hook-driven loader and
+    // PutString replacement. Explicit empties still clear earlier values and
+    // `[Child]:[Base]` copies parent empty markers.
+    let ares = {
+        let _ares_way = crate::rules::ares_switch::read_ares_way(true);
+        let base = RuleSet::from_ini(&IniFile::from_str(
+            "[VehicleTypes]\n\
+             0=MTNK\n\
+             [MTNK]\n\
+             Strength=400\n\
+             [Oreo.Extensions.Ares]\n\
+             Mode=Alpha\n\
+             Title=Base\n\
+             Empty=\n\
+             Later=value\n\
+             Later=\n",
+        ))
+        .expect("ares feature rules load");
+        assert_eq!(feature_state(&base, "Oreo.Extensions.Ares", "Mode"), ExtensionIniState::Value("Alpha"));
+        assert_eq!(feature_state(&base, "Oreo.Extensions.Ares", "Title"), ExtensionIniState::Value("Base"));
+        assert_eq!(feature_state(&base, "Oreo.Extensions.Ares", "Empty"), ExtensionIniState::Empty);
+        assert_eq!(feature_state(&base, "Oreo.Extensions.Ares", "Later"), ExtensionIniState::Empty);
+
+        let mut ares_layers = RulesLayerStack::new(IniFile::from_str(
+            "[VehicleTypes]\n\
+             0=MTNK\n\
+             [MTNK]\n\
+             Strength=400\n\
+             [Oreo.Extensions.Ares]\n\
+             Mode=Alpha\n\
+             Title=Base\n",
+        ));
+        ares_layers.push(
+            RulesLayerKind::LangRule,
+            IniFile::from_str("[Oreo.Extensions.Ares]\nMode=\nTitle=\nOnlyEmpty=\n"),
+        );
+        let layered = RuleSet::from_rules_layers(&ares_layers).expect("ares layered feature rules load");
+        assert_eq!(feature_state(&layered, "Oreo.Extensions.Ares", "Mode"), ExtensionIniState::Empty);
+        assert_eq!(feature_state(&layered, "Oreo.Extensions.Ares", "Title"), ExtensionIniState::Empty);
+        assert_eq!(feature_state(&layered, "Oreo.Extensions.Ares", "OnlyEmpty"), ExtensionIniState::Empty);
+
+        let inherited = RuleSet::from_ini(&IniFile::from_str(
+            "[Oreo.Extensions.AresBase]\n\
+             Inherited=from-base\n\
+             InheritedEmpty=\n\
+             ChildEmpty=from-base\n\
+             [Oreo.Extensions.AresChild]:[Oreo.Extensions.AresBase]\n\
+             ChildEmpty=\n",
+        ))
+        .expect("ares [Child]:[Base] feature rules load");
+        assert_eq!(
+            feature_state(&inherited, "Oreo.Extensions.AresChild", "Inherited"),
+            ExtensionIniState::Value("from-base")
+        );
+        assert_eq!(
+            feature_state(&inherited, "Oreo.Extensions.AresChild", "InheritedEmpty"),
+            ExtensionIniState::Empty
+        );
+        assert_eq!(
+            feature_state(&inherited, "Oreo.Extensions.AresChild", "ChildEmpty"),
+            ExtensionIniState::Empty
+        );
+        base
+    };
+    assert_eq!(feature_state(&ares, "Oreo.Extensions.Ares", "Mode"), ExtensionIniState::Value("Alpha"));
 }
 
 // ---------------------------------------------------------------------------

@@ -182,9 +182,11 @@ fn replace_entry(
     if let Some(old) = by_crc.insert(ini_name_crc(key), key.to_owned()) {
         section.entries.remove(&old);
         section.key_order.retain(|stored| *stored != old);
+        section.forget_feature_key(&old);
     }
     section.key_order.push(key.to_owned());
     section.entries.insert(key.to_owned(), value.to_owned());
+    section.record_feature_authored(key, value.is_empty());
 }
 
 /// `INIClass::PutString` (`0x00528660`) with a nonempty value: the section
@@ -301,6 +303,22 @@ fn copy_section(
     let Some(base) = section_to_copy(ini, base, name) else {
         return;
     };
+    if crate::rules::extension_ini::is_feature_section_name(&base.name) {
+        // Round 86 C1: `[Child]:[Base]` copies the base's authored feature
+        // keys, including explicit empties, in authored order.
+        let entries: Vec<_> = base
+            .feature_authored_entries()
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.map(str::to_owned)))
+            .collect();
+        for (key, value) in entries {
+            match value {
+                Some(value) => put_string(ini, index, written, name, &key, &value),
+                None => put_feature_empty(ini, index, name, &key),
+            }
+        }
+        return;
+    }
     let entries: Vec<_> = base
         .physical_entries()
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
@@ -308,6 +326,31 @@ fn copy_section(
     for (key, value) in &entries {
         put_string(ini, index, written, name, key, value);
     }
+}
+
+/// Round 86 C1: make sure the section exists in the live index and record an
+/// explicit empty feature key (`Key=`) on it. Never called for other sections;
+/// native `PutString` is only reached with non-empty values.
+fn put_feature_empty(
+    ini: &mut IniFile,
+    index: &mut LiveSectionIndex,
+    section: &str,
+    key: &str,
+) {
+    if !crate::rules::extension_ini::is_feature_section_name(section) {
+        return;
+    }
+    let crc = ini_name_crc(section);
+    let at = match index.find(crc) {
+        Some(at) => at,
+        None => {
+            let at = ini.sections.len();
+            ini.sections.push(IniSection::new(section.to_owned()));
+            index.append(crc, at);
+            at
+        }
+    };
+    ini.sections[at].record_feature_authored(key, true);
 }
 
 /// Both iterator hooks: a key that is exactly `+` becomes `var_%d` of the
@@ -337,8 +380,22 @@ pub(super) fn load_fresh(text: &str) -> IniFile {
                 if let Some(base) = pre_process(&mut index, tail)
                     && let Some(base) = section_to_copy(&mut ini, base, name)
                 {
-                    for (key, value) in base.physical_entries() {
-                        replace_entry(&mut section, &mut by_crc, key, value);
+                    if crate::rules::extension_ini::is_feature_section_name(&base.name) {
+                        let entries: Vec<_> = base
+                            .feature_authored_entries()
+                            .into_iter()
+                            .map(|(key, value)| (key.to_owned(), value.map(str::to_owned)))
+                            .collect();
+                        for (key, value) in entries {
+                            match value {
+                                Some(value) => replace_entry(&mut section, &mut by_crc, &key, &value),
+                                None => section.record_feature_authored(&key, true),
+                            }
+                        }
+                    } else {
+                        for (key, value) in base.physical_entries() {
+                            replace_entry(&mut section, &mut by_crc, key, value);
+                        }
                     }
                 }
                 current = Some((section, by_crc));
@@ -348,7 +405,13 @@ pub(super) fn load_fresh(text: &str) -> IniFile {
                     // `_IteratorChar1` renames the new entry's key, then the
                     // override deletes the entry it repeats.
                     let key = iterator_key(key, &mut ini.next_iterator_key);
-                    replace_entry(section, by_crc, &key, value);
+                    if value.is_empty() {
+                        // Round 86 C1: native drops empty values; only the
+                        // reserved feature channel records their presence.
+                        section.record_feature_authored(&key, true);
+                    } else {
+                        replace_entry(section, by_crc, &key, value);
+                    }
                 }
             }
             None => {}
@@ -373,7 +436,7 @@ fn link(
     let Some((section, _)) = section else {
         return;
     };
-    if section.entry_count() == 0 {
+    if section.entry_count() == 0 && !section.has_authored_feature_entries() {
         return;
     }
     let at = ini.sections.len();
@@ -432,9 +495,16 @@ pub(super) fn load_into(ini: &mut IniFile, data: &[u8], list: &str) -> IniSectio
                         Cow::Owned(renamed) => truncate_native_bytes(value, 0x1FE - renamed.len()),
                         Cow::Borrowed(_) => value,
                     };
-                    put_string(ini, &mut index, &mut written, name, &renamed, value);
+                    if value.is_empty() {
+                        // Round 86 C1: feature-only explicit-empty presence.
+                        put_feature_empty(ini, &mut index, name, &renamed);
+                    } else {
+                        put_string(ini, &mut index, &mut written, name, &renamed, value);
+                    }
                     if name.as_str() == list {
-                        replace_entry(&mut listed.0, &mut listed.1, &renamed, value);
+                        if !value.is_empty() {
+                            replace_entry(&mut listed.0, &mut listed.1, &renamed, value);
+                        }
                     }
                 }
                 None => {}

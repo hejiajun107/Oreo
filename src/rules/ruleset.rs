@@ -77,7 +77,7 @@ pub use sound_names::{SoundName, SoundNameId, SoundNames};
 pub use crate::rules::extension_ini::{
     EXTENSION_INI_CATEGORY_ANIM, EXTENSION_INI_CATEGORY_FEATURE,
     EXTENSION_INI_CATEGORY_PROJECTILE, EXTENSION_INI_CATEGORY_SUPERWEAPON,
-    EXTENSION_INI_CATEGORY_TECHNO,
+    EXTENSION_INI_CATEGORY_TECHNO, ExtensionIniState, ExtensionIniValue,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -832,7 +832,8 @@ pub struct RuleSet {
     /// and the category-1 identity fold are deterministic. Categories 0/2/3
     /// come from the processed rules INI; category 1 is (re)built from the
     /// bound ART registry by [`Self::install_art_data`]. Not serialized.
-    extension_ini: BTreeMap<crate::rules::extension_ini::ExtensionIniKey, String>,
+    extension_ini:
+        BTreeMap<crate::rules::extension_ini::ExtensionIniKey, crate::rules::extension_ini::ExtensionIniValue>,
     /// Distinct for every `RuleSet` the process builds, so a cache of this
     /// set's handles can tell it from another set ([`Self::serial`]).
     serial: u64,

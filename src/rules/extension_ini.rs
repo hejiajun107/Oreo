@@ -26,12 +26,15 @@
 //! [`RuleSet::extension_ini_value`](crate::rules::ruleset::RuleSet::extension_ini_value)
 //! (or [`RuleSet::has_extension_ini`](crate::rules::ruleset::RuleSet::has_extension_ini)).
 //!
-//! Round 86 adds the first C1 alpha slice: official read-only functional
-//! feature sections (`[Oreo.Extensions.<...>]`, category 4) read as raw
-//! strings from the final merged rules. See "Functional feature sections"
-//! below. This is a deliberately narrow alpha: typed validation,
-//! missing-versus-explicit-empty distinction and scenario/epoch reload rules
-//! are not provided.
+//! Round 86 adds official read-only functional feature sections
+//! (`[Oreo.Extensions.<...>]`, category 4) read as raw strings from the final
+//! merged rules. See "Functional feature sections" below. Round 86 C1 adds
+//! the missing-versus-explicit-empty distinction (authored `Key=`) through a
+//! feature-only presence channel and the three-way
+//! `RuleSet::extension_ini_state`; typed validation, defaults and policy live
+//! in the managed SDK (`FeatureIniSchema` / `FeatureKey<T>` /
+//! `TypedFeatureSection`). Scenario/epoch reload rules are still not
+//! provided.
 //!
 //! Round 86 also adds category 5: resolved, read-only type/ART **text
 //! metadata** computed on read from the loaded `ObjectType` and the bound ART
@@ -51,7 +54,7 @@
 //! | 1 | [`EXTENSION_INI_CATEGORY_ANIM`] | ART INI sections of allocated AnimTypes, bound by [`RuleSet::install_art_data`](crate::rules::ruleset::RuleSet::install_art_data) |
 //! | 2 | [`EXTENSION_INI_CATEGORY_PROJECTILE`] | rules INI sections of Bullet/Projectile types (weapon `Projectile=` references and `[Projectiles]`) |
 //! | 3 | [`EXTENSION_INI_CATEGORY_SUPERWEAPON`] | rules INI sections of registered `[SuperWeaponTypes]` |
-//! | 4 | [`EXTENSION_INI_CATEGORY_FEATURE`] | final merged rules INI sections whose full name starts ASCII-case-insensitively with `Oreo.Extensions.`, keyed by [`feature_section_hash`] of the ASCII-lowercased full section name |
+//! | 4 | [`EXTENSION_INI_CATEGORY_FEATURE`] | final merged rules INI sections whose full name starts ASCII-case-insensitively with `Oreo.Extensions.`, keyed by [`feature_section_hash`] of the ASCII-lowercased full section name; a stored value is non-empty text or an authored explicit empty ([`ExtensionIniValue::Empty`]) |
 //! | 5 | [`EXTENSION_INI_CATEGORY_TYPE_TEXT`] | computed on read from the resolved `ObjectType` and the bound ART registry; never stored in the extension INI map |
 //!
 //! Category bytes other than `0..=5` are reserved and currently always answer
@@ -60,7 +63,7 @@
 //! name; the section body is read from ART (`artmd.ini`), so their metadata
 //! is retained from the bound ART registry and not from the rules text.
 //!
-//! ## Functional feature sections (Round 86, C1 alpha)
+//! ## Functional feature sections (Round 86, C1)
 //!
 //! Extension packs that own functional settings (instead of per-type
 //! metadata) author them in their own namespaced rules sections:
@@ -100,18 +103,37 @@
 //!   never aliases a type entry: categories remain isolated.
 //! * **Keys and values.** Keys are ASCII case-insensitive exactly as in
 //!   categories 0-3 (lowercased into the store, last stored spelling wins).
-//!   Values are the final merged non-empty raw strings, verbatim apart from
+//!   Non-empty values are the final merged raw strings, verbatim apart from
 //!   the INI parser's surrounding-whitespace/comment removal: no type, range
 //!   or enumeration validation is done here, and lists stay raw comma
 //!   strings. All raw entries of the section are retained, including
 //!   engine-looking keys; the reader decides which keys it declares.
-//! * **Alpha limitation: empty is indistinguishable from missing.** The INI
-//!   parser does not store empty values, so an authored `Key=` is not
-//!   retained and reads back exactly like an absent key (`None` in Rust,
-//!   `Missing` in the SDK). An empty override in a later layer likewise does
-//!   not clear an earlier non-empty value. Distinguishing a missing key from
-//!   an explicit empty value is part of the full C1 target and is **not**
-//!   claimed by this slice.
+//! * **Missing versus explicit empty (Round 86 C1).** The native INI store
+//!   still drops empty values; no native reader, CRC, `SaveToPipe` or raw
+//!   multiplayer digest changes. For reserved feature sections only, the
+//!   parser keeps a side channel of authored keys (non-empty and empty) in
+//!   first-authored order, propagated through includes, `$Inherits`,
+//!   `[Child]:[Base]`, rules/mode/map passes and the processed projection.
+//!   The final state per lowercase key is therefore one of `Missing`,
+//!   `Empty` (authored `Key=`, whitespace-only or comment-only value, or a
+//!   later layer's empty clearing an earlier value) or `Value(raw)`.
+//!   `Key=` in a later layer clears an earlier value; a later value revives
+//!   it. The store keeps `Empty` as well as non-empty values:
+//!   `RuleSet::extension_ini_state` reports the three-way state,
+//!   `RuleSet::extension_ini_value` still returns only non-empty text
+//!   (`None` for Empty) and `RuleSet::has_extension_ini` reports both as
+//!   authored. Categories 0-3 keep the native empty-dropping behavior.
+//!   The side channel is in-memory only, like the extension store itself: it
+//!   is not serialized, so an existing save layout is unchanged and a
+//!   restored projection reads previously cleared keys as `Missing` (never
+//!   as the cleared earlier value). Explicit-empty state across save/reload
+//!   and scenario epochs remains pending C1 work.
+//! * **Host wire marker.** The Host `IniValue` callback keeps its signature.
+//!   For category 4 only an explicit empty answers required length `1` and
+//!   the one-byte NUL text [`EXTENSION_FEATURE_EMPTY_WIRE`]; missing still
+//!   answers `0`. A raw authored value can never contain NUL, so the marker
+//!   is unambiguous. The SDK decodes it to `OreoFeatureIniStatus.Empty`;
+//!   categories 0-3 never emit it.
 //! * **Duplicates and layers.** Retention runs over the processed final
 //!   projection (`ProcessedRulesLayers::ini`), not over raw files. Layers
 //!   that spell a section name identically are already folded into one final
@@ -121,8 +143,14 @@
 //!   ASCII case are distinct native INI sections and stay distinct in the
 //!   projection; they hash to the same feature key, so they are visited in
 //!   the projection's stored section order (first-seen order) and a key in a
-//!   later visited section overwrites the earlier one. The result is always
-//!   deterministic for a given layer stack.
+//!   later visited section overwrites the earlier one. Explicit-empty markers
+//!   follow the same authored order: base `A=1` plus later `a=` is `Empty`,
+//!   while base `A=` plus later `a=1` is `Value("1")`. As with values, once a
+//!   later layer has appended a new casing, a still-later layer writing the
+//!   original spelling updates that earlier position in place; the appended
+//!   spelling remains the last stored occurrence until it too is overridden
+//!   under its own exact spelling. The result is always deterministic for a
+//!   given layer stack.
 //! * **Lifetime.** Like categories 0, 2 and 3, category 4 is built once when
 //!   the [`RuleSet`](crate::rules::ruleset::RuleSet) is projected from the
 //!   processed rules and is read-only thereafter; values are not re-read from
@@ -205,10 +233,11 @@
 //!   decides which keys it declares; the engine does not filter by semantics.
 //! * Values are the final stored texts: surrounding whitespace and comments
 //!   are already removed by the INI parser, lists stay raw comma strings
-//!   (`a, b ,c` keeps its spacing), and empty values are not stored by the
-//!   INI parser, so an authored `Key=` is indistinguishable from a missing
-//!   key (`None`). This is also the documented C1 alpha limitation for
-//!   category 4. Every other value is kept verbatim, case included.
+//!   (`a, b ,c` keeps its spacing), and non-empty values are kept verbatim,
+//!   case included. Categories 0-3 still drop authored empty values, exactly
+//!   as native storage does, so `Key=` reads as missing there. Category 4
+//!   additionally records explicit-empty keys in its side channel and
+//!   answers [`ExtensionIniValue::Empty`] for them.
 //! * Lookup is ASCII case-insensitive on the key. The value retained for a
 //!   lowercase key is the value of the **last** exact spelling encountered
 //!   when walking the final section in its stored key order (Round 58, QA
@@ -298,15 +327,17 @@ pub const EXTENSION_INI_CATEGORY_PROJECTILE: u8 = 2;
 /// Host's SuperWeapon kind (`3`).
 pub const EXTENSION_INI_CATEGORY_SUPERWEAPON: u8 = 3;
 
-/// Round 86 (C1 alpha): extension INI category for functional feature
+/// Round 86 (C1): extension INI category for functional feature
 /// sections. Populated from every final merged rules section whose full name
 /// starts ASCII-case-insensitively with `Oreo.Extensions.` (the convention is
 /// `[Oreo.Extensions.<...>]`), and keyed by [`feature_section_hash`] of the
-/// ASCII-lowercased full section name rather than by a type name. Values are
-/// the final merged non-empty raw strings. Category `4`; the Host `IniValue`
-/// callback's `type_name_hash` operand carries the feature-section hash for
-/// this category. See the module docs for the alpha limitations
-/// (missing-versus-explicit-empty is not yet distinguishable).
+/// ASCII-lowercased full section name rather than by a type name. Stored
+/// values are [`ExtensionIniValue::Value`] for final merged non-empty raw
+/// text and [`ExtensionIniValue::Empty`] for an authored explicit empty
+/// (`Key=`), including a later layer's empty clearing an earlier value.
+/// Category `4`; the Host `IniValue` callback's `type_name_hash` operand
+/// carries the feature-section hash for this category. See the module docs
+/// for layer, inheritance and Host wire-marker rules.
 pub const EXTENSION_INI_CATEGORY_FEATURE: u8 = 4;
 
 /// Round 86: extension INI category for read-only resolved type/ART **text
@@ -348,6 +379,27 @@ pub const EXTENSION_INI_TYPE_TEXT_KEYS: &[&str] = &[
 /// section name with [`str::to_ascii_lowercase`].
 const FEATURE_SECTION_PREFIX: &str = "oreo.extensions.";
 
+/// Round 86 C1: reserved Host `IniValue` wire text for an explicitly authored
+/// empty feature value (`Key=`), used only for category 4. The native INI
+/// parser drops empty values, so the feature channel retains their presence
+/// separately and the callback answers this one-byte NUL marker instead of
+/// `0` (missing). A raw authored value can never contain NUL (`read_lines`
+/// ends the physical line there), so the marker is unambiguous. The SDK
+/// decodes it to `OreoFeatureIniStatus.Empty`; the Host ABI struct and
+/// callback signature are unchanged.
+pub const EXTENSION_FEATURE_EMPTY_WIRE: &str = "\0";
+
+/// Whether `name` is a reserved functional feature section
+/// (`[Oreo.Extensions.<...>]`): ASCII-case-insensitive match of the whole
+/// `oreo.extensions.` prefix on the full section name. This is the single
+/// predicate shared by the parser's explicit-empty retention and category-4
+/// projection.
+pub(crate) fn is_feature_section_name(name: &str) -> bool {
+    let prefix = FEATURE_SECTION_PREFIX.as_bytes();
+    let bytes = name.as_bytes();
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 /// Sorted store key: `(category, type-name FNV-1a hash, lowercase key)`.
 ///
 /// For category [`EXTENSION_INI_CATEGORY_FEATURE`] the middle field is
@@ -355,6 +407,45 @@ const FEATURE_SECTION_PREFIX: &str = "oreo.extensions.";
 /// Category [`EXTENSION_INI_CATEGORY_TYPE_TEXT`] is computed on read and never
 /// appears in this map.
 pub type ExtensionIniKey = (u8, u64, String);
+
+/// Round 86 C1: one retained extension INI entry. Categories 0-3 only ever
+/// hold `Value` (empty values are still dropped for them, as native does).
+/// Category 4 distinguishes an authored explicit empty (`Key=`) from a
+/// missing key: `Empty` is stored in the map so presence and value state are
+/// one deterministic, sorted fact. `extension_ini_value` still returns only
+/// non-empty raw strings; use `RuleSet::extension_ini_state` for the
+/// three-way answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionIniValue {
+    /// The key was authored with an explicit empty value in the final merged
+    /// rules (`Key=`), or a later layer's empty value cleared an earlier one.
+    Empty,
+    /// The key's final merged raw value is a non-empty string.
+    Value(String),
+}
+
+impl ExtensionIniValue {
+    /// The raw non-empty text, or `None` for an explicit empty entry.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            ExtensionIniValue::Value(value) => Some(value.as_str()),
+            ExtensionIniValue::Empty => None,
+        }
+    }
+}
+
+/// Round 86 C1: three-way answer for one extension INI key. `Missing` means
+/// no final authored entry exists; `Empty` means the final authored entry is
+/// an explicit empty (`Key=`, including a later layer overriding an earlier
+/// value with empty); `Value` is the final non-empty raw text. Categories
+/// 0-3 never answer `Empty`; category 4 can, and category 5 (computed on
+/// read, never stored) always answers `Missing` here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionIniState<'a> {
+    Missing,
+    Empty,
+    Value(&'a str),
+}
 
 /// FNV-1a 64-bit hash of a type name, matching Host `TypeNameHash`
 /// (property 26), hook `OreoHookCall.Reserved0` for Anim/Bullet subjects and
@@ -426,7 +517,7 @@ pub(crate) fn type_text_value<'a>(
     }
 }
 
-/// Round 86 (C1 alpha): retain every final merged rules section in the
+/// Round 86 (C1): retain every final merged rules section in the
 /// reserved `[Oreo.Extensions.<...>]` namespace under
 /// [`EXTENSION_INI_CATEGORY_FEATURE`].
 ///
@@ -434,9 +525,11 @@ pub(crate) fn type_text_value<'a>(
 /// projection's stored first-seen section order). A section is retained when
 /// its ASCII-lowercased full name starts with `oreo.extensions.`; its store
 /// hash is [`feature_section_hash`] of that name. Every raw entry of the
-/// section is copied through [`retain_section_entries`], so keys are ASCII
-/// case-insensitive with the last stored spelling winning and values are the
-/// final merged non-empty raw strings.
+/// section is copied from the feature channel's authored order
+/// ([`IniSection::feature_authored_entries`]), so keys are ASCII
+/// case-insensitive with the last authored spelling winning. Each final key
+/// is stored as [`ExtensionIniValue::Value`] (non-empty raw text) or
+/// [`ExtensionIniValue::Empty`] (explicit `Key=`).
 ///
 /// The INI passed here is the processed final projection
 /// (`ProcessedRulesLayers::ini`), where passes sharing an exact section
@@ -447,26 +540,34 @@ pub(crate) fn type_text_value<'a>(
 /// stack. Native duplicate sections/keys inside one pass are likewise
 /// resolved by the projection's selected final section before this copy.
 ///
-/// Empty values are not stored by the INI parser, so `Key=` is skipped; the
-/// missing-versus-explicit-empty distinction is a documented alpha limitation
-/// and not claimed here.
+/// A section whose only authored lines are explicit empties is still present
+/// in the processed projection and is retained as `Empty` entries.
 pub(crate) fn retain_feature_sections(
-    store: &mut BTreeMap<ExtensionIniKey, String>,
+    store: &mut BTreeMap<ExtensionIniKey, ExtensionIniValue>,
     ini: &IniFile,
 ) {
     for name in ini.section_names() {
-        if !name.to_ascii_lowercase().starts_with(FEATURE_SECTION_PREFIX) {
+        if !is_feature_section_name(name) {
             continue;
         }
         let Some(section) = ini.section(name) else {
             continue;
         };
-        retain_section_entries(
-            store,
-            EXTENSION_INI_CATEGORY_FEATURE,
-            feature_section_hash(name),
-            section,
-        );
+        let hash = feature_section_hash(name);
+        // Round 86 C1: walk the feature channel's own authored-key order,
+        // which covers explicit empties as well as non-empty stored entries.
+        // The last authored occurrence of a lowercase key wins, so a later
+        // `Key=` clears an earlier value and a later value revives it. The
+        // native `entries`/`key_order` are not modified and are not used for
+        // empty presence here.
+        for (key, value) in section.feature_authored_entries() {
+            let key = key.to_ascii_lowercase();
+            let stored = match value {
+                Some(text) => ExtensionIniValue::Value(text.to_owned()),
+                None => ExtensionIniValue::Empty,
+            };
+            store.insert((EXTENSION_INI_CATEGORY_FEATURE, hash, key), stored);
+        }
     }
 }
 
@@ -479,14 +580,17 @@ pub(crate) fn retain_feature_sections(
 /// section that is the later spelling; across rules layers it is the later
 /// layer's override even when its casing differs from the base layer's.
 pub(crate) fn retain_entry(
-    store: &mut BTreeMap<ExtensionIniKey, String>,
+    store: &mut BTreeMap<ExtensionIniKey, ExtensionIniValue>,
     category: u8,
     type_name_hash: u64,
     key: &str,
     value: &str,
 ) {
     let key = key.to_ascii_lowercase();
-    store.insert((category, type_name_hash, key), value.to_owned());
+    store.insert(
+        (category, type_name_hash, key),
+        ExtensionIniValue::Value(value.to_owned()),
+    );
 }
 
 /// Copy every stored raw entry of `section` into `store` for the given type.
@@ -499,7 +603,7 @@ pub(crate) fn retain_entry(
 /// [`retain_entry`] lets the last occurrence win, a case-variant key appended
 /// by a later rules/mode/map layer overrides the earlier base value.
 pub(crate) fn retain_section_entries(
-    store: &mut BTreeMap<ExtensionIniKey, String>,
+    store: &mut BTreeMap<ExtensionIniKey, ExtensionIniValue>,
     category: u8,
     type_name_hash: u64,
     section: &IniSection,
@@ -517,7 +621,7 @@ pub(crate) fn retain_section_entries(
 /// ART section's stored key order, so the last case-insensitive occurrence
 /// wins exactly as in [`retain_section_entries`].
 pub(crate) fn retain_raw_entries(
-    store: &mut BTreeMap<ExtensionIniKey, String>,
+    store: &mut BTreeMap<ExtensionIniKey, ExtensionIniValue>,
     category: u8,
     type_name_hash: u64,
     entries: &[(String, String)],

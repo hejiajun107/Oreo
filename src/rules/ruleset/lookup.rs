@@ -1513,8 +1513,9 @@ impl RuleSet {
     ///   [`EXTENSION_INI_CATEGORY_SUPERWEAPON`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_SUPERWEAPON)
     ///   (`3`) or
     ///   [`EXTENSION_INI_CATEGORY_FEATURE`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_FEATURE)
-    ///   (`4`, Round 86 C1 alpha: raw strings of final merged
-    ///   `[Oreo.Extensions.<...>]` functional feature sections). Category 5
+    ///   (`4`, Round 86 C1: raw non-empty strings of final merged
+    ///   `[Oreo.Extensions.<...>]` functional feature sections; an authored
+    ///   explicit empty has no raw text here and answers `None`). Category 5
     ///   ([`EXTENSION_INI_CATEGORY_TYPE_TEXT`](crate::rules::extension_ini::EXTENSION_INI_CATEGORY_TYPE_TEXT))
     ///   is computed on read and is **not** stored here: this method always
     ///   answers `None` for it; use [`Self::type_text_metadata`] (or the Host
@@ -1534,8 +1535,8 @@ impl RuleSet {
     /// every object of that type, and a type conversion reads the new type's
     /// own entry. Values are not re-read from disk at runtime. Category 4
     /// follows the same lifetime (built once with the rules, read-only raw
-    /// strings); it does not distinguish a missing key from an authored empty
-    /// value yet (C1 alpha limitation).
+    /// strings); use [`Self::extension_ini_state`] to distinguish a missing
+    /// key from an authored explicit empty value.
     pub fn extension_ini_value(
         &self,
         category: u8,
@@ -1543,7 +1544,34 @@ impl RuleSet {
         key: &str,
     ) -> Option<&str> {
         let lookup = (category, type_name_hash, key.to_ascii_lowercase());
-        self.extension_ini.get(&lookup).map(String::as_str)
+        self.extension_ini
+            .get(&lookup)
+            .and_then(crate::rules::extension_ini::ExtensionIniValue::as_str)
+    }
+
+    /// Round 86 C1: three-way state of one extension INI key: `Missing`,
+    /// `Empty` (explicitly authored `Key=`, including a later layer's empty
+    /// value over an earlier non-empty one) or `Value(raw)`. The lookup is
+    /// identical to [`Self::extension_ini_value`] (ASCII case-insensitive
+    /// key). Categories 0-3 only answer `Missing` or `Value`; category 5 is
+    /// computed on read and always answers `Missing` here. See
+    /// [`crate::rules::extension_ini`] for the feature-channel semantics.
+    pub fn extension_ini_state(
+        &self,
+        category: u8,
+        type_name_hash: u64,
+        key: &str,
+    ) -> crate::rules::extension_ini::ExtensionIniState<'_> {
+        let lookup = (category, type_name_hash, key.to_ascii_lowercase());
+        match self.extension_ini.get(&lookup) {
+            None => crate::rules::extension_ini::ExtensionIniState::Missing,
+            Some(crate::rules::extension_ini::ExtensionIniValue::Empty) => {
+                crate::rules::extension_ini::ExtensionIniState::Empty
+            }
+            Some(crate::rules::extension_ini::ExtensionIniValue::Value(value)) => {
+                crate::rules::extension_ini::ExtensionIniState::Value(value.as_str())
+            }
+        }
     }
 
     /// Round 86: final resolved, read-only type/ART **text metadata** for the
@@ -1581,20 +1609,28 @@ impl RuleSet {
     /// Round 55: whether the final merged section of the registered type
     /// retained an entry for `key` (ASCII case-insensitive). A known type
     /// with no such key answers `false`, as does an unregistered type; see
-    /// [`Self::extension_ini_value`].
+    /// [`Self::extension_ini_value`]. Round 86 C1: for category 4 an authored
+    /// explicit empty is a retained entry and answers `true` even though
+    /// [`Self::extension_ini_value`] is `None`; use
+    /// [`Self::extension_ini_state`] for the value state.
     pub fn has_extension_ini(&self, category: u8, type_name_hash: u64, key: &str) -> bool {
-        self.extension_ini_value(category, type_name_hash, key).is_some()
+        let lookup = (category, type_name_hash, key.to_ascii_lowercase());
+        self.extension_ini.contains_key(&lookup)
     }
 
-    /// Round 55: every retained extension INI entry in deterministic sorted
-    /// order: category, type-name hash, lowercase key, raw value. Useful for
-    /// diagnostics and identity tests; normal readers use
-    /// [`Self::extension_ini_value`].
+    /// Round 55: every retained non-empty extension INI entry in
+    /// deterministic sorted order: category, type-name hash, lowercase key,
+    /// raw value. Useful for diagnostics and identity tests; normal readers
+    /// use [`Self::extension_ini_value`] or [`Self::extension_ini_state`].
+    /// Round 86 C1: category-4 explicit-empty entries are not listed here
+    /// (they have no raw text); [`Self::extension_ini_state`] reports them.
     pub fn extension_ini_entries(&self) -> impl Iterator<Item = (u8, u64, &str, &str)> {
         self.extension_ini
             .iter()
-            .map(|((category, type_name_hash, key), value)| {
-                (*category, *type_name_hash, key.as_str(), value.as_str())
+            .filter_map(|((category, type_name_hash, key), value)| {
+                value.as_str().map(|value| {
+                    (*category, *type_name_hash, key.as_str(), value)
+                })
             })
     }
 

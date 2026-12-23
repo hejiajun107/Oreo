@@ -35,8 +35,11 @@
 //! 427) through the real Host `Get` callback.
 
 use vera20k_core::rules::art_data::ArtRegistry;
-use vera20k_core::rules::extension_ini::{feature_section_hash, type_name_hash};
+use vera20k_core::rules::extension_ini::{
+    ExtensionIniState, feature_section_hash, type_name_hash,
+};
 use vera20k_core::rules::ini_parser::IniFile;
+use vera20k_core::rules::native_processing::{RulesLayerKind, RulesLayerStack};
 use vera20k_core::rules::ruleset::RuleSet;
 use vera20k_core::sim::arena_fixture::{clear_ground_ini, rival_arena};
 use vera20k_core::sim::ext_native::test_support as host;
@@ -103,7 +106,9 @@ fn host_callbacks_refuse_over_depth_and_foreign_thread() {
 /// raw extension INI store on the hook thread. Return contract: required
 /// UTF-8 byte length > 0 and copy when the buffer fits; 0 when missing;
 /// -1 invalid argument; -2 no rules/outside a hook world; -7 over-deep
-/// access refused. The sizing query (null/0) never writes.
+/// access refused. The sizing query (null/0) never writes. Round 86 C1:
+/// category 4 additionally answers the one-byte NUL wire marker for an
+/// authored explicit empty (`Key=`), which the SDK decodes to `Empty`.
 #[test]
 fn host_ini_value_reads_final_merged_extension_metadata() {
     let rules = RuleSet::from_ini(&clear_ground_ini(
@@ -138,7 +143,16 @@ fn host_ini_value_reads_final_merged_extension_metadata() {
     assert_eq!(
         rules.extension_ini_value(4, demo, "EmptyKey"),
         None,
-        "authored empty value is not retained (documented alpha limitation)"
+        "raw value API returns only non-empty strings"
+    );
+    assert_eq!(
+        rules.extension_ini_state(4, demo, "EmptyKey"),
+        ExtensionIniState::Empty,
+        "Round 86 C1: explicit empty is retained as its own state"
+    );
+    assert_eq!(
+        rules.extension_ini_state(4, demo, "MissingKey"),
+        ExtensionIniState::Missing
     );
     let mut sim = Simulation::new();
     let key = b"AuraRange";
@@ -242,8 +256,32 @@ fn host_ini_value_reads_final_merged_extension_metadata() {
         );
         assert_eq!(
             host::host_ini_value(4, demo, b"EmptyKey", IniValueBuffer::Sizing),
-            0,
-            "an authored empty value answers missing (alpha limitation)"
+            1,
+            "an explicitly empty feature value answers the one-byte NUL wire marker"
+        );
+        let mut empty_wire = [0xAAu8; 4];
+        let empty_required = host::host_ini_value(
+            4,
+            demo,
+            b"EmptyKey",
+            IniValueBuffer::Buffer(&mut empty_wire[..]),
+        );
+        assert_eq!(empty_required, 1, "explicit-empty wire length is one byte");
+        assert_eq!(
+            &empty_wire[..1],
+            b"\0",
+            "explicit empty is encoded as a single NUL, never copied as a visible value"
+        );
+        assert_eq!(empty_wire[1..], [0xAA, 0xAA, 0xAA], "only the wire byte is written");
+        assert_eq!(
+            host::host_ini_value(
+                4,
+                demo,
+                b"EmptyKey",
+                IniValueBuffer::Buffer(&mut [])
+            ),
+            1,
+            "a zero-capacity buffer still reports the required wire length without writing"
         );
         assert_eq!(
             host::host_ini_value(4, mtnk, key, IniValueBuffer::Sizing),
@@ -1108,6 +1146,120 @@ fn host_get_passenger_roster_slots_follow_cargo_then_garrison_order() {
             get(barracks, 303),
             (3, -1),
             "garrison slot past the occupant count is Gone"
+        );
+    });
+}
+
+/// Round 86 C1: the real Host `IniValue` callback keeps missing, explicit
+/// empty and non-empty feature values distinct across rules/mode/map layers.
+/// Category 4 answers the one-byte NUL wire marker for an explicit empty;
+/// missing answers `0`, a value copies its raw bytes, and categories 0-3 never
+/// emit the marker.
+#[test]
+fn host_ini_value_distinguishes_missing_and_explicit_empty_feature_values() {
+    let mut layers = RulesLayerStack::new(IniFile::from_str(
+        "[VehicleTypes]\n\
+         0=MTNK\n\
+         [MTNK]\n\
+         Strength=400\n\
+         AuraRange=\n\
+         [Oreo.Extensions.HostLayer]\n\
+         Mode=Alpha\n\
+         Title=Base Title\n\
+         Keep=yes\n",
+    ));
+    layers.push(
+        RulesLayerKind::LangRule,
+        IniFile::from_str(
+            "[Oreo.Extensions.HostLayer]\nMode=\nTitle=\nOnlyEmpty=\n",
+        ),
+    );
+    layers.push(
+        RulesLayerKind::Scenario,
+        IniFile::from_str(
+            "[Oreo.Extensions.HostLayer]\nMode=MapMode\nTitle=\n",
+        ),
+    );
+    let rules = RuleSet::from_rules_layers(&layers).expect("layered feature host rules load");
+    let section = feature_section_hash("Oreo.Extensions.HostLayer");
+    let mtnk = type_name_hash("MTNK");
+    assert_eq!(
+        rules.extension_ini_state(4, section, "Mode"),
+        vera20k_core::rules::extension_ini::ExtensionIniState::Value("MapMode")
+    );
+    assert_eq!(
+        rules.extension_ini_state(4, section, "Title"),
+        vera20k_core::rules::extension_ini::ExtensionIniState::Empty
+    );
+    assert_eq!(
+        rules.extension_ini_state(4, section, "OnlyEmpty"),
+        vera20k_core::rules::extension_ini::ExtensionIniState::Empty
+    );
+    assert_eq!(
+        rules.extension_ini_state(4, section, "MissingKey"),
+        vera20k_core::rules::extension_ini::ExtensionIniState::Missing
+    );
+    assert_eq!(
+        rules.extension_ini_state(0, mtnk, "AuraRange"),
+        vera20k_core::rules::extension_ini::ExtensionIniState::Missing,
+        "category 0 still drops an authored empty value"
+    );
+
+    let mut sim = Simulation::new();
+    host::with_world_guard(&mut sim, &rules, || {
+        // Revived by the later scenario layer under the same exact spelling.
+        let mut mode = [0u8; 8];
+        let mode_written =
+            host::host_ini_value(4, section, b"Mode", IniValueBuffer::Buffer(&mut mode[..]));
+        assert_eq!(mode_written, 7);
+        assert_eq!(&mode[..7], b"MapMode");
+
+        // Explicit empties answer the one-byte NUL wire marker on every key
+        // casing, including an empty introduced by the language layer and
+        // cleared again by the scenario layer.
+        for key in [&b"Title"[..], &b"TITLE"[..], &b"OnlyEmpty"[..], &b"onlyempty"[..]] {
+            assert_eq!(
+                host::host_ini_value(4, section, key, IniValueBuffer::Sizing),
+                1,
+                "explicit-empty wire length for {:?}",
+                String::from_utf8_lossy(key)
+            );
+            let mut wire = [0xAAu8; 2];
+            let written =
+                host::host_ini_value(4, section, key, IniValueBuffer::Buffer(&mut wire[..]));
+            assert_eq!(written, 1);
+            assert_eq!(&wire[..1], b"\0", "explicit empty is the NUL wire marker");
+            assert_eq!(wire[1], 0xAA, "only the one wire byte is written");
+        }
+        // Missing feature key remains 0, distinct from the marker above.
+        assert_eq!(
+            host::host_ini_value(4, section, b"MissingKey", IniValueBuffer::Sizing),
+            0
+        );
+        // Untouched value stays a raw value string.
+        let mut keep = [0u8; 4];
+        let keep_written =
+            host::host_ini_value(4, section, b"Keep", IniValueBuffer::Buffer(&mut keep[..]));
+        assert_eq!(keep_written, 3);
+        assert_eq!(&keep[..3], b"yes");
+        // Categories 0-3 keep their native behavior: an authored empty is not
+        // stored and does not emit the category-4 marker.
+        assert_eq!(
+            host::host_ini_value(0, mtnk, b"AuraRange", IniValueBuffer::Sizing),
+            0,
+            "category 0 empty is still missing, never the feature marker"
+        );
+        // The section hash must be the feature-section hash and keys for a
+        // non-feature category do not alias the feature channel.
+        assert_eq!(
+            host::host_ini_value(
+                4,
+                type_name_hash("Oreo.Extensions.HostLayer"),
+                b"Title",
+                IniValueBuffer::Sizing
+            ),
+            0,
+            "raw-cased section name is not the feature hash"
         );
     });
 }

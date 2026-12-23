@@ -3337,6 +3337,24 @@ unsafe extern "C" fn host_get(
             // ScriptManager.HashTypeName in the SDK (used for type bindings).
             type_name_hash(world.interner.resolve(entity.type_ref())) as i64
         }
+        // Round 86: resolved type-level metadata for Mars UnitFilterBar /
+        // BatchBoarding. These custom IDs sit above every wasm `PROPERTIES`
+        // id (0..=250), so no module property number is reinterpreted.
+        // `PassengerCapacity`: signed native `Passengers=` at
+        // `TechnoTypeClass+0x5E0`, widened to i64; negative and zero authored
+        // values are preserved raw rather than clamped to a hold capacity.
+        251 => object_type.map_or(0, |object| i64::from(object.passengers)),
+        // `SizeLimitBits`: raw IEEE-754 binary64 bits of `SizeLimit=` at
+        // `TechnoTypeClass+0x388`. 0 is both the unavailable-type answer and
+        // the constructor's `+0.0` seed (`0x00710AF0`).
+        252 => object_type.map_or(0, |object| {
+            i64::from_ne_bytes(object.size_limit.to_bits().to_ne_bytes())
+        }),
+        // `TypeInsignificant` / `TypeDontScore`: the resolved type's authored
+        // `Insignificant=` (`ObjectTypeClass+0x232`) and `DontScore=` bytes;
+        // 0 for an unflagged type and when no type resolves.
+        253 => i64::from(object_type.is_some_and(|object| object.insignificant)),
+        254 => i64::from(object_type.is_some_and(|object| object.dont_score)),
         // Round 86: existing generic read-only object properties, read through
         // the wasm modules' Reader (`ext_modules::read_sim_property`) so the
         // native Host Get callback shares their appendix 7 semantics.

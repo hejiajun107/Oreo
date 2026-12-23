@@ -650,3 +650,109 @@ fn host_get_generic_object_properties_reuse_the_module_reader() {
         assert_eq!(get(rider, 20), (0, 0), "TransportSpaceLeft: no hold, no garrison");
     });
 }
+
+/// Round 86: resolved type-level metadata for Mars UnitFilterBar /
+/// BatchBoarding. Host `Get` exposes four custom read-only properties whose
+/// IDs sit above every wasm `PROPERTIES` id (0..=250) so no module property
+/// number is reinterpreted:
+/// * 251 `PassengerCapacity`: raw signed `Passengers=` (i64 widened, negatives
+///   preserved);
+/// * 252 `SizeLimitBits`: raw IEEE-754 binary64 bits of `SizeLimit=`;
+/// * 253 `TypeInsignificant`: authored `Insignificant=` byte;
+/// * 254 `TypeDontScore`: authored `DontScore=` byte.
+/// The real rules fixture proves an authored transport type, an unflagged type
+/// with its own capacity, and a negative signed capacity; values come from the
+/// resolved `ObjectType` the object's interned type reference names.
+#[test]
+fn host_get_type_level_techno_metadata_uses_the_resolved_object_type() {
+    let rules = RuleSet::from_ini(&clear_ground_ini(
+        "[General]\nBaseUnit=AMCV\n\
+         [VehicleTypes]\n0=MTNK\n1=HARV\n2=NEGV\n\
+         [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+         Passengers=7\nSizeLimit=2.5\nInsignificant=yes\nDontScore=yes\n\
+         [HARV]\nOwner=Americans,Russians\nCost=1400\nTechLevel=1\nStrength=1000\nSight=6\n\
+         Passengers=5\n\
+         [NEGV]\nOwner=Americans,Russians\nCost=500\nTechLevel=1\nStrength=200\nSight=6\n\
+         Passengers=-3\n",
+    ))
+    .expect("type-level metadata rules");
+    let mut sim = rival_arena(&rules, 0x7055_0000_0087);
+    let flagged = sim
+        .spawn_object("MTNK", "Russians", 6, 6, 0, &rules)
+        .expect("flagged transport type spawns");
+    let unflagged = sim
+        .spawn_object("HARV", "Russians", 8, 8, 0, &rules)
+        .expect("unflagged type spawns");
+    let negative = sim
+        .spawn_object("NEGV", "Russians", 10, 10, 0, &rules)
+        .expect("negative-capacity type spawns");
+
+    host::with_host_world(&sim, &rules, || {
+        let get = |subject: u64, property: i32| {
+            let mut out = -1i64;
+            let status = host::host_get(subject, property, &mut out);
+            (status, out)
+        };
+
+        // MTNK: Passengers=7, SizeLimit=2.5, Insignificant=yes, DontScore=yes.
+        const SIZE_LIMIT_2_5_BITS: i64 = 0x4004_0000_0000_0000;
+        assert_eq!(
+            get(flagged, 251),
+            (0, 7),
+            "PassengerCapacity: signed Passengers=7 widened to i64"
+        );
+        let raw_bits = get(flagged, 252);
+        assert_eq!(
+            raw_bits,
+            (0, SIZE_LIMIT_2_5_BITS),
+            "SizeLimitBits: raw IEEE-754 binary64 bits of SizeLimit=2.5"
+        );
+        assert_eq!(
+            raw_bits.1,
+            2.5_f64.to_bits() as i64,
+            "SizeLimitBits matches the native f64 bit pattern"
+        );
+        assert_eq!(
+            f64::from_bits(raw_bits.1 as u64),
+            2.5,
+            "decoding the raw IEEE-754 bits recovers 2.5 (the SDK's Int64BitsToDouble decode)"
+        );
+        assert_eq!(get(flagged, 253), (0, 1), "TypeInsignificant: Insignificant=yes");
+        assert_eq!(get(flagged, 254), (0, 1), "TypeDontScore: DontScore=yes");
+
+        // HARV: unflagged type with Passengers=5 and no SizeLimit= key, so
+        // the flags read 0 and the native binary64 constructor seed is +0.0.
+        assert_eq!(
+            get(unflagged, 251),
+            (0, 5),
+            "PassengerCapacity: capacity is independent of the type flags"
+        );
+        assert_eq!(get(unflagged, 252), (0, 0), "SizeLimitBits: default SizeLimit=0.0 bits");
+        assert_eq!(get(unflagged, 253), (0, 0), "TypeInsignificant: absent Insignificant= is 0");
+        assert_eq!(get(unflagged, 254), (0, 0), "TypeDontScore: absent DontScore= is 0");
+
+        // NEGV: Passengers=-3 is kept as the raw signed native value rather
+        // than being clamped or cast to an unsigned hold size.
+        assert_eq!(
+            get(negative, 251),
+            (0, -3),
+            "PassengerCapacity: negative signed Passengers= is preserved"
+        );
+        assert_eq!(get(negative, 252), (0, 0), "SizeLimitBits: default SizeLimit=0.0 bits");
+        assert_eq!(get(negative, 253), (0, 0), "TypeInsignificant: absent Insignificant= is 0");
+        assert_eq!(get(negative, 254), (0, 0), "TypeDontScore: absent DontScore= is 0");
+
+        // Module property numbers (including 90 Kills and 250 FrameAngle) stay
+        // outside this custom binding range: Host Get still rejects them.
+        assert_eq!(
+            get(flagged, 90),
+            (4, -1),
+            "wasm house property 90 (Kills) is not reinterpreted"
+        );
+        assert_eq!(
+            get(flagged, 250),
+            (4, -1),
+            "last wasm property 250 (FrameAngle) is not overridden"
+        );
+    });
+}

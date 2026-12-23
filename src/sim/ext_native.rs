@@ -3375,6 +3375,33 @@ unsafe extern "C" fn host_get(
         // 0 for an unflagged type and when no type resolves.
         253 => i64::from(object_type.is_some_and(|object| object.insignificant)),
         254 => i64::from(object_type.is_some_and(|object| object.dont_score)),
+        // Round 86: per-passenger roster subjects for Mars BatchBoarding /
+        // garrison-aware extensions. `PassengerSlotFirst` (300) through
+        // `PassengerSlotFirst + PassengerSlotCount - 1` (427) are read-only
+        // slots over the same authoritative role `PassengerCount` (19) sums:
+        // cargo passengers first in CargoClass list order, then building
+        // garrison occupants in their vector order. `PassengerCount` is
+        // `role.passenger_count() + role.occupants().count().max(0)`, i.e.
+        // exactly the concatenation below. Out-of-range and empty slots answer
+        // status 3 (Gone), like a missing subject; the SDK treats non-OK as an
+        // absent slot. IDs 0..=299 and 428+ keep their existing behavior.
+        300..=427 => {
+            let role = entity.passenger_role();
+            let index = (property - 300) as usize;
+            let cargo = role.cargo().map(|cargo| cargo.passengers());
+            let cargo_len = cargo.map_or(0, |passengers| passengers.len());
+            let passenger = if index < cargo_len {
+                cargo.and_then(|passengers| passengers.get(index)).copied()
+            } else {
+                role.occupants().ids().get(index - cargo_len).copied()
+            };
+            match passenger {
+                // A zero stable id is not a bindable Techno subject; report
+                // the slot as absent rather than a successful zero read.
+                Some(id) if id != 0 => id as i64,
+                Some(_) | None => return 3,
+            }
+        }
         // Round 86: existing generic read-only object properties, read through
         // the wasm modules' Reader (`ext_modules::read_sim_property`) so the
         // native Host Get callback shares their appendix 7 semantics.

@@ -29,6 +29,10 @@
 //! Round 86: `host_ini_value_reads_resolved_type_text_metadata_category_five`
 //! covers the computed category 5 type/ART text metadata through the same
 //! callback and a real rules + fixed-ART RuleSet world.
+//! Round 86: `host_get_passenger_roster_slots_follow_cargo_then_garrison_order`
+//! covers the generic per-passenger roster slots (custom properties
+//! `PassengerSlotFirst` 300 .. `PassengerSlotFirst + PassengerSlotCount - 1`
+//! 427) through the real Host `Get` callback.
 
 use vera20k_core::rules::art_data::ArtRegistry;
 use vera20k_core::rules::extension_ini::{feature_section_hash, type_name_hash};
@@ -965,6 +969,145 @@ fn host_get_type_level_techno_metadata_uses_the_resolved_object_type() {
             get(flagged, 250),
             (4, -1),
             "last wasm property 250 (FrameAngle) is not overridden"
+        );
+    });
+}
+
+/// Round 86: generic per-passenger roster subjects for extensions that
+/// enumerate loaded passengers/garrison occupants and combine them with
+/// `PassengerCount`, `TransportSubject`, `PassengerCapacity` and
+/// `SizeLimit`. Custom read-only Host `Get` properties 300..=427
+/// (`PassengerSlotFirst` .. + `PassengerSlotCount` - 1) index the same
+/// authoritative role `PassengerCount` sums: cargo passengers first in
+/// CargoClass list order, then building garrison occupants in vector order.
+/// Out-of-range/empty slots answer host status 3 (Gone); 299 and 428 stay
+/// unbound and answer 4 (Unsupported). Existing IDs keep their behavior.
+#[test]
+fn host_get_passenger_roster_slots_follow_cargo_then_garrison_order() {
+    use vera20k_core::sim::passenger::{PassengerCargo, PassengerRole};
+
+    let rules = RuleSet::from_ini(&clear_ground_ini(
+        "[General]\nBaseUnit=AMCV\n\
+         [VehicleTypes]\n0=MTNK\n\
+         [BuildingTypes]\n0=GAPILE\n\
+         [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\n\
+         Passengers=7\nSizeLimit=10\n\
+         [GAPILE]\nOwner=Americans,Russians\nCost=500\nTechLevel=1\nStrength=500\nSight=6\n\
+         MaxNumberOccupants=5\n",
+    ))
+    .expect("roster rules");
+    let mut sim = rival_arena(&rules, 0x7055_0000_0088);
+    let carrier = sim
+        .spawn_object("MTNK", "Russians", 6, 6, 0, &rules)
+        .expect("carrier tank spawns");
+    let plain = sim
+        .spawn_object("MTNK", "Russians", 10, 6, 0, &rules)
+        .expect("plain tank spawns");
+    let full = sim
+        .spawn_object("MTNK", "Russians", 14, 6, 0, &rules)
+        .expect("full-roster tank spawns");
+    let barracks = sim
+        .spawn_object("GAPILE", "Russians", 20, 20, 0, &rules)
+        .expect("barracks spawns");
+
+    // Carrier: two cargo passengers (CargoClass head order 501, 502) plus two
+    // independent garrison occupants (701, 702) on the same role.
+    {
+        let entity = sim.entity_mut_for_test(carrier).expect("carrier entity");
+        let mut cargo = PassengerCargo::new(7, 10.0);
+        cargo.board_forced_chain(&[(501, 1.0), (502, 2.0)]);
+        let mut role = PassengerRole::transport(cargo);
+        role.set_occupants_for_test(vec![701, 702], 0);
+        entity.set_passenger_role_for_test(role);
+    }
+    // Full roster: exactly PassengerSlotCount (128) occupants fill 300..=427.
+    {
+        let entity = sim.entity_mut_for_test(full).expect("full-roster entity");
+        let mut role = PassengerRole::default();
+        role.set_occupants_for_test((1000..1128).collect(), 0);
+        entity.set_passenger_role_for_test(role);
+    }
+    // Building: a real Structure with only garrison occupants, no cargo hold.
+    {
+        let entity = sim
+            .entity_mut_for_test(barracks)
+            .expect("barracks entity");
+        let mut role = PassengerRole::default();
+        role.set_occupants_for_test(vec![801, 802, 803], 0);
+        entity.set_passenger_role_for_test(role);
+    }
+
+    host::with_host_world(&sim, &rules, || {
+        let get = |subject: u64, property: i32| {
+            let mut out = -1i64;
+            let status = host::host_get(subject, property, &mut out);
+            (status, out)
+        };
+
+        // Mixed carrier: PassengerCount is cargo (2) + occupants (2), and the
+        // roster lists cargo first, then occupants.
+        assert_eq!(
+            get(carrier, 19),
+            (0, 4),
+            "PassengerCount sums two cargo passengers and two garrison occupants"
+        );
+        assert_eq!(get(carrier, 300), (0, 501), "slot 0: first cargo passenger");
+        assert_eq!(get(carrier, 301), (0, 502), "slot 1: second cargo passenger");
+        assert_eq!(get(carrier, 302), (0, 701), "slot 2: first garrison occupant");
+        assert_eq!(get(carrier, 303), (0, 702), "slot 3: second garrison occupant");
+        assert_eq!(
+            get(carrier, 304),
+            (3, -1),
+            "first slot past PassengerCount is Gone, out untouched"
+        );
+        assert_eq!(
+            get(carrier, 427),
+            (3, -1),
+            "last reserved roster slot is Gone when empty"
+        );
+        assert_eq!(
+            get(carrier, 299),
+            (4, -1),
+            "property 299 just below the roster is not reinterpreted"
+        );
+        assert_eq!(
+            get(carrier, 428),
+            (4, -1),
+            "property 428 just above the roster is not reinterpreted"
+        );
+        // Existing properties on the same carrier keep their values.
+        assert_eq!(get(carrier, 251), (0, 7), "PassengerCapacity stays Passengers=7");
+        assert_eq!(
+            get(carrier, 20),
+            (0, 4),
+            "TransportSpaceLeft stays Passengers=7 less cargo Size=3"
+        );
+        assert_eq!(get(carrier, 18), (0, 0), "Transport stays 0: carrier is not inside");
+
+        // Non-transport without a role: zero passengers, every slot is Gone.
+        assert_eq!(get(plain, 19), (0, 0), "plain tank has PassengerCount 0");
+        assert_eq!(get(plain, 300), (3, -1), "non-transport slot 300 is Gone");
+        assert_eq!(get(plain, 427), (3, -1), "non-transport slot 427 is Gone");
+
+        // Inclusive upper bound: 128 occupants occupy 300..=427 exactly.
+        assert_eq!(get(full, 19), (0, 128), "full roster PassengerCount is 128");
+        assert_eq!(get(full, 300), (0, 1000), "first roster slot");
+        assert_eq!(get(full, 427), (0, 1127), "last roster slot 427 is readable");
+        assert_eq!(get(full, 428), (4, -1), "property 428 is outside the roster");
+
+        // Real building garrison: occupants alone fill the roster from 300.
+        assert_eq!(
+            get(barracks, 19),
+            (0, 3),
+            "garrison building PassengerCount is its occupant count"
+        );
+        assert_eq!(get(barracks, 300), (0, 801), "garrison slot 0");
+        assert_eq!(get(barracks, 301), (0, 802), "garrison slot 1");
+        assert_eq!(get(barracks, 302), (0, 803), "garrison slot 2");
+        assert_eq!(
+            get(barracks, 303),
+            (3, -1),
+            "garrison slot past the occupant count is Gone"
         );
     });
 }

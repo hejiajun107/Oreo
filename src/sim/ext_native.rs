@@ -1525,7 +1525,7 @@ struct WorldGuard {
 }
 
 impl WorldGuard {
-    fn enter(sim: &mut Simulation, rules: &RuleSet) -> Self {
+    fn enter(sim: &Simulation, rules: &RuleSet) -> Self {
         let depth = WORLD_DEPTH.with(|cell| {
             let next = cell.get().saturating_add(1);
             cell.set(next);
@@ -1555,6 +1555,35 @@ impl Drop for WorldGuard {
         CURRENT_RULES.with(|cell| cell.set(self.previous_rules));
         WORLD_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
     }
+}
+
+/// Round 86 (R29/G15): one-time generic read-only property export for the
+/// extension-layer ReadModel port.
+///
+/// Temporarily installs `sim` and `rules` as the current read-only world with
+/// the same reentrancy depth accounting as the hook world guard, then invokes
+/// the native `host_get` with a local output slot. Returns the raw host status
+/// and raw `i64` payload; on a non-zero status the payload is zero because
+/// `host_get` does not write its output on failure.
+///
+/// The previous world, rules and depth are restored when this function
+/// returns, including when `host_get` answers with an error. This safe helper
+/// never creates `&mut Simulation` and does not alter `host_get`'s property
+/// semantics: it is a general entry point to the existing registered read
+/// dispatch, not per-field logic.
+pub fn read_registered_property(
+    sim: &Simulation,
+    rules: &RuleSet,
+    subject: u64,
+    property: i32,
+) -> (i32, i64) {
+    let _guard = WorldGuard::enter(sim, rules);
+    let mut raw = 0i64;
+    // SAFETY: `_guard` keeps the simulation and rules alive for this
+    // synchronous call and installs them as the current read-only world.
+    // `host_get` only reads that world and writes to the local `raw` slot.
+    let status = unsafe { host_get(std::ptr::null_mut(), subject, property, &mut raw) };
+    (status, raw)
 }
 
 /// True only on the hook thread and while nesting is within the bound. Host
@@ -13634,6 +13663,130 @@ fn script_categories_auto_host() {
         assert_eq!(ui_command_inflight_granted_for(&sim_a, 0), 0);
         assert!(INFLIGHT_UI_GRANTS.with(|ledger| ledger.borrow().is_empty()));
         clear_ui_command_inflight_and_pending();
+    }
+
+    /// Round 86 (R29/G15): the generic property export reaches the existing
+    /// `host_get` arms without per-field allowlists. It reads direct native
+    /// IDs, the house-subject `Money` special and passenger roster slots, and
+    /// reports the host's missing/unsupported statuses without fabricating a
+    /// successful zero. Previous thread-local world/rules/depth state is
+    /// restored on every return path.
+    #[test]
+    fn read_registered_property_exports_registered_host_reads_and_restores_state() {
+        use crate::rules::ruleset::RuleSet;
+        use crate::sim::passenger::{PassengerCargo, PassengerRole};
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nBaseUnit=AMCV\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nOwner=Americans,Russians\nCost=700\nTechLevel=1\nStrength=300\nSight=6\nPassengers=7\n",
+        ))
+        .expect("property export rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7055_0000_00D1);
+        let id = sim
+            .spawn_object("MTNK", "Russians", 7, 9, 0, &rules)
+            .expect("property export tank spawns");
+        {
+            let entity = sim.substrate.entities.get_mut(id).expect("export tank");
+            entity.health.set(200);
+            entity.position.set_exact_z_leptons_for_test(Some(-321));
+            let mut cargo = PassengerCargo::new(7, 10.0);
+            cargo.board_forced_chain(&[(501, 1.0), (502, 2.0)]);
+            let mut role = PassengerRole::transport(cargo);
+            role.set_occupants_for_test(vec![701, 0], -1);
+            entity.set_passenger_role_for_test(role);
+        }
+        let (expected_x, expected_y) = {
+            let entity = sim.entities().get(id).expect("export tank");
+            (
+                i64::from(entity.position.rx()) * 256
+                    + i64::from(entity.position.sub_x().to_num::<i32>()),
+                i64::from(entity.position.ry()) * 256
+                    + i64::from(entity.position.sub_y().to_num::<i32>()),
+            )
+        };
+        // FNV-1a 64-bit of "MTNK" (matches ScriptManager.HashTypeName).
+        const MTNK_TYPE_NAME_HASH: i64 = -1_217_216_893_676_903_601;
+        // Money(82) is the house-subject special, not an entity property.
+        // Seed the Russians wallet before the read closure borrows `sim`.
+        let russian = sim.houses.order().get(0).copied().expect("Russians house");
+        sim.houses
+            .get_mut(&russian)
+            .expect("Russians house state")
+            .economy_mut_for_test()
+            .set_credits_for_test(4321);
+        let read = |subject, property| super::read_registered_property(&sim, &rules, subject, property);
+
+        // Direct host_get IDs.
+        assert_eq!(read(id, 3), (0, 200), "Health");
+        assert_eq!(read(id, 4), (0, 300), "Strength from resolved type");
+        assert_eq!(read(id, 5), (0, 66), "HealthPercent 200*100/300");
+        assert_eq!(read(id, 6), (0, expected_x), "X = rx*256 + sub_x");
+        assert_eq!(read(id, 7), (0, expected_y), "Y = ry*256 + sub_y");
+        assert_ne!(expected_x, expected_y, "spawn cell distinguishes X and Y");
+        assert_eq!(read(id, 8), (0, -321), "Z = retained signed exact leptons");
+        assert_eq!(read(id, 26), (0, MTNK_TYPE_NAME_HASH), "TypeNameHash26");
+        assert_eq!(
+            read(id, 1),
+            (0, (1i64 << 47) as i64),
+            "Owner is the Russians house reference at registration index 0"
+        );
+
+        // Passenger roster slots: cargo passengers first, then occupants;
+        // absent or zero-subject slots are host status 3 (Gone).
+        assert_eq!(read(id, 300), (0, 501), "roster slot 300 = first cargo passenger");
+        assert_eq!(read(id, 301), (0, 502), "roster slot 301 = second cargo passenger");
+        assert_eq!(read(id, 302), (0, 701), "roster slot 302 = first garrison occupant");
+        assert_eq!(read(id, 303), (3, 0), "zero-subject slot is Gone");
+        assert_eq!(read(id, 304), (3, 0), "empty slot is Gone");
+        assert_eq!(read(id, 427), (3, 0), "last roster slot is Gone when empty");
+
+        let russian_ref = super::safe_house_index(1u64 << 47).expect("house ref decodes");
+        assert_eq!(russian_ref, 0);
+        let russian_handle = 1u64 << 47;
+        assert_eq!(read(russian_handle, 82), (0, 4321), "Money82 house subject");
+        assert_eq!(read(russian_handle, 3), (3, 0), "entity read on a house handle is Gone");
+        assert_eq!(read(id, 82), (4, 0), "Money82 on an entity subject is Unsupported");
+        let missing_house = (1u64 << 47) | 99;
+        assert_eq!(read(missing_house, 82), (3, 0), "unregistered house is Gone");
+
+        // Missing/unknown reads surface the raw host status without a value.
+        assert_eq!(read(0xDEAD_BEEF, 3), (3, 0), "missing subject is Gone");
+        assert_eq!(read(id, 999), (4, 0), "unknown property is Unsupported");
+        assert_eq!(read(id, -1), (4, 0), "negative property is Unsupported");
+        assert_eq!(read(id, 36), (0, 0), "DoorOpen for a Passenger-capable unit is a Present false");
+
+        // Previous thread-local state is restored after both success and
+        // host-error returns; the guard counted depth 1 during the read.
+        let outer_rules: &RuleSet = RuleSet::empty_for_test();
+        let outer_sim = Simulation::new();
+        let outer_world = &outer_sim as *const Simulation;
+        let outer_rules_ptr = outer_rules as *const RuleSet;
+        super::CURRENT_WORLD.with(|cell| cell.set(outer_world));
+        super::CURRENT_RULES.with(|cell| cell.set(outer_rules_ptr));
+        super::WORLD_DEPTH.with(|cell| cell.set(5));
+        assert_eq!(read(id, 3), (0, 200));
+        assert_eq!(read(0xDEAD_BEEF, 3), (3, 0));
+        assert_eq!(read(id, 999), (4, 0));
+        assert!(std::ptr::eq(super::CURRENT_WORLD.with(Cell::get), outer_world));
+        assert!(std::ptr::eq(super::CURRENT_RULES.with(Cell::get), outer_rules_ptr));
+        assert_eq!(super::WORLD_DEPTH.with(Cell::get), 5, "depth restored to previous");
+
+        // At the maximum permitted depth the helper's guard increments past
+        // the bound, host_get refuses with status 7, and depth is restored.
+        super::WORLD_DEPTH.with(|cell| cell.set(super::MAX_WORLD_REENTRANCY_DEPTH));
+        assert_eq!(
+            read(id, 3),
+            (super::HOST_WORLD_REFUSED, 0),
+            "over-deep read is refused, never served"
+        );
+        assert_eq!(
+            super::WORLD_DEPTH.with(Cell::get),
+            super::MAX_WORLD_REENTRANCY_DEPTH,
+            "refused read still restores the previous depth"
+        );
+        super::WORLD_DEPTH.with(|cell| cell.set(0));
+        super::CURRENT_WORLD.with(|cell| cell.set(std::ptr::null()));
+        super::CURRENT_RULES.with(|cell| cell.set(std::ptr::null()));
     }
 
 }

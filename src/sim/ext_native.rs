@@ -1877,6 +1877,64 @@ pub fn has_read_model_provider() -> bool {
     READ_MODEL_PROVIDER.get().is_some()
 }
 
+/// Test-only generic read-model provider for core unit tests that load real
+/// extension packs. It answers Reader-family requests through the existing
+/// legacy `host_get` callbacks (the same values the pre-S3 C# host bridge
+/// returned) and applies the closed conversion once. Production binaries never
+/// compile this: the game executable installs the extension-layer provider.
+#[cfg(test)]
+unsafe extern "C" fn action_probe_test_read_model(
+    _world: *const c_void,
+    _rules: *const c_void,
+    requests: *const c_void,
+    request_count: usize,
+    results: *mut c_void,
+    result_capacity: usize,
+) -> i32 {
+    if results.is_null() || (requests.is_null() && request_count != 0) || result_capacity < request_count {
+        return 1;
+    }
+    let requests = if request_count == 0 {
+        &[][..]
+    } else {
+        // SAFETY: caller supplies request_count readable request records.
+        std::slice::from_raw_parts(requests.cast::<OreoReadModelRequest>(), request_count)
+    };
+    // SAFETY: caller supplies result_capacity writable result records.
+    let results = std::slice::from_raw_parts_mut(results.cast::<OreoReadModelResult>(), result_capacity);
+    for (index, request) in requests.iter().enumerate() {
+        let mut raw = 0i64;
+        let status = if request.family == 1 {
+            // SAFETY: host_get only mutates `raw` and reads the current world.
+            unsafe { host_get(std::ptr::null_mut(), request.subject, request.field_id as i32, &mut raw) }
+        } else {
+            5
+        };
+        if status != 0 {
+            results[index] = OreoReadModelResult {
+                status: match status {
+                    2 => 7,
+                    5 => 2,
+                    _ => 3,
+                },
+                kind: 0,
+                payload: 0,
+            };
+            continue;
+        }
+        let (kind, payload) = match request.conversion {
+            2 | 10 => (1, raw as u64),
+            3 | 4 | 7 | 8 | 9 => (2, raw as u64),
+            5 => (3, raw as u64),
+            6 => (4, u64::from(raw != 0)),
+            // Identity currently carries signed/raw integer values.
+            _ => (1, raw as u64),
+        };
+        results[index] = OreoReadModelResult { status: 0, kind, payload };
+    }
+    0
+}
+
 /// The runtime's opaque non-null token: its per-runtime `OreoHostApi` table
 /// address (stored in `ctx`). Zero means "no token" and is always refused.
 fn host_ui_token(ctx: *mut c_void) -> u64 {
@@ -10971,6 +11029,16 @@ fn script_categories_auto_host() {
         if path.trim().is_empty() {
             return;
         }
+        // Real extension packs built with the canonical read-model bindings
+        // read live state through the appended generic ReadModel callback.
+        // The game executable installs the extension-layer provider at
+        // startup; core unit tests link the same dev-only provider so a real
+        // pack's generated properties behave identically to production.
+        // Set-once: other tests in this binary reuse the installed provider.
+        assert!(
+            super::install_read_model_provider(super::action_probe_test_read_model),
+            "the core test read-model provider installs once"
+        );
         // Safe in this focused test: only this test is run and it runs alone.
         unsafe {
             std::env::set_var("OREO_NATIVE_EXTENSIONS", &path);

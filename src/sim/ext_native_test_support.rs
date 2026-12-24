@@ -27,6 +27,52 @@ use super::{
 use crate::rules::ruleset::RuleSet;
 use crate::sim::world::Simulation;
 
+pub use super::{
+    OreoReadModelRequest, OreoReadModelResult, READ_MODEL_MAX_CUSTOM_ARG_BYTES,
+    READ_MODEL_MAX_REQUESTS, ReadModelProviderFn,
+};
+
+/// Safe test-facing wrapper for the S1 set-once provider installer.
+pub fn install_read_model_provider(provider: ReadModelProviderFn) -> bool {
+    super::install_read_model_provider(provider)
+}
+
+/// Whether the S1 generic read-model provider is installed in this process.
+pub fn has_read_model_provider() -> bool {
+    super::has_read_model_provider()
+}
+
+/// Safe wrapper around the S1 generic read-model host callback. The caller
+/// supplies live request/result slices; world/rules still come only from the
+/// current `WorldGuard`, and the same buffer/limit checks run as production.
+///
+/// # Safety
+/// The caller must keep the slices alive for the synchronous call. World
+/// pointers are never supplied by the caller; call inside
+/// [`with_world_guard`] for the forwarding path.
+pub unsafe fn host_read_model(
+    requests: &[OreoReadModelRequest],
+    results: &mut [OreoReadModelResult],
+) -> i32 {
+    let Ok(request_count) = u32::try_from(requests.len()) else {
+        return 1;
+    };
+    let Ok(result_capacity) = u32::try_from(results.len()) else {
+        return 1;
+    };
+    // SAFETY: the host callback only reads `requests`/`results` within the
+    // supplied lengths; pointers come from live slices for this sync call.
+    unsafe {
+        super::host_read_model(
+            std::ptr::null_mut(),
+            requests.as_ptr(),
+            request_count,
+            results.as_mut_ptr(),
+            result_capacity,
+        )
+    }
+}
+
 /// Maximum nesting depth accepted by the Host world callbacks.
 pub const MAX_WORLD_REENTRANCY_DEPTH: usize = super::MAX_WORLD_REENTRANCY_DEPTH;
 /// Positive status returned by Host get/set/action past the depth bound.

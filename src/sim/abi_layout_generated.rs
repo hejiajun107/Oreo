@@ -17,6 +17,7 @@ type UiSubmitFn = Option<unsafe extern "C" fn(*mut c_void, *const u8, u32) -> i3
 type UiPollInputFn = Option<unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32>;
 type UiResetFn = Option<unsafe extern "C" fn(*mut c_void) -> i32>;
 type UiScreenInfoFn = Option<unsafe extern "C" fn(*mut c_void, *mut OreoUiScreenInfo) -> i32>;
+type ReadModelFn = Option<unsafe extern "C" fn(*mut c_void, *const OreoReadModelRequest, u32, *mut OreoReadModelResult, u32) -> i32>;
 
 #[repr(C)]
 struct TechnoReceiveDamagePayload {
@@ -222,6 +223,7 @@ struct OreoHostApi {
     ui_poll_input: UiPollInputFn,
     ui_reset: UiResetFn,
     ui_screen_info: UiScreenInfoFn,
+    read_model: ReadModelFn,
 }
 
 #[repr(C)]
@@ -231,6 +233,34 @@ struct OreoUiScreenInfo {
     height: u32,
     generation: u32,
     flags: u32,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub struct OreoReadModelRequest {
+    pub subject: u64,
+    pub type_name_hash: u64,
+    pub house_id: u64,
+    pub section_name_hash: u64,
+    pub cell_x: u32,
+    pub cell_y: u32,
+    pub family: u32,
+    pub field_id: u32,
+    pub aux_index: u32,
+    pub conversion: u32,
+    pub arg_len: u32,
+    pub flags: u32,
+    pub arg_utf8: *const u8,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub struct OreoReadModelResult {
+    pub status: i32,
+    pub kind: u32,
+    pub payload: u64,
 }
 
 // ---- Generated compile-time ABI layout assertions ----
@@ -358,7 +388,7 @@ const _: () = {
     assert!(core::mem::offset_of!(OreoStateWriter, ctx) == 0, "ABI offset mismatch for OreoStateWriter.Ctx");
     assert!(core::mem::offset_of!(OreoStateWriter, write) == 8, "ABI offset mismatch for OreoStateWriter.Write");
     assert!(core::mem::offset_of!(OreoStateWriter, max_size) == 16, "ABI offset mismatch for OreoStateWriter.MaxSize");
-    assert!(core::mem::size_of::<OreoHostApi>() == 144, "ABI size mismatch for OreoHostApi");
+    assert!(core::mem::size_of::<OreoHostApi>() == 152, "ABI size mismatch for OreoHostApi");
     assert!(core::mem::offset_of!(OreoHostApi, abi_version) == 0, "ABI offset mismatch for OreoHostApi.AbiVersion");
     assert!(core::mem::offset_of!(OreoHostApi, struct_size) == 4, "ABI offset mismatch for OreoHostApi.StructSize");
     assert!(core::mem::offset_of!(OreoHostApi, capabilities) == 8, "ABI offset mismatch for OreoHostApi.Capabilities");
@@ -378,10 +408,29 @@ const _: () = {
     assert!(core::mem::offset_of!(OreoHostApi, ui_poll_input) == 120, "ABI offset mismatch for OreoHostApi.UiPollInput");
     assert!(core::mem::offset_of!(OreoHostApi, ui_reset) == 128, "ABI offset mismatch for OreoHostApi.UiReset");
     assert!(core::mem::offset_of!(OreoHostApi, ui_screen_info) == 136, "ABI offset mismatch for OreoHostApi.UiScreenInfo");
+    assert!(core::mem::offset_of!(OreoHostApi, read_model) == 144, "ABI offset mismatch for OreoHostApi.ReadModel");
     assert!(core::mem::size_of::<OreoUiScreenInfo>() == 16, "ABI size mismatch for OreoUiScreenInfo");
     assert!(core::mem::offset_of!(OreoUiScreenInfo, width) == 0, "ABI offset mismatch for OreoUiScreenInfo.Width");
     assert!(core::mem::offset_of!(OreoUiScreenInfo, height) == 4, "ABI offset mismatch for OreoUiScreenInfo.Height");
     assert!(core::mem::offset_of!(OreoUiScreenInfo, generation) == 8, "ABI offset mismatch for OreoUiScreenInfo.Generation");
     assert!(core::mem::offset_of!(OreoUiScreenInfo, flags) == 12, "ABI offset mismatch for OreoUiScreenInfo.Flags");
+    assert!(core::mem::size_of::<OreoReadModelRequest>() == 72, "ABI size mismatch for OreoReadModelRequest");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, subject) == 0, "ABI offset mismatch for OreoReadModelRequest.Subject");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, type_name_hash) == 8, "ABI offset mismatch for OreoReadModelRequest.TypeNameHash");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, house_id) == 16, "ABI offset mismatch for OreoReadModelRequest.HouseId");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, section_name_hash) == 24, "ABI offset mismatch for OreoReadModelRequest.SectionNameHash");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, cell_x) == 32, "ABI offset mismatch for OreoReadModelRequest.CellX");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, cell_y) == 36, "ABI offset mismatch for OreoReadModelRequest.CellY");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, family) == 40, "ABI offset mismatch for OreoReadModelRequest.Family");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, field_id) == 44, "ABI offset mismatch for OreoReadModelRequest.FieldId");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, aux_index) == 48, "ABI offset mismatch for OreoReadModelRequest.AuxIndex");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, conversion) == 52, "ABI offset mismatch for OreoReadModelRequest.Conversion");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, arg_len) == 56, "ABI offset mismatch for OreoReadModelRequest.ArgLen");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, flags) == 60, "ABI offset mismatch for OreoReadModelRequest.Flags");
+    assert!(core::mem::offset_of!(OreoReadModelRequest, arg_utf8) == 64, "ABI offset mismatch for OreoReadModelRequest.ArgUtf8");
+    assert!(core::mem::size_of::<OreoReadModelResult>() == 16, "ABI size mismatch for OreoReadModelResult");
+    assert!(core::mem::offset_of!(OreoReadModelResult, status) == 0, "ABI offset mismatch for OreoReadModelResult.Status");
+    assert!(core::mem::offset_of!(OreoReadModelResult, kind) == 4, "ABI offset mismatch for OreoReadModelResult.Kind");
+    assert!(core::mem::offset_of!(OreoReadModelResult, payload) == 8, "ABI offset mismatch for OreoReadModelResult.Payload");
 };
-// structs checked: 20
+// structs checked: 22

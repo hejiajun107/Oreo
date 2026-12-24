@@ -45,6 +45,50 @@ use vera20k_core::sim::arena_fixture::{clear_ground_ini, rival_arena};
 use vera20k_core::sim::ext_native::test_support as host;
 use vera20k_core::sim::ext_native::test_support::IniValueBuffer;
 use vera20k_core::sim::world::Simulation;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static READ_MODEL_PROVIDER_CALLS: AtomicUsize = AtomicUsize::new(0);
+static READ_MODEL_WORLD: AtomicUsize = AtomicUsize::new(0);
+static READ_MODEL_RULES: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn read_model_seam_provider(
+    world: *const std::ffi::c_void,
+    rules: *const std::ffi::c_void,
+    requests: *const std::ffi::c_void,
+    request_count: usize,
+    results: *mut std::ffi::c_void,
+    result_capacity: usize,
+) -> i32 {
+    READ_MODEL_PROVIDER_CALLS.fetch_add(1, Ordering::SeqCst);
+    READ_MODEL_WORLD.store(world as usize, Ordering::SeqCst);
+    READ_MODEL_RULES.store(rules as usize, Ordering::SeqCst);
+    if world.is_null() || rules.is_null() || requests.is_null() || results.is_null() {
+        return 2;
+    }
+    if result_capacity < request_count {
+        return 1;
+    }
+    let requests = unsafe {
+        std::slice::from_raw_parts(
+            requests.cast::<host::OreoReadModelRequest>(),
+            request_count,
+        )
+    };
+    let results = unsafe {
+        std::slice::from_raw_parts_mut(
+            results.cast::<host::OreoReadModelResult>(),
+            request_count,
+        )
+    };
+    for (index, request) in requests.iter().enumerate() {
+        results[index] = host::OreoReadModelResult {
+            status: 0,
+            kind: 2,
+            payload: request.subject ^ (request.field_id as u64) ^ ((request.family as u64) << 32),
+        };
+    }
+    0
+}
 
 #[test]
 fn world_guard_bounds_reentrancy_depth_and_host_access() {
@@ -1262,4 +1306,109 @@ fn host_ini_value_distinguishes_missing_and_explicit_empty_feature_values() {
             "raw-cased section name is not the feature hash"
         );
     });
+}
+
+/// Round 86 S1/S2 generic seam: the native host has no read-model field logic;
+/// it validates shape/guard state and forwards the raw buffers plus the live
+/// world/rules pointers to the set-once extension-layer provider.
+#[test]
+fn host_read_model_forwards_to_installed_provider_only_inside_world_guard() {
+    let mut sim = Simulation::new();
+    let rules = RuleSet::empty_for_test();
+    let request = host::OreoReadModelRequest {
+        subject: 0x1234_5678,
+        type_name_hash: 0xABCD,
+        house_id: 0,
+        section_name_hash: 0,
+        cell_x: 0,
+        cell_y: 0,
+        family: 1,
+        field_id: 26,
+        aux_index: 0,
+        conversion: 3,
+        arg_len: 0,
+        flags: 0,
+        arg_utf8: std::ptr::null(),
+    };
+    let requests = [request];
+    let sentinel = || host::OreoReadModelResult {
+        status: 123,
+        kind: 99,
+        payload: 0xDEAD,
+    };
+    let mut results = [sentinel()];
+
+    // Before any provider is installed the host reports HostUnavailable and
+    // does not touch a callback. Zero requests remain a valid no-op.
+    assert_eq!(unsafe { host::host_read_model(&[], &mut []) }, 0);
+    host::with_world_guard(&mut sim, &rules, || {
+        assert_eq!(
+            unsafe { host::host_read_model(&requests, &mut results) },
+            2
+        );
+    });
+    assert_eq!(results[0].status, 123);
+    assert_eq!(READ_MODEL_PROVIDER_CALLS.load(Ordering::SeqCst), 0);
+
+    // Install order is startup-before-use and set-once.
+    assert!(host::install_read_model_provider(read_model_seam_provider));
+    assert!(!host::install_read_model_provider(read_model_seam_provider));
+    assert!(host::has_read_model_provider());
+
+    // Outside the WorldGuard the seam returns HostUnavailable without calling
+    // the provider, so no dangling world/rules pointer can ever be forwarded.
+    assert_eq!(
+        unsafe { host::host_read_model(&requests, &mut results) },
+        2
+    );
+    assert_eq!(READ_MODEL_PROVIDER_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(results[0].status, 123);
+
+    // Inside the real guard the provider receives the live world/rules pointers
+    // and the exact request/result buffers.
+    let expected_world = (&sim as *const Simulation).cast::<std::ffi::c_void>() as usize;
+    let expected_rules = (rules as *const RuleSet).cast::<std::ffi::c_void>() as usize;
+    host::with_world_guard(&mut sim, &rules, || {
+        let status = unsafe { host::host_read_model(&requests, &mut results) };
+        assert_eq!(status, 0);
+        assert_eq!(READ_MODEL_PROVIDER_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(READ_MODEL_WORLD.load(Ordering::SeqCst), expected_world);
+        assert_eq!(READ_MODEL_RULES.load(Ordering::SeqCst), expected_rules);
+    });
+    assert_eq!(results[0].status, 0);
+    assert_eq!(results[0].kind, 2);
+    assert_eq!(
+        results[0].payload,
+        0x1234_5678u64 ^ 26u64 ^ (1u64 << 32)
+    );
+
+    // The existing reentrancy bound refuses before any provider call.
+    let mut refused = [sentinel()];
+    let status = host::with_world_guard(&mut sim, &rules, || {
+        host::with_world_depth_override(host::MAX_WORLD_REENTRANCY_DEPTH + 1, || unsafe {
+            host::host_read_model(&requests, &mut refused)
+        })
+    });
+    assert_eq!(status, host::HOST_WORLD_REFUSED);
+    assert_eq!(READ_MODEL_PROVIDER_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(refused[0].status, 123);
+
+    // Fixed limits and buffer shape are checked before crossing into the
+    // provider: oversized batches and insufficient capacity return 1.
+    let oversized = vec![request; host::READ_MODEL_MAX_REQUESTS as usize + 1];
+    let mut oversized_results = vec![sentinel(); oversized.len()];
+    assert_eq!(
+        unsafe { host::host_read_model(&oversized, &mut oversized_results) },
+        1
+    );
+    let mut no_capacity: [host::OreoReadModelResult; 0] = [];
+    assert_eq!(
+        unsafe { host::host_read_model(&requests, &mut no_capacity) },
+        1
+    );
+    assert_eq!(READ_MODEL_PROVIDER_CALLS.load(Ordering::SeqCst), 1);
+
+    // Keep documented limits aligned with the engine/provider contract.
+    assert_eq!(host::READ_MODEL_MAX_REQUESTS, 4096);
+    assert_eq!(host::READ_MODEL_MAX_CUSTOM_ARG_BYTES, 1024);
 }

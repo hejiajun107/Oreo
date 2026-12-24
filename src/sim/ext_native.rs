@@ -1781,9 +1781,101 @@ unsafe extern "C" fn host_log(_ctx: *mut c_void, _level: i32, utf8: *const u8, l
     log::info!(target: "oreo_ext", "{}", String::from_utf8_lossy(bytes));
 }
 
+/// S1 generic read-model seam. Validates only structural buffer bounds and the
+/// existing synchronous world/guard/access policy, then forwards the opaque
+/// request/result buffers and current world/rules pointers to the installed
+/// extension-layer provider. It has no per-family or per-field logic; request
+/// decoding, source routing and read-only engine access live in
+/// `extensions/readmodel-host`.
+unsafe extern "C" fn host_read_model(
+    _ctx: *mut c_void,
+    requests: *const OreoReadModelRequest,
+    request_count: u32,
+    results: *mut OreoReadModelResult,
+    result_capacity: u32,
+) -> i32 {
+    // A zero-request batch is a valid no-op and never touches a pointer/world.
+    if request_count == 0 {
+        return 0;
+    }
+    if request_count > READ_MODEL_MAX_REQUESTS || result_capacity < request_count {
+        return 1;
+    }
+    if requests.is_null() || results.is_null() {
+        return 1;
+    }
+    let world_pointer = CURRENT_WORLD.with(Cell::get);
+    if world_pointer.is_null() {
+        return 2;
+    }
+    if !host_world_access_permitted() {
+        return HOST_WORLD_REFUSED;
+    }
+    let rules_pointer = CURRENT_RULES.with(Cell::get);
+    if rules_pointer.is_null() {
+        return 2;
+    }
+    let Some(provider) = READ_MODEL_PROVIDER.get().copied() else {
+        return 2;
+    };
+    // SAFETY: `WorldGuard` keeps the simulation and rules alive for this
+    // synchronous call, and the caller supplies readable/writable buffers for
+    // `request_count` entries. The provider lives in the same trust domain as
+    // every other native Host callback and validates per-request invariants.
+    unsafe {
+        provider(
+            world_pointer.cast::<c_void>(),
+            rules_pointer.cast::<c_void>(),
+            requests.cast::<c_void>(),
+            request_count as usize,
+            results.cast::<c_void>(),
+            result_capacity as usize,
+        )
+    }
+}
+
 /// Round 60: `OreoHostApi.Capabilities` bit 0 (`HostCapabilityUiV1`). Set only
 /// because all four UI callback slots below are non-null.
 const HOST_CAPABILITY_UI_V1: u64 = 1;
+/// S1: `OreoHostApi.Capabilities` bit 1 (`HostCapabilityReadModelV1`). Set only
+/// when an extension-layer read-model provider was installed before the host
+/// table was built. Bit 0 and the 144-byte prefix are unchanged.
+const HOST_CAPABILITY_READ_MODEL_V1: u64 = 2;
+/// Maximum generic read-model requests processed by one host callback.
+pub const READ_MODEL_MAX_REQUESTS: u32 = 4096;
+/// Maximum optional custom-source UTF-8 argument bytes in one request.
+pub const READ_MODEL_MAX_CUSTOM_ARG_BYTES: u32 = 1024;
+
+/// Generic extension-layer read-model provider installed into the host seam.
+///
+/// `world`/`rules` are the current `Simulation`/`RuleSet` pointers under the
+/// synchronous `WorldGuard`; the remaining pointers are the caller's
+/// `OreoReadModelRequest`/`OreoReadModelResult` buffers. The provider lives in
+/// the extension layer (`extensions/readmodel-host`) and is solely responsible
+/// for decoding descriptors and reading through public engine APIs. This
+/// module forwards bytes only and contains no per-field logic.
+pub type ReadModelProviderFn = unsafe extern "C" fn(
+    world: *const c_void,
+    rules: *const c_void,
+    requests: *const c_void,
+    request_count: usize,
+    results: *mut c_void,
+    result_capacity: usize,
+) -> i32;
+
+static READ_MODEL_PROVIDER: OnceLock<ReadModelProviderFn> = OnceLock::new();
+
+/// Installs the process-wide generic read-model provider once (startup only).
+/// Returns false when a provider was already installed. Capability bit 1 is
+/// advertised only to runtimes whose host table is built after this succeeds.
+pub fn install_read_model_provider(provider: ReadModelProviderFn) -> bool {
+    READ_MODEL_PROVIDER.set(provider).is_ok()
+}
+
+/// True once the generic extension-layer read-model provider is installed.
+pub fn has_read_model_provider() -> bool {
+    READ_MODEL_PROVIDER.get().is_some()
+}
 
 /// The runtime's opaque non-null token: its per-runtime `OreoHostApi` table
 /// address (stored in `ctx`). Zero means "no token" and is always refused.
@@ -4742,7 +4834,7 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 /// Builds one runtime's Host API table with every Round 60 callback wired.
 /// `ctx` is filled with this table's own non-null address right after boxing.
 fn new_runtime_host_api() -> Box<OreoHostApi> {
-    Box::new(OreoHostApi {
+    let mut host = Box::new(OreoHostApi {
         abi_version: (1 << 16) | 0,
         struct_size: std::mem::size_of::<OreoHostApi>() as u32,
         capabilities: HOST_CAPABILITY_UI_V1,
@@ -4762,7 +4854,14 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
         ui_poll_input: Some(host_ui_poll_input),
         ui_reset: Some(host_ui_reset),
         ui_screen_info: Some(host_ui_screen_info),
-    })
+        read_model: Some(host_read_model),
+    });
+    // Advertise the appended read-model capability only when the extension
+    // layer installed its provider before this runtime's table was built.
+    if has_read_model_provider() {
+        host.capabilities |= HOST_CAPABILITY_READ_MODEL_V1;
+    }
+    host
 }
 
 fn load_state(plan: &ManifestPlan) -> NativeState {

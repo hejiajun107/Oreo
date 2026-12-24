@@ -2542,6 +2542,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "oreo-ext-readmodel"
+version = "0.1.0"
+
+[[package]]
+name = "oreo-ext-readmodel-host"
+version = "0.1.0"
+dependencies = [
+ "oreo-ext-readmodel",
+ "oreo-ext-readmodel-oreo",
+ "vera20k-core",
+]
+
+[[package]]
+name = "oreo-ext-readmodel-oreo"
+version = "0.1.0"
+dependencies = [
+ "oreo-ext-readmodel",
+ "vera20k-core",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3897,6 +3918,7 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "oreo-ext-readmodel-host",
  "parley",
  "raw-window-handle",
  "rayon",

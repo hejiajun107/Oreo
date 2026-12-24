@@ -4892,6 +4892,16 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 /// Builds one runtime's Host API table with every Round 60 callback wired.
 /// `ctx` is filled with this table's own non-null address right after boxing.
 fn new_runtime_host_api() -> Box<OreoHostApi> {
+    // Unit tests that load real Wave4 extension packs see the same canonical
+    // read-model capability as the game executable: production installs the
+    // extension-layer provider at startup; cfg(test) builds install the
+    // generic test provider before any test host table is built.
+    #[cfg(test)]
+    {
+        if !has_read_model_provider() {
+            let _ = install_read_model_provider(action_probe_test_read_model);
+        }
+    }
     let mut host = Box::new(OreoHostApi {
         abi_version: (1 << 16) | 0,
         struct_size: std::mem::size_of::<OreoHostApi>() as u32,

@@ -1907,6 +1907,17 @@ unsafe extern "C" fn action_probe_test_read_model(
         let status = if request.family == 1 {
             // SAFETY: host_get only mutates `raw` and reads the current world.
             unsafe { host_get(std::ptr::null_mut(), request.subject, request.field_id as i32, &mut raw) }
+        } else if request.family == 9 {
+            // HouseCredits: the adapter boundary accepts packed references or
+            // plain registration indices; the legacy Host Money callback
+            // requires the packed form (bit 47), so normalize for this test.
+            let handle = if request.house_id & (1u64 << 47) != 0 {
+                request.house_id
+            } else {
+                (1u64 << 47) | request.house_id
+            };
+            // SAFETY: host_get only mutates `raw` and reads the current world.
+            unsafe { host_get(std::ptr::null_mut(), handle, HOST_PROPERTY_MONEY, &mut raw) }
         } else {
             5
         };

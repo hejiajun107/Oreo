@@ -353,12 +353,25 @@ fn probe_button(state: &mut AppState, x: u32, y: u32, button: MouseButton, press
 pub(crate) fn probe_input(state: &mut AppState) {
     static START: OnceLock<Option<u32>> = OnceLock::new();
     static STEP: AtomicU32 = AtomicU32::new(0);
+    // C6's short-click floor is steps 6..8. Long-press/boarding probes end at
+    // the captured release; this `-SPAWN`-only switch suppresses that floor.
+    static LONG_ONLY: OnceLock<bool> = OnceLock::new();
     let Some(start) = *START.get_or_init(|| env_u32("VERA20K_GESTURE_PROBE_START_FRAME")) else {
         return;
     };
+    let long_only = *LONG_ONLY
+        .get_or_init(|| env_u32("VERA20K_GESTURE_PROBE_LONG_ONLY").is_some_and(|value| value != 0));
     if !state.external_launch.is_external()
         || state.frontend.screen != crate::ui::game_screen::GameScreen::InGame
     {
+        return;
+    }
+    // A lent tick owns the live world on the simulation thread. Real window
+    // events are held until that tick returns; the synthetic driver must not
+    // dispatch into the presentation copy, whose entity store is detached
+    // (drawing reads its own frame records). Leave STEP unchanged so the
+    // pending step is evaluated again on the next pass.
+    if state.match_state.sim_runtime.is_lent() {
         return;
     }
     let Some(frame) = state
@@ -371,6 +384,10 @@ pub(crate) fn probe_input(state: &mut AppState) {
     };
     loop {
         let step = STEP.load(Ordering::Relaxed);
+        if long_only && step >= 6 {
+            STEP.store(9, Ordering::Relaxed);
+            break;
+        }
         let (offset, scheduled) = match step {
             0 => (0, "move 200,180"),
             1 => (1, "left down 200,180"),

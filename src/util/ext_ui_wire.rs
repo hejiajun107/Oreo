@@ -50,6 +50,15 @@ pub const UI_EVENT_FOCUS_CHANGED: i32 = 16;
 /// status changes), never per frame.
 pub const UI_EVENT_IMAGE_STATUS: i32 = 17;
 
+/// Bridge extension (C4): decoded facts about a typed local asset, emitted
+/// once per host generation right after its [`UI_EVENT_IMAGE_STATUS`] became
+/// `Ready`. `reference` is [`ui_image_name_hash`] of the canonical spec;
+/// `id` packs width in its high 16 bits and height in its low 16 bits (image
+/// pixels: for SHP the full canvas); `value` is the asset's total frame count
+/// (SHP: every frame in the file; PNG/APNG/WebP: decoded animation frames;
+/// PCX: 1). `source` is 0.
+pub const UI_EVENT_IMAGE_INFO: i32 = 18;
+
 /// `UiImageStatus` codes shared with the SDK (`UiImageStatus` enum).
 pub const UI_IMAGE_STATUS_INVALID: i32 = 0;
 pub const UI_IMAGE_STATUS_PENDING: i32 = 1;
@@ -57,6 +66,190 @@ pub const UI_IMAGE_STATUS_MISSING: i32 = 2;
 pub const UI_IMAGE_STATUS_FAILED: i32 = 3;
 pub const UI_IMAGE_STATUS_LIMIT: i32 = 4;
 pub const UI_IMAGE_STATUS_READY: i32 = 5;
+/// Well-formed local asset name whose format the overlay does not decode
+/// (for example `.vxl`, `.tmp`, `.bmp`, `.apng`): nothing is read or drawn.
+pub const UI_IMAGE_STATUS_UNSUPPORTED: i32 = 6;
+
+/// Largest SHP frame index a typed local asset spec may select.
+pub const UI_IMAGE_MAX_FRAME: u32 = 65_535;
+
+/// Palette asset an `.shp` spec uses when it names none: the retail cameo
+/// palette, the usual colour table of interface SHP icons.
+pub const UI_IMAGE_DEFAULT_SHP_PALETTE: &str = "cameo.pal";
+
+/// Format family of a typed local asset spec ([`parse_image_spec`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiImageFormat {
+    /// PNG (including APNG), or a `.png` name's WebP twin, through `UiPictures`.
+    Png,
+    /// WebP, through `UiPictures`.
+    Webp,
+    /// 8-bit indexed (embedded palette) or 3-plane direct-RGB PCX.
+    Pcx,
+    /// SHP(TS) sprite file: one frame on the full canvas with a `.pal` palette.
+    Shp,
+    /// A well-formed plain local asset name in a format this overlay does not decode.
+    Unsupported,
+}
+
+/// A parsed, canonical typed local asset spec (the `UiProp::Art` text of an
+/// `Image` node, mirrored by the SDK's `UiImage`).
+///
+/// Grammar (ASCII, at most 255 bytes in the supplied text): a plain relative
+/// local file name of letters, digits, `_`, `-` and `.` (no leading dot, no
+/// `..`, no directory/device/stream syntax, no whitespace), ending in a
+/// format extension:
+///
+/// * `.png` / `.webp` / `.pcx` — no options; `.png`/`.webp` are straight
+///   RGBA pictures, `.pcx` carries its embedded palette.
+/// * `.shp` — optional `#frame=N` (zero-based, `0..=65535`, default 0) and
+///   `pal=NAME.pal` (a plain local `.pal` file name, default `cameo.pal`),
+///   either or both (`#frame=N&pal=NAME.pal`). The canonical text lower-cases
+///   everything, emits `frame` before `pal` and omits defaults.
+/// * any other well-formed plain file name — [`UiImageFormat::Unsupported`]
+///   (no options); the host reports `Unsupported` and reads nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiImageSpec {
+    /// Canonical lower-case text; the handle's [`ui_image_name_hash`] is over this.
+    pub canonical: String,
+    pub format: UiImageFormat,
+    /// Canonical plain local file name without options.
+    pub file: String,
+    /// Zero-based SHP frame index (0 for every other format).
+    pub frame: u32,
+    /// Canonical SHP palette file name (`cameo.pal` by default; empty for non-SHP).
+    pub palette: String,
+}
+
+/// A plain local asset file name: `stem.extension`, ASCII letters, digits,
+/// `_`, `-` and `.`, no leading dot, no `..`, non-empty stem and an
+/// alphanumeric extension. Returns `(stem, extension)`.
+fn plain_asset_name(name: &str) -> Option<(&str, &str)> {
+    if name.is_empty() || name.len() > 255 || name.starts_with('.') || name.contains("..") {
+        return None;
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let dot = name.rfind('.')?;
+    if dot == 0 || dot + 1 == name.len() {
+        return None;
+    }
+    let extension = &name[dot + 1..];
+    if !extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some((&name[..dot], extension))
+}
+
+/// Parses `raw` into its canonical typed local asset spec, or `None` when it
+/// is not well formed. Mirrors the SDK's `UiImageNames.TryParse`.
+pub fn parse_image_spec(raw: &str) -> Option<UiImageSpec> {
+    if raw.is_empty() || raw.len() > 255 || !raw.is_ascii() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (base, options) = match lower.split_once('#') {
+        Some((base, options)) => (base, Some(options)),
+        None => (lower.as_str(), None),
+    };
+    let (_, extension) = plain_asset_name(base)?;
+    match extension {
+        "png" | "webp" | "pcx" => {
+            if options.is_some() {
+                return None;
+            }
+            let format = match extension {
+                "png" => UiImageFormat::Png,
+                "webp" => UiImageFormat::Webp,
+                _ => UiImageFormat::Pcx,
+            };
+            Some(UiImageSpec {
+                canonical: base.to_owned(),
+                format,
+                file: base.to_owned(),
+                frame: 0,
+                palette: String::new(),
+            })
+        }
+        "shp" => {
+            let mut frame = 0u32;
+            let mut palette = UI_IMAGE_DEFAULT_SHP_PALETTE.to_owned();
+            let mut seen_frame = false;
+            let mut seen_palette = false;
+            if let Some(options) = options {
+                if options.is_empty() {
+                    return None;
+                }
+                for option in options.split('&') {
+                    let (key, value) = option.split_once('=')?;
+                    if key.is_empty() || value.is_empty() {
+                        return None;
+                    }
+                    match key {
+                        "frame" => {
+                            if seen_frame
+                                || value.len() > 5
+                                || !value.bytes().all(|byte| byte.is_ascii_digit())
+                            {
+                                return None;
+                            }
+                            let parsed: u32 = value.parse().ok()?;
+                            if parsed > UI_IMAGE_MAX_FRAME {
+                                return None;
+                            }
+                            frame = parsed;
+                            seen_frame = true;
+                        }
+                        "pal" => {
+                            if seen_palette {
+                                return None;
+                            }
+                            let (_, pal_extension) = plain_asset_name(value)?;
+                            if pal_extension != "pal" {
+                                return None;
+                            }
+                            palette = value.to_owned();
+                            seen_palette = true;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            let mut canonical = base.to_owned();
+            if frame != 0 {
+                canonical.push_str("#frame=");
+                canonical.push_str(&frame.to_string());
+            }
+            if palette != UI_IMAGE_DEFAULT_SHP_PALETTE {
+                canonical.push_str(if frame != 0 { "&pal=" } else { "#pal=" });
+                canonical.push_str(&palette);
+            }
+            Some(UiImageSpec {
+                canonical,
+                format: UiImageFormat::Shp,
+                file: base.to_owned(),
+                frame,
+                palette,
+            })
+        }
+        _ => {
+            if options.is_some() || extension.len() > 16 {
+                return None;
+            }
+            Some(UiImageSpec {
+                canonical: base.to_owned(),
+                format: UiImageFormat::Unsupported,
+                file: base.to_owned(),
+                frame: 0,
+                palette: String::new(),
+            })
+        }
+    }
+}
 
 /// Stable 64-bit handle for a picture name: ASCII-lower-cased bytes hashed
 /// with FNV-1a 64-bit. The overlay host's `ImageStatus` event references
@@ -372,6 +565,25 @@ impl UiClientEvent {
             reference: name_hash as i64,
             id: -1,
             value: status,
+        }
+    }
+
+    /// Bridge extension: decoded facts about the local asset named
+    /// [`ui_image_name_hash`]`(canonical spec)` (see [`UI_EVENT_IMAGE_INFO`]).
+    pub const fn image_info(name_hash: u64, width: u32, height: u32, frames: u32) -> Self {
+        let width = if width > 0xFFFF { 0xFFFF } else { width };
+        let height = if height > 0xFFFF { 0xFFFF } else { height };
+        let frames = if frames > i32::MAX as u32 {
+            i32::MAX
+        } else {
+            frames as i32
+        };
+        Self {
+            kind: UI_EVENT_IMAGE_INFO,
+            source: 0,
+            reference: name_hash as i64,
+            id: ((width << 16) | height) as i32,
+            value: frames as i32,
         }
     }
 }

@@ -68,6 +68,11 @@ use crate::sim::command::CommandEnvelope;
 use crate::sim::ext_commands::{
     UI_ACTION_GRANT_CREDITS, UI_COMMAND_SCHEMA_VERSION, UiCommandRecord, action_spec,
 };
+use crate::sim::player_commands::{
+    PLAYER_ACTION_ENTER_TARGET, PLAYER_ACTION_MOVE_TO_OBJECT, PLAYER_ACTION_STOP,
+    PLAYER_COMMAND_OUTCOMES_MAX, PLAYER_COMMAND_PENDING_MAX, PLAYER_COMMAND_SCHEMA_VERSION,
+    PlayerCommandDetail, PlayerCommandRecord,
+};
 use crate::sim::world::Simulation;
 use crate::rules::ruleset::RuleSet;
 
@@ -1889,6 +1894,11 @@ const HOST_CAPABILITY_LOCAL_PRESENTATION_V1: u64 = 8;
 /// `LocalGestureTryCapture` (216) and `LocalGestureRelease` (224) callbacks
 /// are always wired on the engine host. The 192-byte prefix is unchanged.
 const HOST_CAPABILITY_LOCAL_GESTURE_V1: u64 = 16;
+/// C8 / GP-B08: `OreoHostApi.Capabilities` bit 5
+/// (`HostCapabilityReplicatedPlayerCommandV1`). Set only by hosts that wire
+/// both append-only callbacks at offsets 232 (`PlayerCommandSubmit`) and 240
+/// (`PlayerCommandPoll`); the 232-byte prefix is unchanged.
+const HOST_CAPABILITY_REPLICATED_PLAYER_COMMAND_V1: u64 = 32;
 /// Maximum generic read-model requests processed by one host callback.
 pub const READ_MODEL_MAX_REQUESTS: u32 = 4096;
 /// Maximum optional custom-source UTF-8 argument bytes in one request.
@@ -2854,6 +2864,9 @@ fn clear_ui_command_inflight_and_pending() {
     INFLIGHT_UI_GRANTS.with(|ledger| ledger.borrow_mut().clear());
     let _ = take_pending_ui_commands();
     CURRENT_UI_COMMAND_WINDOW.with(|window| window.set(UiCommandWindow::NONE));
+    // C8: the same lifecycle reset also drops local-only generic player
+    // command intents, in-flight records and unobserved terminal outcomes.
+    clear_player_command_local_state();
 }
 
 fn ui_command_receipt(status: i32, sequence: u32) -> OreoUiCommandReceipt {
@@ -2936,6 +2949,10 @@ fn host_ui_command_submit_inner(
             pending_counts.push((intent.source, 1));
         }
     }
+    // C8: generic player-command intents accepted earlier in this same
+    // FrameEnd share the source's OutList budget; subtract them too so the
+    // D21 tentative `available` precheck does not over-accept.
+    add_pending_player_command_counts(&mut pending_counts);
     // Reject replay/watcher/input-locked sessions, a missing local issuer, a
     // non-local House mapping, or a source that disagrees with the OutList
     // budget owner. `available` already subtracts pending UI intents here.
@@ -3146,6 +3163,627 @@ fn drain_ui_commands(sim: &mut Simulation, intents: Vec<PendingUiCommand>) {
             intent.source,
             intent.sequence,
             intent.amount
+        );
+    }
+}
+
+// ============================================================================
+// C8 / GP-B08: generic authoritative replicated player-command channel.
+//
+// Two append-only HostApi callbacks at offsets 232 / 240:
+//   `PlayerCommandSubmit(ctx, action, schema, actor, target, flags, out)`
+//   `PlayerCommandPoll(ctx, out, capacity)`
+// Submission is valid only inside the engine's per-runtime FrameEnd window.
+// Accepted intents are a bounded thread-local FIFO drained after
+// `dispatch_with_world` returns, where the only `&mut Simulation` is available
+// to issue opcode-0x38 records into the ordinary local OutList. Terminal
+// outcomes are local-only bookkeeping in a bounded per-runtime queue; they
+// never enter the wire, save, hash or checksum.
+// ============================================================================
+
+/// Authority of the one runtime whose FrameEnd callback is executing. All
+/// zero means "no player-command submit window".
+#[derive(Clone, Copy)]
+struct PlayerCommandWindow {
+    token: u64,
+    frame: i64,
+}
+
+impl PlayerCommandWindow {
+    const NONE: Self = Self { token: 0, frame: 0 };
+}
+
+/// One tentatively accepted, not-yet-issued local player command.
+#[derive(Clone)]
+struct PendingPlayerCommand {
+    runtime_token: u64,
+    source: i8,
+    owner: crate::sim::intern::InternedId,
+    sequence: u32,
+    action_id: u16,
+    actor_id: u64,
+    target_id: u64,
+    accepted_frame: i64,
+}
+
+/// One locally issued opcode-0x38 record awaiting its authoritative handler.
+/// Local-only tentative cap aid; never serialized or hashed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InflightPlayerCommand {
+    sim: usize,
+    admitted_frame: u32,
+    runtime_token: u64,
+    owner_key: i8,
+    source: i8,
+    sequence: u32,
+    action_id: u16,
+}
+
+/// One terminal outcome queued for the submitting runtime. Bounded by
+/// [`PLAYER_COMMAND_OUTCOMES_MAX`] outstanding (queued + pending + in-flight).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlayerCommandOutcomeEntry {
+    runtime_token: u64,
+    sequence: u32,
+    status: i32,
+    detail: i32,
+    action_id: u32,
+    frame: u32,
+}
+
+/// Upper bound on how long an unresolved local player command keeps counting
+/// against its owner's tentative cap on this thread (same safety-net horizon
+/// as D21's UI grant ledger).
+const PLAYER_COMMAND_INFLIGHT_MAX_AGE_FRAMES: u32 = 900;
+
+thread_local! {
+    static CURRENT_PLAYER_COMMAND_WINDOW: Cell<PlayerCommandWindow> =
+        const { Cell::new(PlayerCommandWindow::NONE) };
+    /// Bounded per-FrameEnd FIFO, only touched on the simulation/hook thread.
+    static PENDING_PLAYER_COMMANDS: std::cell::RefCell<Vec<PendingPlayerCommand>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Local-only in-flight opcode-0x38 records for tentative cap accounting
+    /// and terminal-receipt routing.
+    static INFLIGHT_PLAYER_COMMANDS: std::cell::RefCell<Vec<InflightPlayerCommand>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Terminal outcomes not yet drained by `PlayerCommandPoll`.
+    static PLAYER_COMMAND_OUTCOMES: std::cell::RefCell<Vec<PlayerCommandOutcomeEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Scoped "this runtime may submit player commands" window, installed around
+/// the FrameEnd dispatch of every loaded runtime and restored on drop.
+struct PlayerCommandRuntimeGuard {
+    previous: PlayerCommandWindow,
+}
+
+impl PlayerCommandRuntimeGuard {
+    fn enter(token: u64, frame: i64) -> Self {
+        let next = PlayerCommandWindow { token, frame };
+        let previous = CURRENT_PLAYER_COMMAND_WINDOW.with(|window| window.replace(next));
+        Self { previous }
+    }
+}
+
+impl Drop for PlayerCommandRuntimeGuard {
+    fn drop(&mut self) {
+        CURRENT_PLAYER_COMMAND_WINDOW.with(|window| window.set(self.previous));
+    }
+}
+
+fn take_pending_player_commands() -> Vec<PendingPlayerCommand> {
+    PENDING_PLAYER_COMMANDS.with(|pending| std::mem::take(&mut *pending.borrow_mut()))
+}
+
+fn bump_pending_count(counts: &mut Vec<(i8, usize)>, source: i8) {
+    if let Some(entry) = counts.iter_mut().find(|entry| entry.0 == source) {
+        entry.1 += 1;
+    } else {
+        counts.push((source, 1));
+    }
+}
+
+/// Add this FrameEnd's already-accepted generic player-command intents to a
+/// per-source OutList pending count vector (shared with D21's submit precheck).
+fn add_pending_player_command_counts(counts: &mut Vec<(i8, usize)>) {
+    PENDING_PLAYER_COMMANDS.with(|pending| {
+        for intent in pending.borrow().iter() {
+            bump_pending_count(counts, intent.source);
+        }
+    });
+}
+
+/// Production lifecycle reset for local-only generic player-command state.
+/// Never touches simulation, wire, save or checksum state.
+fn clear_player_command_local_state() {
+    INFLIGHT_PLAYER_COMMANDS.with(|ledger| ledger.borrow_mut().clear());
+    let _ = take_pending_player_commands();
+    PLAYER_COMMAND_OUTCOMES.with(|outcomes| outcomes.borrow_mut().clear());
+    CURRENT_PLAYER_COMMAND_WINDOW.with(|window| window.set(PlayerCommandWindow::NONE));
+}
+
+fn player_command_receipt(status: i32, sequence: u32) -> OreoPlayerCommandReceipt {
+    OreoPlayerCommandReceipt {
+        sequence,
+        status,
+        detail: 0,
+        reserved: 0,
+    }
+}
+
+fn player_command_outcome_status(executed: bool) -> i32 {
+    if executed {
+        UI_COMMAND_STATUS_OK
+    } else {
+        UI_COMMAND_STATUS_REFUSED
+    }
+}
+
+/// Local-only outstanding terminal outcomes (queued) for one runtime token.
+fn player_command_queued_for(token: u64) -> usize {
+    PLAYER_COMMAND_OUTCOMES.with(|outcomes| {
+        outcomes
+            .borrow()
+            .iter()
+            .filter(|entry| entry.runtime_token == token)
+            .count()
+    })
+}
+
+/// Pending + in-flight + queued outcomes reserved by one runtime token.
+fn player_command_outstanding_for(token: u64) -> usize {
+    let pending = PENDING_PLAYER_COMMANDS.with(|pending| {
+        pending
+            .borrow()
+            .iter()
+            .filter(|intent| intent.runtime_token == token)
+            .count()
+    });
+    let inflight = INFLIGHT_PLAYER_COMMANDS.with(|ledger| {
+        ledger
+            .borrow()
+            .iter()
+            .filter(|entry| entry.runtime_token == token)
+            .count()
+    });
+    pending + inflight + player_command_queued_for(token)
+}
+
+/// In-flight local player commands for `sim`/`owner_key` on this thread,
+/// pruning another simulation's entries and aged-out entries first.
+fn player_command_inflight_for_owner(sim: &Simulation, owner_key: i8) -> u32 {
+    let sim_id = sim as *const Simulation as usize;
+    let frame = sim.session().binary_frame();
+    INFLIGHT_PLAYER_COMMANDS.with(|ledger| {
+        let mut ledger = ledger.borrow_mut();
+        ledger.retain(|entry| {
+            entry.sim == sim_id
+                && frame.wrapping_sub(entry.admitted_frame) <= PLAYER_COMMAND_INFLIGHT_MAX_AGE_FRAMES
+        });
+        ledger
+            .iter()
+            .filter(|entry| entry.owner_key == owner_key)
+            .count() as u32
+    })
+}
+
+fn push_player_command_outcome(entry: PlayerCommandOutcomeEntry) {
+    PLAYER_COMMAND_OUTCOMES.with(|outcomes| outcomes.borrow_mut().push(entry));
+}
+
+/// Resolve one local pending intent that failed before an in-flight record
+/// existed (post-FrameEnd admission failure). Local-only; no-op for others.
+fn resolve_pending_player_command(
+    runtime_token: u64,
+    sequence: u32,
+    action_id: u32,
+    executed: bool,
+    detail: PlayerCommandDetail,
+    frame: u32,
+) {
+    push_player_command_outcome(PlayerCommandOutcomeEntry {
+        runtime_token,
+        sequence,
+        status: player_command_outcome_status(executed),
+        detail: detail.code(),
+        action_id,
+        frame,
+    });
+}
+
+/// Record one locally issued record as in-flight until its handler resolves
+/// or a network-late skip resolves it. Purely local bookkeeping.
+pub(crate) fn note_player_command_inflight(
+    sim: &Simulation,
+    runtime_token: u64,
+    owner_key: i8,
+    source: i8,
+    sequence: u32,
+    action_id: u16,
+) {
+    let sim_id = sim as *const Simulation as usize;
+    let admitted_frame = sim.session().binary_frame();
+    INFLIGHT_PLAYER_COMMANDS.with(|ledger| {
+        let mut ledger = ledger.borrow_mut();
+        if let Some(entry) = ledger.iter_mut().find(|entry| {
+            entry.sim == sim_id && entry.source == source && entry.sequence == sequence
+        }) {
+            entry.admitted_frame = admitted_frame;
+            entry.runtime_token = runtime_token;
+            entry.owner_key = owner_key;
+            entry.action_id = action_id;
+        } else {
+            ledger.push(InflightPlayerCommand {
+                sim: sim_id,
+                admitted_frame,
+                runtime_token,
+                owner_key,
+                source,
+                sequence,
+                action_id,
+            });
+        }
+    });
+}
+
+/// Deliver the terminal result of one local in-flight player command.
+/// No-op when no local pending/in-flight submission matches `(source,
+/// sequence)` on this thread (remote peers, replay/watcher, stock worlds, or
+/// a duplicate handler call after the first resolution).
+pub(crate) fn resolve_local_player_command(
+    source: i8,
+    sequence: u32,
+    action_id: u32,
+    executed: bool,
+    detail: PlayerCommandDetail,
+    frame: u32,
+) {
+    let resolved = INFLIGHT_PLAYER_COMMANDS.with(|ledger| {
+        let mut ledger = ledger.borrow_mut();
+        ledger
+            .iter()
+            .position(|entry| entry.source == source && entry.sequence == sequence)
+            .map(|index| ledger.remove(index))
+    });
+    let Some(entry) = resolved else {
+        return;
+    };
+    let _ = action_id;
+    push_player_command_outcome(PlayerCommandOutcomeEntry {
+        runtime_token: entry.runtime_token,
+        sequence,
+        status: player_command_outcome_status(executed),
+        detail: detail.code(),
+        action_id: u32::from(entry.action_id),
+        frame,
+    });
+}
+
+/// Read-only validation and tentative reservation for one pack player-command
+/// submission. Mirrors D21's `host_ui_command_submit_inner`: `Ok` means
+/// "tentatively accepted for next-frame OutList admission", never executed.
+fn host_player_command_submit_inner(
+    ctx: *mut c_void,
+    action_id: u32,
+    schema_version: u32,
+    actor_id: u64,
+    target_id: u64,
+    flags: u32,
+) -> OreoPlayerCommandReceipt {
+    let window = CURRENT_PLAYER_COMMAND_WINDOW.with(Cell::get);
+    // Authority first: outside the exact per-runtime FrameEnd window, or with
+    // a null/foreign runtime token, nothing is validated into the world.
+    if window.token == 0 || ctx.is_null() || host_ui_token(ctx) != window.token {
+        return player_command_receipt(UI_COMMAND_STATUS_REFUSED, 0);
+    }
+    if schema_version != u32::from(PLAYER_COMMAND_SCHEMA_VERSION) {
+        return player_command_receipt(UI_COMMAND_STATUS_VERSION_MISMATCH, 0);
+    }
+    let Ok(action_u16) = u16::try_from(action_id) else {
+        return player_command_receipt(UI_COMMAND_STATUS_UNSUPPORTED, 0);
+    };
+    let Some(spec) = crate::sim::player_commands::action_spec(action_u16) else {
+        return player_command_receipt(UI_COMMAND_STATUS_UNSUPPORTED, 0);
+    };
+    if flags != 0 || spec.schema != PLAYER_COMMAND_SCHEMA_VERSION {
+        return player_command_receipt(UI_COMMAND_STATUS_INVALID_ARGUMENT, 0);
+    }
+    let probe = PlayerCommandRecord::new(0, 0, action_u16, 1, actor_id, target_id);
+    if probe.validate_detailed().is_err() {
+        return player_command_receipt(UI_COMMAND_STATUS_INVALID_ARGUMENT, 0);
+    }
+    let world_pointer = CURRENT_WORLD.with(Cell::get);
+    if world_pointer.is_null() || !host_world_access_permitted() {
+        return player_command_receipt(UI_COMMAND_STATUS_REFUSED, 0);
+    }
+    // SAFETY: the engine installed `CURRENT_WORLD` under `WorldGuard` for this
+    // synchronous FrameEnd callback and only exposes it read-only here. No
+    // `&mut Simulation` is formed while the guard is alive.
+    let world = unsafe { &*world_pointer };
+    // Shared OutList budget: D21 intents accepted earlier in this FrameEnd and
+    // generic intents accepted so far are both subtracted by preflight.
+    let mut pending_counts: Vec<(i8, usize)> = Vec::new();
+    PENDING_UI_COMMANDS.with(|pending| {
+        for intent in pending.borrow().iter() {
+            bump_pending_count(&mut pending_counts, intent.source);
+        }
+    });
+    add_pending_player_command_counts(&mut pending_counts);
+    // Reject replay/watcher/input-locked sessions, a missing local issuer, a
+    // non-local House mapping, or a source that disagrees with the OutList
+    // budget owner.
+    let Some((source, owner, available)) =
+        world.preflight_ui_command_submission(&pending_counts)
+    else {
+        return player_command_receipt(UI_COMMAND_STATUS_REFUSED, 0);
+    };
+    let Some(owner_key) = crate::sim::ext_commands::grant_cap_owner_key(&world.houses, owner)
+    else {
+        return player_command_receipt(UI_COMMAND_STATUS_REFUSED, 0);
+    };
+    let pending = PENDING_PLAYER_COMMANDS.with(|pending| pending.borrow().clone());
+    // Bound the whole per-FrameEnd pending store before caps/reservation.
+    if pending.len() >= PLAYER_COMMAND_PENDING_MAX {
+        return player_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    }
+    if available == 0 {
+        return player_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    }
+    // Reserve an outcome slot for this runtime before accepting, so terminal
+    // outcomes are never dropped or overwritten by a later solve.
+    if player_command_outstanding_for(window.token) >= PLAYER_COMMAND_OUTCOMES_MAX {
+        return player_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    }
+    // Best-effort per-owner match cap precheck: committed executed commands +
+    // pending intents for this owner + this thread's issued-but-unresolved
+    // local records + this request, all in checked u32 arithmetic.
+    let pending_for_owner =
+        u32::try_from(pending.iter().filter(|intent| intent.owner == owner).count())
+            .unwrap_or(u32::MAX);
+    let committed = world.ext_commands.player.committed_to(owner_key);
+    let inflight = player_command_inflight_for_owner(world, owner_key);
+    let Some(next_total) = committed
+        .checked_add(pending_for_owner)
+        .and_then(|total| total.checked_add(inflight))
+        .and_then(|total| total.checked_add(1))
+    else {
+        return player_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    };
+    if next_total > crate::sim::player_commands::PLAYER_COMMAND_OWNER_MATCH_CAP {
+        return player_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    }
+    let Some(next_issue) = world.ext_commands.player.next_issue(source) else {
+        return player_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    };
+    let pending_for_source =
+        u32::try_from(pending.iter().filter(|intent| intent.source == source).count())
+            .unwrap_or(u32::MAX);
+    let Some(sequence) = next_issue.checked_add(pending_for_source) else {
+        return player_command_receipt(UI_COMMAND_STATUS_LIMIT, 0);
+    };
+    PENDING_PLAYER_COMMANDS.with(|pending| {
+        pending.borrow_mut().push(PendingPlayerCommand {
+            runtime_token: window.token,
+            source,
+            owner,
+            sequence,
+            action_id: action_u16,
+            actor_id,
+            target_id,
+            accepted_frame: window.frame,
+        });
+    });
+    log::info!(
+        target: "oreo_ext",
+        "[PLAYER-CMD] accepted frame={} runtime_token={:#x} source={} seq={} action={} actor={} target={}",
+        window.frame,
+        window.token,
+        source,
+        sequence,
+        action_u16,
+        actor_id,
+        target_id
+    );
+    player_command_receipt(UI_COMMAND_STATUS_OK, sequence)
+}
+
+/// `OreoHostApi.PlayerCommandSubmit` implementation. Never unwinds across the
+/// C ABI; a null receipt is refused without writing.
+unsafe extern "C" fn host_player_command_submit(
+    ctx: *mut c_void,
+    action_id: u32,
+    schema_version: u32,
+    actor_id: u64,
+    target_id: u64,
+    flags: u32,
+    out: *mut OreoPlayerCommandReceipt,
+) -> i32 {
+    if out.is_null() {
+        return UI_COMMAND_STATUS_INVALID_ARGUMENT;
+    }
+    let receipt = host_player_command_submit_inner(
+        ctx,
+        action_id,
+        schema_version,
+        actor_id,
+        target_id,
+        flags,
+    );
+    // SAFETY: the pack passes a writable `OreoPlayerCommandReceipt` for this
+    // synchronous call; null was rejected above.
+    unsafe { out.write(receipt) };
+    receipt.status
+}
+
+/// `OreoHostApi.PlayerCommandPoll` implementation. Copies up to `capacity`
+/// terminal outcomes for this runtime token in resolution order and returns
+/// the count written (never negative in v1 unless the arguments are invalid).
+/// Capacity is bounded by [`PLAYER_COMMAND_OUTCOMES_MAX`]; capacity zero only
+/// validates the arguments and returns zero without draining.
+unsafe extern "C" fn host_player_command_poll(
+    ctx: *mut c_void,
+    out: *mut OreoPlayerCommandOutcome,
+    capacity: u32,
+) -> i32 {
+    if ctx.is_null() {
+        return UI_COMMAND_STATUS_INVALID_ARGUMENT;
+    }
+    if capacity > PLAYER_COMMAND_OUTCOMES_MAX as u32 {
+        return UI_COMMAND_STATUS_INVALID_ARGUMENT;
+    }
+    if capacity > 0 && out.is_null() {
+        return UI_COMMAND_STATUS_INVALID_ARGUMENT;
+    }
+    if capacity == 0 {
+        return 0;
+    }
+    let token = host_ui_token(ctx);
+    let cap = capacity as usize;
+    let mut collected: Vec<PlayerCommandOutcomeEntry> = Vec::new();
+    PLAYER_COMMAND_OUTCOMES.with(|outcomes| {
+        let mut outcomes = outcomes.borrow_mut();
+        if outcomes.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::with_capacity(outcomes.len());
+        for entry in outcomes.drain(..) {
+            if entry.runtime_token == token && collected.len() < cap {
+                collected.push(entry);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        *outcomes = remaining;
+    });
+    for (index, entry) in collected.iter().enumerate() {
+        // SAFETY: capacity was validated against the fixed bound and `out`
+        // points at `capacity` writable elements for this synchronous call.
+        unsafe {
+            out.add(index).write(OreoPlayerCommandOutcome {
+                sequence: entry.sequence,
+                status: entry.status,
+                detail: entry.detail,
+                action_id: entry.action_id,
+                frame: entry.frame,
+                reserved: 0,
+            });
+        }
+    }
+    collected.len() as i32
+}
+
+fn log_player_admission_failure(intent: &PendingPlayerCommand, next_frame: u32, reason: &str) {
+    log::warn!(
+        target: "oreo_ext",
+        "[PLAYER-CMD] admission_failed frame={next_frame} accepted_frame={} source={} seq={} action={} actor={} target={} reason={reason}",
+        intent.accepted_frame,
+        intent.source,
+        intent.sequence,
+        intent.action_id,
+        intent.actor_id,
+        intent.target_id
+    );
+}
+
+/// Resolve a tentatively accepted intent whose post-FrameEnd admission failed:
+/// burn its sequence for receipt uniqueness and queue terminal
+/// `Refused/AdmissionFailed`. Never retries or renumbers.
+fn fail_pending_player_command(
+    sim: &mut Simulation,
+    intent: &PendingPlayerCommand,
+    next_frame: u32,
+    reason: &str,
+) {
+    log_player_admission_failure(intent, next_frame, reason);
+    let _ = sim.ext_commands.player.note_issued(intent.source, intent.sequence);
+    resolve_pending_player_command(
+        intent.runtime_token,
+        intent.sequence,
+        u32::from(intent.action_id),
+        false,
+        PlayerCommandDetail::AdmissionFailed,
+        next_frame,
+    );
+}
+
+/// Post-FrameEnd drain: the only place C8 touches `&mut Simulation` for local
+/// submission. Mirrors `drain_ui_commands`; each intent is revalidated,
+/// encoded as one canonical opcode-0x38 record at the next binary frame, and
+/// admitted through the ordinary local OutList in submit order. Admission
+/// failure resolves terminal `Refused/AdmissionFailed`.
+fn drain_player_commands(sim: &mut Simulation, intents: Vec<PendingPlayerCommand>) {
+    let next_frame = sim.session().binary_frame();
+    let Ok(frame_stamp) = i32::try_from(next_frame) else {
+        for intent in &intents {
+            fail_pending_player_command(sim, intent, next_frame, "frame_stamp_overflow");
+        }
+        return;
+    };
+    for intent in intents {
+        let Some((source, owner, available)) = sim.preflight_ui_command_submission(&[]) else {
+            fail_pending_player_command(sim, &intent, next_frame, "issuer_unavailable");
+            continue;
+        };
+        if source != intent.source || owner != intent.owner {
+            fail_pending_player_command(sim, &intent, next_frame, "issuer_changed");
+            continue;
+        }
+        let Some(owner_key) =
+            crate::sim::ext_commands::grant_cap_owner_key(&sim.houses, owner)
+        else {
+            fail_pending_player_command(sim, &intent, next_frame, "owner_index_invalid");
+            continue;
+        };
+        if available == 0 {
+            fail_pending_player_command(sim, &intent, next_frame, "outlist_full");
+            continue;
+        }
+        let record = PlayerCommandRecord {
+            house_id: intent.source,
+            frame: frame_stamp,
+            schema_version: PLAYER_COMMAND_SCHEMA_VERSION,
+            action_id: intent.action_id,
+            flags: 0,
+            sequence: intent.sequence,
+            actor_id: intent.actor_id,
+            target_id: intent.target_id,
+        }
+        .encode();
+        let Some(record) = record else {
+            fail_pending_player_command(sim, &intent, next_frame, "encode_failed");
+            continue;
+        };
+        let tick = sim.session().tick();
+        if !sim.issue_local_commands([CommandEnvelope::synchronized(record, tick)]) {
+            fail_pending_player_command(sim, &intent, next_frame, "outlist_refused");
+            continue;
+        }
+        note_player_command_inflight(
+            sim,
+            intent.runtime_token,
+            owner_key,
+            intent.source,
+            intent.sequence,
+            intent.action_id,
+        );
+        if !sim.ext_commands.player.note_issued(intent.source, intent.sequence) {
+            log::error!(
+                target: "oreo_ext",
+                "[PLAYER-CMD] cursor_failed frame={next_frame} source={} seq={}",
+                intent.source,
+                intent.sequence
+            );
+        }
+        log::info!(
+            target: "oreo_ext",
+            "[PLAYER-CMD] queued frame={next_frame} accepted_frame={} runtime_token={:#x} source={} seq={} action={} actor={} target={}",
+            intent.accepted_frame,
+            intent.runtime_token,
+            intent.source,
+            intent.sequence,
+            intent.action_id,
+            intent.actor_id,
+            intent.target_id
         );
     }
 }
@@ -5444,7 +6082,8 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
         capabilities: HOST_CAPABILITY_UI_V1
             | HOST_CAPABILITY_LOCAL_SELECTION_V1
             | HOST_CAPABILITY_LOCAL_PRESENTATION_V1
-            | HOST_CAPABILITY_LOCAL_GESTURE_V1,
+            | HOST_CAPABILITY_LOCAL_GESTURE_V1
+            | HOST_CAPABILITY_REPLICATED_PLAYER_COMMAND_V1,
         ctx: std::ptr::null_mut(),
         frame: Some(host_frame),
         random: Some(host_random),
@@ -5472,6 +6111,8 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
         local_gesture_poll: Some(host_local_gesture_poll),
         local_gesture_try_capture: Some(host_local_gesture_try_capture),
         local_gesture_release: Some(host_local_gesture_release),
+        player_command_submit: Some(host_player_command_submit),
+        player_command_poll: Some(host_player_command_poll),
     });
     // Advertise the appended read-model capability only when the extension
     // layer installed its provider before this runtime's table was built.
@@ -5805,6 +6446,12 @@ pub fn frame_end(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
                     .iter()
                     .find(|binding| binding.runtime_index == runtime_index)
                     .map(|binding| UiCommandRuntimeGuard::enter(binding, frame));
+                // C8: every loaded runtime may propose generic player commands
+                // from its FrameEnd callback; the engine-owned issuer, actor
+                // ownership and local-only checks decide admission.
+                let _player_window = state._hosts.get(runtime_index).map(|host| {
+                    PlayerCommandRuntimeGuard::enter(host_ui_token(host.ctx), frame)
+                });
                 let mut call = OreoHookCall {
                     hook_id: 1,
                     ..OreoHookCall::default()
@@ -5821,6 +6468,10 @@ pub fn frame_end(sim: &mut Simulation, rules: &RuleSet, frame: i64) {
         let pending = take_pending_ui_commands();
         if !pending.is_empty() {
             drain_ui_commands(sim, pending);
+        }
+        let pending_player = take_pending_player_commands();
+        if !pending_player.is_empty() {
+            drain_player_commands(sim, pending_player);
         }
         // `frame_end` never unloads runtimes. Round 64's explicit one-way
         // `shutdown_runtimes()` (or process teardown) owns that lifecycle;
@@ -14177,6 +14828,415 @@ fn script_categories_auto_host() {
         super::frame_end(&mut sim_a, rules, 1);
         assert_eq!(ui_command_inflight_granted_for(&sim_a, 0), 0);
         assert!(INFLIGHT_UI_GRANTS.with(|ledger| ledger.borrow().is_empty()));
+        clear_ui_command_inflight_and_pending();
+    }
+
+    // --- C8 / GP-B08 generic replicated player-command channel tests ------
+
+    fn player_command_test_world(mode: crate::sim::scenario_session::ScenarioGameMode) -> Simulation {
+        use crate::sim::game_entity::GameEntity;
+        use crate::sim::house_state::HouseState;
+        let americans = crate::sim::intern::test_intern("Americans");
+        let british = crate::sim::intern::test_intern("British");
+        let _ = crate::sim::intern::test_intern("E1");
+        let mut sim = Simulation::new();
+        sim.interner = crate::sim::intern::test_interner();
+        sim.session.set_game_mode(mode);
+        sim.houses.register(HouseState::new(americans, 0, None, true, 10_000, 10));
+        sim.houses.register(HouseState::new(british, 1, None, true, 5_000, 10));
+        sim.session.set_current_house_for_test(Some(americans));
+        for mut entity in [
+            GameEntity::test_default(101, "E1", "Americans", 10, 10),
+            GameEntity::test_default(102, "E1", "Americans", 11, 10),
+            GameEntity::test_default(201, "E1", "British", 12, 10),
+        ] {
+            // `test_default` starts in the constructor's pre-Reveal limbo.
+            // Stock order admission (Stop IDLE, Enter target readiness and the
+            // MegaMission actor/token gates) only accepts deployed objects, so
+            // the fixture must deploy the three test entities onto the map.
+            entity.lifecycle.set_in_limbo_for_test(false);
+            sim.substrate.entities.insert(entity);
+        }
+        sim
+    }
+
+    fn player_command_ctx(token: u64) -> *mut c_void {
+        token as usize as *mut c_void
+    }
+
+    fn player_command_poll(token: u64, capacity: usize) -> Vec<OreoPlayerCommandOutcome> {
+        let mut out = vec![OreoPlayerCommandOutcome::default(); capacity];
+        let written = unsafe {
+            host_player_command_poll(player_command_ctx(token), out.as_mut_ptr(), capacity as u32)
+        };
+        assert!(written >= 0, "poll failed with {written}");
+        out.truncate(written as usize);
+        out
+    }
+
+    fn player_command_dispatch(sim: &mut Simulation, execute_tick: u64) -> usize {
+        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+        sim.transfer_local_commands();
+        let mut effects = crate::sim::world::FrameEffects::default();
+        let (executed, _) = sim.apply_due_commands(&[], rules, execute_tick, &mut effects);
+        executed
+    }
+
+    #[test]
+    fn player_command_submit_guards_refuse_without_world_or_pending_changes() {
+        use super::*;
+        clear_ui_command_inflight_and_pending();
+        let token = 0x5151u64;
+        let ctx = player_command_ctx(token);
+        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+        let mut sim = player_command_test_world(
+            crate::sim::scenario_session::ScenarioGameMode::Skirmish,
+        );
+        let state_before = sim.ext_commands.clone();
+        assert_eq!(
+            host_player_command_submit_inner(ctx, 3, 1, 101, 0, 0),
+            player_command_receipt(UI_COMMAND_STATUS_REFUSED, 0),
+            "outside the FrameEnd window is refused"
+        );
+        let mut null_out = OreoPlayerCommandReceipt {
+            sequence: 77,
+            status: 77,
+            detail: 77,
+            reserved: 77,
+        };
+        assert_eq!(
+            unsafe {
+                host_player_command_submit(
+                    ctx,
+                    3,
+                    1,
+                    101,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            UI_COMMAND_STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(null_out.sequence, 77, "null out is never written");
+        null_out.sequence = 0;
+        {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = PlayerCommandRuntimeGuard::enter(token, 10);
+            assert_eq!(
+                host_player_command_submit_inner(std::ptr::null_mut(), 3, 1, 101, 0, 0),
+                player_command_receipt(UI_COMMAND_STATUS_REFUSED, 0)
+            );
+            assert_eq!(
+                host_player_command_submit_inner(
+                    player_command_ctx(token + 8),
+                    3,
+                    1,
+                    101,
+                    0,
+                    0
+                ),
+                player_command_receipt(UI_COMMAND_STATUS_REFUSED, 0),
+                "foreign ctx is refused"
+            );
+            assert_eq!(
+                host_player_command_submit_inner(ctx, 3, 2, 101, 0, 0),
+                player_command_receipt(UI_COMMAND_STATUS_VERSION_MISMATCH, 0)
+            );
+            for action in [0u32, 4, 65_537] {
+                assert_eq!(
+                    host_player_command_submit_inner(ctx, action, 1, 101, 0, 0),
+                    player_command_receipt(UI_COMMAND_STATUS_UNSUPPORTED, 0),
+                    "unknown action {action}"
+                );
+            }
+            for (action, actor, target, flags) in [
+                (3u32, 0u64, 0u64, 0u32),
+                (3, 101, 5, 0),
+                (1, 101, 0, 0),
+                (1, 101, 101, 0),
+                (2, 101, 0, 0),
+                (1, 101, 102, 1),
+                (3, 101, 0, 1),
+            ] {
+                assert_eq!(
+                    host_player_command_submit_inner(ctx, action, 1, actor, target, flags),
+                    player_command_receipt(UI_COMMAND_STATUS_INVALID_ARGUMENT, 0),
+                    "invalid shape action={action} actor={actor} target={target} flags={flags}"
+                );
+            }
+            // A valid Stop is tentatively accepted with sequence 1.
+            assert_eq!(
+                host_player_command_submit_inner(ctx, 3, 1, 101, 0, 0),
+                player_command_receipt(UI_COMMAND_STATUS_OK, 1)
+            );
+        }
+        assert_eq!(CURRENT_PLAYER_COMMAND_WINDOW.with(Cell::get).token, 0);
+        // No rejected call queued anything; only the one valid Stop is pending.
+        assert_eq!(PENDING_PLAYER_COMMANDS.with(|p| p.borrow().len()), 1);
+        assert!(INFLIGHT_PLAYER_COMMANDS.with(|l| l.borrow().is_empty()));
+        assert!(PLAYER_COMMAND_OUTCOMES.with(|q| q.borrow().is_empty()));
+        assert_eq!(sim.ext_commands, state_before, "submit never mutates sim");
+        let pending = take_pending_player_commands();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].actor_id, 101);
+        assert_eq!(pending[0].action_id, PLAYER_ACTION_STOP);
+        clear_ui_command_inflight_and_pending();
+    }
+
+    #[test]
+    fn player_command_stop_executes_delivers_terminal_and_dedupes() {
+        use super::*;
+        clear_ui_command_inflight_and_pending();
+        let token = 0x6262u64;
+        let ctx = player_command_ctx(token);
+        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+        let mut sim = player_command_test_world(
+            crate::sim::scenario_session::ScenarioGameMode::Skirmish,
+        );
+        for _ in 0..2 {
+            let receipt = {
+                let _world = WorldGuard::enter(&mut sim, rules);
+                let _window = PlayerCommandRuntimeGuard::enter(token, 10);
+                host_player_command_submit_inner(ctx, 3, 1, 101, 0, 0)
+            };
+            let pending = take_pending_player_commands();
+            drain_player_commands(&mut sim, pending);
+        }
+        assert_eq!(sim.issue_local_commands(std::iter::empty()), true);
+        assert_eq!(sim.pending_local_command_count(), 2);
+        assert_eq!(sim.ext_commands.player.next_issue(0), Some(3));
+        assert_eq!(sim.ext_commands.player.committed_to(0), 0);
+        assert_eq!(player_command_inflight_for_owner(&sim, 0), 2);
+        assert!(player_command_poll(token, 8).is_empty(), "not dispatched yet");
+        assert_eq!(player_command_dispatch(&mut sim, 0), 2);
+        assert_eq!(sim.ext_commands.player.committed_to(0), 2);
+        assert_eq!(sim.ext_commands.player.next_issue(0), Some(3));
+        assert_eq!(player_command_inflight_for_owner(&sim, 0), 0);
+        let outcomes = player_command_poll(token, 8);
+        assert_eq!(outcomes.len(), 2, "one terminal outcome per accepted submit");
+        for (index, outcome) in outcomes.iter().enumerate() {
+            assert_eq!(outcome.sequence, index as u32 + 1);
+            assert_eq!(outcome.status, UI_COMMAND_STATUS_OK, "Executed");
+            assert_eq!(outcome.detail, PlayerCommandDetail::None.code());
+            assert_eq!(outcome.action_id, u32::from(PLAYER_ACTION_STOP));
+            assert_eq!(outcome.reserved, 0);
+        }
+        assert!(player_command_poll(token, 8).is_empty());
+
+        // Redelivering the raw record is consumed as a duplicate: no second
+        // committed count and no extra terminal outcome (no pending local id).
+        let duplicate = PlayerCommandRecord::stop(0, 0, 1, 101)
+            .encode()
+            .expect("valid Stop record");
+        let tick = sim.session().tick();
+        sim.queue_command(CommandEnvelope::synchronized(duplicate, tick));
+        let mut effects = crate::sim::world::FrameEffects::default();
+        let (executed, _) = sim.apply_due_commands(&[], rules, 0, &mut effects);
+        assert_eq!(executed, 1, "duplicate still reaches the dedupe handler");
+        assert_eq!(sim.ext_commands.player.committed_to(0), 2);
+        assert!(player_command_poll(token, 8).is_empty(), "no duplicate outcome");
+        clear_ui_command_inflight_and_pending();
+    }
+
+    #[test]
+    fn player_command_authorization_refuses_foreign_actor_in_single_player() {
+        use super::*;
+        clear_ui_command_inflight_and_pending();
+        let token = 0x7373u64;
+        let ctx = player_command_ctx(token);
+        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+        let mut sim = player_command_test_world(
+            crate::sim::scenario_session::ScenarioGameMode::Skirmish,
+        );
+        let before = sim.ext_commands.clone();
+        // Foreign actor: submit is tentatively accepted (the callback must not
+        // mutate simulation state), then authoritatively refused by the handler.
+        let receipt = {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = PlayerCommandRuntimeGuard::enter(token, 10);
+            host_player_command_submit_inner(ctx, 3, 1, 201, 0, 0)
+        };
+        assert_eq!(receipt, player_command_receipt(UI_COMMAND_STATUS_OK, 1));
+        let pending = take_pending_player_commands();
+        drain_player_commands(&mut sim, pending);
+        assert_eq!(player_command_dispatch(&mut sim, 0), 1);
+        let outcomes = player_command_poll(token, 8);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].sequence, 1);
+        assert_eq!(outcomes[0].status, UI_COMMAND_STATUS_REFUSED);
+        assert_eq!(
+            outcomes[0].detail,
+            PlayerCommandDetail::ActorNotControlled.code(),
+            "foreign actor is refused by the handler outside lockstep stock gates"
+        );
+        assert_eq!(outcomes[0].action_id, u32::from(PLAYER_ACTION_STOP));
+        assert_eq!(sim.ext_commands.player.committed_to(0), 0);
+        assert_eq!(sim.ext_commands.player.committed_to(1), 0);
+        // Refusal still marks the sequence seen (D21 policy): replaying it is a
+        // consumed duplicate, never a second attempt.
+        assert_eq!(
+            sim.ext_commands.player.observe(0, 1),
+            crate::sim::player_commands::PlayerObserveOutcome::Duplicate
+        );
+        let _ = before;
+
+        // Actor that does not exist: ActorNotFound detail.
+        let receipt = {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = PlayerCommandRuntimeGuard::enter(token, 11);
+            host_player_command_submit_inner(ctx, 3, 1, 999, 0, 0)
+        };
+        assert_eq!(receipt, player_command_receipt(UI_COMMAND_STATUS_OK, 2));
+        let pending = take_pending_player_commands();
+        drain_player_commands(&mut sim, pending);
+        // Local OutList still holds the previous refused record; execute it
+        // (no-op terminal already delivered) together with the second one.
+        let _ = player_command_dispatch(&mut sim, 0);
+        let outcomes = player_command_poll(token, 8);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].sequence, 2);
+        assert_eq!(outcomes[0].detail, PlayerCommandDetail::ActorNotFound.code());
+        assert_eq!(sim.ext_commands.player.committed_to(0), 0);
+
+        // EnterTarget on a friendly non-carrier: TargetNotEnterable detail.
+        let receipt = {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = PlayerCommandRuntimeGuard::enter(token, 12);
+            host_player_command_submit_inner(ctx, 1, 1, 101, 102, 0)
+        };
+        assert_eq!(receipt, player_command_receipt(UI_COMMAND_STATUS_OK, 3));
+        let pending = take_pending_player_commands();
+        drain_player_commands(&mut sim, pending);
+        let _ = player_command_dispatch(&mut sim, 0);
+        let outcomes = player_command_poll(token, 8);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].sequence, 3);
+        assert_eq!(outcomes[0].action_id, u32::from(PLAYER_ACTION_ENTER_TARGET));
+        assert_eq!(
+            outcomes[0].detail,
+            PlayerCommandDetail::TargetNotEnterable.code()
+        );
+        assert_eq!(sim.ext_commands.player.committed_to(0), 0);
+        clear_ui_command_inflight_and_pending();
+    }
+
+    #[test]
+    fn player_command_caps_pending_outcomes_and_admission_failure() {
+        use super::*;
+        clear_ui_command_inflight_and_pending();
+        let token = 0x8484u64;
+        let ctx = player_command_ctx(token);
+        let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+        let mut sim = player_command_test_world(
+            crate::sim::scenario_session::ScenarioGameMode::Skirmish,
+        );
+        // Per-FrameEnd batch bound: 16 accepted, 17th Limit, no extra pending.
+        {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = PlayerCommandRuntimeGuard::enter(token, 20);
+            for seq in 1..=PLAYER_COMMAND_PENDING_MAX as u32 {
+                assert_eq!(
+                    host_player_command_submit_inner(ctx, 3, 1, 101, 0, 0),
+                    player_command_receipt(UI_COMMAND_STATUS_OK, seq),
+                    "pending seq {seq}"
+                );
+            }
+            assert_eq!(
+                host_player_command_submit_inner(ctx, 3, 1, 101, 0, 0),
+                player_command_receipt(UI_COMMAND_STATUS_LIMIT, 0),
+                "17th pending intent in one FrameEnd is Limit/seq0"
+            );
+        }
+        assert_eq!(PENDING_PLAYER_COMMANDS.with(|p| p.borrow().len()), 16);
+        // Drain only the intent list without executing so the inflight ledger
+        // is populated, then verify the outstanding bound reserves outcomes.
+        let pending = take_pending_player_commands();
+        assert_eq!(pending.len(), 16);
+        // Drop this frame's pending list (cancelled local-only) and cleanly
+        // reset before the outcome-queue bound test.
+        clear_ui_command_inflight_and_pending();
+        assert_eq!(player_command_outstanding_for(token), 0);
+
+        // Per-runtime outcome queue bound: 64 queued outcomes -> next submit Limit.
+        for seq in 1..=PLAYER_COMMAND_OUTCOMES_MAX as u32 {
+            push_player_command_outcome(PlayerCommandOutcomeEntry {
+                runtime_token: token,
+                sequence: seq,
+                status: UI_COMMAND_STATUS_OK,
+                detail: PlayerCommandDetail::None.code(),
+                action_id: u32::from(PLAYER_ACTION_STOP),
+                frame: 0,
+            });
+        }
+        assert_eq!(player_command_outstanding_for(token), 64);
+        assert_eq!(player_command_outstanding_for(token + 1), 0, "per-runtime bound");
+        {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = PlayerCommandRuntimeGuard::enter(token, 21);
+            assert_eq!(
+                host_player_command_submit_inner(ctx, 3, 1, 101, 0, 0),
+                player_command_receipt(UI_COMMAND_STATUS_LIMIT, 0),
+                "no outcome slot => Limit, never dropped terminal receipt"
+            );
+        }
+        assert!(PENDING_PLAYER_COMMANDS.with(|p| p.borrow().is_empty()));
+        // Polling frees slots; capacity is bounded (65 -> InvalidArgument).
+        let drained = player_command_poll(token, 64);
+        assert_eq!(drained.len(), 64);
+        assert_eq!(player_command_outstanding_for(token), 0);
+        let mut too_many = vec![OreoPlayerCommandOutcome::default(); 65];
+        assert_eq!(
+            unsafe {
+                host_player_command_poll(ctx, too_many.as_mut_ptr(), 65)
+            },
+            UI_COMMAND_STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { host_player_command_poll(ctx, std::ptr::null_mut(), 1) },
+            UI_COMMAND_STATUS_INVALID_ARGUMENT
+        );
+        clear_ui_command_inflight_and_pending();
+
+        // Per-owner match cap: submit precheck sees committed == cap -> Limit.
+        for _ in 0..crate::sim::player_commands::PLAYER_COMMAND_OWNER_MATCH_CAP {
+            sim.ext_commands.player.commit_executed(0);
+        }
+        {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = PlayerCommandRuntimeGuard::enter(token, 30);
+            assert_eq!(
+                host_player_command_submit_inner(ctx, 3, 1, 101, 0, 0),
+                player_command_receipt(UI_COMMAND_STATUS_LIMIT, 0),
+                "committed owner cap refuses before reserving"
+            );
+        }
+        assert!(PENDING_PLAYER_COMMANDS.with(|p| p.borrow().is_empty()));
+        let committed_before = sim.ext_commands.player.committed_to(0);
+        clear_ui_command_inflight_and_pending();
+        sim.ext_commands.player = crate::sim::player_commands::PlayerCommandState::default();
+
+        // Post-accept admission failure: issuer changes before drain -> terminal
+        // Refused/AdmissionFailed and the sequence is burned, never reused.
+        let europe = crate::sim::intern::test_intern("British");
+        let receipt = {
+            let _world = WorldGuard::enter(&mut sim, rules);
+            let _window = PlayerCommandRuntimeGuard::enter(token, 40);
+            host_player_command_submit_inner(ctx, 3, 1, 101, 0, 0)
+        };
+        assert_eq!(receipt, player_command_receipt(UI_COMMAND_STATUS_OK, 1));
+        sim.session.set_current_house_for_test(Some(europe));
+        let pending = take_pending_player_commands();
+        drain_player_commands(&mut sim, pending);
+        assert_eq!(sim.pending_local_command_count(), 0, "nothing issued");
+        assert_eq!(sim.ext_commands.player.next_issue(0), Some(2), "seq burned");
+        assert_eq!(sim.ext_commands.player.committed_to(0), 0);
+        let outcomes = player_command_poll(token, 8);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].sequence, 1);
+        assert_eq!(outcomes[0].status, UI_COMMAND_STATUS_REFUSED);
+        assert_eq!(outcomes[0].detail, PlayerCommandDetail::AdmissionFailed.code());
+        let _ = committed_before;
         clear_ui_command_inflight_and_pending();
     }
 

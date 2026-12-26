@@ -640,8 +640,8 @@ impl ExtUiHost {
             }
         }
         if owner_now != 0 {
-            for (name_hash, status) in self.images.take_unreported() {
-                self.emit(mailbox, UiClientEvent::image_status(name_hash, status));
+            for event in self.images.take_unreported() {
+                self.emit(mailbox, event);
             }
         }
 

@@ -698,6 +698,15 @@ fn resolve_native_command_subject(
         crate::sim::ext_commands::VERA_UI_COMMAND_OPCODE => {
             CommandSubject::Primary(PrimaryHouse)
         }
+        // VERA 0x38: C8 generic player command. The actor named in the body is
+        // the ordered subject, so the ordinary lockstep/custom-grant actor
+        // scope checks apply before the handler rechecks issuer authority.
+        crate::sim::player_commands::VERA_PLAYER_COMMAND_OPCODE => {
+            crate::sim::player_commands::PlayerCommandRecord::decode(record)
+                .map_or(CommandSubject::Refused, |typed| {
+                    CommandSubject::Actor(typed.actor_id, Tactical)
+                })
+        }
         // Only decoded receivers above may execute synchronized records.
         _ => CommandSubject::Refused,
     }

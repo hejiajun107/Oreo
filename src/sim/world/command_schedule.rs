@@ -1600,6 +1600,25 @@ impl Simulation {
             frame_effects,
         );
         let applied = outcome.is_ok();
+        // C8: a locally pending generic player command whose record was
+        // stopped by an ordinary stock admission gate before reaching the
+        // engine-owned handler must still receive its terminal receipt.
+        // `resolve_local_player_command` is a no-op when the handler already
+        // resolved it (or when no local submission is pending).
+        if outcome.is_err()
+            && let Command::SynchronizedRecord { record } = &cmd.payload
+            && record.opcode() == crate::sim::player_commands::VERA_PLAYER_COMMAND_OPCODE
+            && let Some(decoded) = crate::sim::player_commands::PlayerCommandRecord::decode(record)
+        {
+            crate::sim::ext_native::resolve_local_player_command(
+                record.house_id(),
+                decoded.sequence,
+                u32::from(decoded.action_id),
+                false,
+                crate::sim::player_commands::PlayerCommandDetail::StockRefused,
+                self.session.binary_frame(),
+            );
+        }
         let placed_building_owner = placed_building_owner.filter(|_| applied);
         let synchronous_deploy = applied
             && matches!(cmd.payload, Command::DeployMcv { entity_id }
@@ -2719,6 +2738,22 @@ impl DoListHost<QueuedCommand> for WorldCommandHost<'_, '_, '_> {
             crate::sim::ext_native::retire_ui_command_inflight(
                 record.house_id(),
                 decoded.sequence,
+            );
+        }
+        // C8: a network-late generic player command is consumed without
+        // reaching the handler; resolve its local pending submission as a
+        // terminal refusal so the tentative receipt cannot dangle.
+        if let Some(record) = entry.record()
+            && record.opcode() == crate::sim::player_commands::VERA_PLAYER_COMMAND_OPCODE
+            && let Some(decoded) = crate::sim::player_commands::PlayerCommandRecord::decode(record)
+        {
+            crate::sim::ext_native::resolve_local_player_command(
+                record.house_id(),
+                decoded.sequence,
+                u32::from(decoded.action_id),
+                false,
+                crate::sim::player_commands::PlayerCommandDetail::LateDropped,
+                self.sim.session.binary_frame(),
             );
         }
     }

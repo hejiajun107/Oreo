@@ -668,6 +668,23 @@ impl Simulation {
                     )
                     .map_err(|_| CommandRefusal::Other);
                 }
+                if record.opcode() == crate::sim::player_commands::VERA_PLAYER_COMMAND_OPCODE {
+                    // C8 / GP-B08: generic engine-owned player command. Issuer,
+                    // source and owner come only from the engine-resolved
+                    // header; the handler validates/does the allowlist mapping
+                    // and re-dispatches the mapped stock order.
+                    let owner = command_sender_owner(&self.session, &self.houses, record.house_id());
+                    return self.apply_player_command_record(
+                        sender,
+                        command_owner,
+                        granted_source,
+                        owner,
+                        record,
+                        rules,
+                        overlay_registry,
+                        frame_effects,
+                    );
+                }
                 if let Some((owner, command)) = superweapon_command_from_record(
                     self.playfield_bounds(),
                     self.playfield_size_height(),
@@ -2797,6 +2814,196 @@ impl Simulation {
     ///
     /// Before the setters the event flashes one object
     /// ([`Self::flash_order_object`]).
+    /// C8 / GP-B08: authoritative handler for one VERA 0x38 generic player
+    /// command.
+    ///
+    /// Runs inside DoList dispatch after the ordinary lockstep/custom-grant
+    /// subject gates. The issuer is the House the engine resolved from the
+    /// authenticated header (`owner`); the body names no House. Checks run in
+    /// fixed order: canonical allowlist decode, per-source receipt window,
+    /// owner existence/key, per-owner match cap, actor existence and
+    /// `Tactical` authority for the issued actor (rechecked here so
+    /// single-player masks cannot bypass it), target policy, then dispatch of
+    /// the mapped stock order through the ordinary receiver. The receipt
+    /// window is marked before later refusals (D21 semantics); duplicates and
+    /// stale deliveries are consumed as `Ok` without effect. Executed counts
+    /// increment only when the stock handler returns `Ok`.
+    ///
+    /// The local-only terminal receipt hook is informed for every resolution;
+    /// it is a no-op unless this process had a pending local submission for
+    /// `(source, sequence)`.
+    fn apply_player_command_record(
+        &mut self,
+        sender: Option<i8>,
+        command_owner: InternKey<'_>,
+        granted_source: Option<(i8, InternedId)>,
+        owner: Option<InternedId>,
+        record: &CommandRecord,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        frame_effects: &mut FrameEffects<'_>,
+    ) -> Result<(), CommandRefusal> {
+        use crate::sim::player_commands::{
+            self as pc, PlayerCommandDetail as Detail, PLAYER_ACTION_ENTER_TARGET,
+            PLAYER_ACTION_MOVE_TO_OBJECT, PLAYER_ACTION_STOP,
+        };
+
+        enum PlayerOutcome {
+            Executed,
+            Duplicate,
+            Stale,
+            Refused(Detail),
+        }
+
+        let source = record.house_id();
+        let frame = self.session.binary_frame();
+        let Some(decoded) = pc::PlayerCommandRecord::decode(record) else {
+            log::warn!(
+                target: "oreo_ext",
+                "[PLAYER-CMD] invalid frame={frame} source={source}"
+            );
+            return Err(CommandRefusal::Other);
+        };
+        let action_id = u32::from(decoded.action_id);
+        let outcome = (|| -> PlayerOutcome {
+            let Some(owner) = owner else {
+                return PlayerOutcome::Refused(Detail::MissingOwner);
+            };
+            if self.houses.get(&owner).is_none() {
+                return PlayerOutcome::Refused(Detail::MissingOwner);
+            }
+            match self.ext_commands.player.observe(source, decoded.sequence) {
+                pc::PlayerObserveOutcome::Zero => {
+                    return PlayerOutcome::Refused(Detail::InvalidRecord);
+                }
+                pc::PlayerObserveOutcome::Duplicate => return PlayerOutcome::Duplicate,
+                pc::PlayerObserveOutcome::Stale => return PlayerOutcome::Stale,
+                pc::PlayerObserveOutcome::Accepted => {}
+            }
+            let Some(owner_key) = crate::sim::ext_commands::grant_cap_owner_key(&self.houses, owner)
+            else {
+                return PlayerOutcome::Refused(Detail::MissingOwner);
+            };
+            if self.ext_commands.player.committed_to(owner_key) >= pc::PLAYER_COMMAND_OWNER_MATCH_CAP
+            {
+                return PlayerOutcome::Refused(Detail::MatchCapReached);
+            }
+            let actor_id = decoded.actor_id;
+            let Some(actor_owner) = self.substrate.entities.get(actor_id).map(|e| e.owner()) else {
+                return PlayerOutcome::Refused(Detail::ActorNotFound);
+            };
+            if !command_house_allowed(
+                &self.interner,
+                &self.session,
+                &self.houses,
+                command_owner,
+                granted_source,
+                actor_owner,
+                CommandCapability::Tactical,
+            ) {
+                return PlayerOutcome::Refused(Detail::ActorNotControlled);
+            }
+            let target_id = decoded.target_id;
+            let stock_command = match decoded.action_id {
+                PLAYER_ACTION_ENTER_TARGET => {
+                    let target_ready = self.substrate.entities.get(target_id).is_some_and(|e| {
+                        e.lifecycle.object_alive()
+                            && e.health.current() != 0
+                            && !e.lifecycle.in_limbo()
+                    });
+                    if !target_ready {
+                        return PlayerOutcome::Refused(Detail::TargetNotFound);
+                    }
+                    if !self.can_enter_transport(rules, actor_id, target_id) {
+                        return PlayerOutcome::Refused(Detail::TargetNotEnterable);
+                    }
+                    // Byte-for-byte stock boarding order emitted by
+                    // `app/input/context_order/entry.rs` for Enter.
+                    Command::MegaMission {
+                        entity_id: actor_id,
+                        mission: MissionType::Enter,
+                        target: None,
+                        destination: Some(combat::TargetKind::Entity(target_id)),
+                    }
+                }
+                PLAYER_ACTION_MOVE_TO_OBJECT => Command::MoveToObject {
+                    entity_id: actor_id,
+                    target_id,
+                },
+                PLAYER_ACTION_STOP => Command::Stop { entity_id: actor_id },
+                _ => return PlayerOutcome::Refused(Detail::InvalidRecord),
+            };
+            match self.apply_command_with_overlays(
+                CommandSender::Player(sender),
+                owner,
+                &stock_command,
+                rules,
+                overlay_registry,
+                frame_effects,
+            ) {
+                Ok(()) => {
+                    self.ext_commands.player.commit_executed(owner_key);
+                    PlayerOutcome::Executed
+                }
+                Err(_) => PlayerOutcome::Refused(Detail::StockRefused),
+            }
+        })();
+
+        let (executed, detail) = match outcome {
+            PlayerOutcome::Executed => (true, Detail::None),
+            PlayerOutcome::Duplicate => (false, Detail::Duplicate),
+            PlayerOutcome::Stale => (false, Detail::Stale),
+            PlayerOutcome::Refused(detail) => (false, detail),
+        };
+        crate::sim::ext_native::resolve_local_player_command(
+            source,
+            decoded.sequence,
+            action_id,
+            executed,
+            detail,
+            frame,
+        );
+        match outcome {
+            PlayerOutcome::Executed => {
+                log::info!(
+                    target: "oreo_ext",
+                    "[PLAYER-CMD] executed frame={frame} source={source} seq={} action={action_id} actor={} target={}",
+                    decoded.sequence,
+                    decoded.actor_id,
+                    decoded.target_id
+                );
+                Ok(())
+            }
+            PlayerOutcome::Duplicate => {
+                log::info!(
+                    target: "oreo_ext",
+                    "[PLAYER-CMD] duplicate frame={frame} source={source} seq={} action={action_id}",
+                    decoded.sequence
+                );
+                Ok(())
+            }
+            PlayerOutcome::Stale => {
+                log::info!(
+                    target: "oreo_ext",
+                    "[PLAYER-CMD] stale frame={frame} source={source} seq={} action={action_id}",
+                    decoded.sequence
+                );
+                Ok(())
+            }
+            PlayerOutcome::Refused(detail) => {
+                log::warn!(
+                    target: "oreo_ext",
+                    "[PLAYER-CMD] refused frame={frame} source={source} seq={} action={action_id} actor={} target={} detail={}",
+                    decoded.sequence,
+                    decoded.actor_id,
+                    decoded.target_id,
+                    detail.code()
+                );
+                Err(CommandRefusal::Other)
+            }
+        }
+    }
+
     fn apply_megamission_command(
         &mut self,
         entity_id: u64,

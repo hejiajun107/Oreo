@@ -302,6 +302,11 @@ pub(crate) struct ExtensionCommandState {
     /// snapshot layout digest are unchanged; the key is the House's stable
     /// registration index (`Houses::index_of`), not the wire source byte.
     granted: BTreeMap<i8, u32>,
+    /// C8 / GP-B08 generic player-command state: per-source issuance cursor,
+    /// per-source sliding dedupe window and per-owner executed-command counts.
+    /// Empty for stock and D21-only worlds and serde-default for older saves.
+    #[serde(default)]
+    pub(crate) player: crate::sim::player_commands::PlayerCommandState,
 }
 
 impl ExtensionCommandState {

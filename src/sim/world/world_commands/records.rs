@@ -1944,6 +1944,13 @@ pub fn decode_native_command_record(
         crate::sim::ext_commands::UiCommandRecord::decode(record)?;
         return raw();
     }
+    // VERA 0x38: C8 generic authoritative player command. Keep the raw
+    // synchronized carrier for the engine-owned handler; reject non-canonical
+    // or non-allowlisted bytes before any queue consumes them as work.
+    if record.opcode() == crate::sim::player_commands::VERA_PLAYER_COMMAND_OPCODE {
+        crate::sim::player_commands::PlayerCommandRecord::decode(record)?;
+        return raw();
+    }
 
     // Native opcodes 0x01/0x02 (EventClass::Execute branches 0x004C6CF0 /
     // 0x004C6D4D) drive the Building+660 latch via GoOnline 0x00452260 /

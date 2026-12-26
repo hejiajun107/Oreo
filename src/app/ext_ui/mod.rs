@@ -46,6 +46,7 @@
 
 mod host;
 mod images;
+mod local_assets;
 
 pub use host::{ExtNodeInfo, ExtUiFrameReport, ExtUiHost, ExtUiKey};
 #[cfg(test)]

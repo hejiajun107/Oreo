@@ -883,7 +883,7 @@ fn render_missing_cameo(
 }
 
 /// Place a frame's pixels, `bytes` bytes each, on its SHP's full canvas.
-fn blit_frame_into_full_bounds(
+pub(crate) fn blit_frame_into_full_bounds(
     full: &mut [u8],
     full_w: u32,
     full_h: u32,

@@ -1856,12 +1856,17 @@ fn image_node_draws_ready_local_picture_with_rect_source_rect_tint_and_alpha() {
     let events = poll(&mailbox, TOKEN);
     assert_eq!(
         events,
-        vec![UiClientEvent::image_status(
-            ui_image_name_hash("panel.png"),
-            UI_IMAGE_STATUS_READY
-        )]
+        vec![
+            UiClientEvent::image_status(
+                ui_image_name_hash("panel.png"),
+                UI_IMAGE_STATUS_READY
+            ),
+            // The decoded facts accompany Ready: 10x8, one frame.
+            UiClientEvent::image_info(ui_image_name_hash("panel.png"), 10, 8, 1),
+        ]
     );
     assert_eq!(events[0].kind, UI_EVENT_IMAGE_STATUS);
+    assert_eq!(events[1].kind, crate::util::ext_ui_wire::UI_EVENT_IMAGE_INFO);
     // An unchanged frame redraws the same quad and reports no status again.
     let report = render(&mut host, &mut gui, &font, &mailbox);
     assert_eq!((report.applied, report.instances), (0, 1));

@@ -236,6 +236,9 @@ pub mod trigger_runtime;
 pub mod ext_modules;
 // D21 Gate 1: VERA-private UI gameplay command record, whitelist and state.
 pub(crate) mod ext_commands;
+// C8 / GP-B08: generic authoritative replicated player-command record, table
+// and serialized dedupe/cursor/cap state.
+pub(crate) mod player_commands;
 // M0 prototype: optional C# native extension runtime host (spec draft).
 pub mod ext_native;
 

@@ -75,6 +75,16 @@ pub(crate) struct SheetPart {
     pub(crate) entry: SidebarChromeEntry,
 }
 
+/// An already decoded still picture's pixels (straight RGBA, row-major,
+/// `width * height * 4` bytes), for [`UiPictures::ask_decoded`]: game-format
+/// local assets (PCX, SHP) decoded elsewhere share this atlas, its shelves,
+/// texture upload and eviction with the PNG/WebP pictures.
+pub(crate) struct DecodedPicture {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+}
+
 /// Why a picture name that was asked for has nothing to draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PictureOutcome {
@@ -321,6 +331,98 @@ impl UiPictures {
                 .next()
                 .map(|asset| asset.bytes)
         });
+        self.upload(gpu, batch, writes);
+    }
+
+    /// Place already decoded still pictures on the shared sheets and upload
+    /// them: `items` yields `(name, Ok(pixels))` or
+    /// `(name, Err(outcome))` for a local asset found but not drawable
+    /// (`Missing` is recorded as `Missing`, anything else as `Failed`). Names
+    /// already known are skipped, like [`Self::ask`]. Each decoded picture is
+    /// one frame with no timeline; its pixels are uploaded exactly as given.
+    pub(crate) fn ask_decoded(
+        &mut self,
+        gpu: &GpuContext,
+        batch: &BatchRenderer,
+        items: impl IntoIterator<Item = (String, Result<DecodedPicture, PictureOutcome>)>,
+    ) {
+        let limits = Limits::of_device(gpu.device().limits().max_texture_dimension_2d);
+        let mut writes = Vec::new();
+        for (name, decoded) in items {
+            let key = name.to_ascii_lowercase();
+            if name.is_empty() || self.index.contains_key(&key) {
+                continue;
+            }
+            let part = match decoded {
+                Ok(picture) => match self.place_decoded(picture, limits, &mut writes) {
+                    Some(found) => {
+                        let [width, height] = found
+                            .frames
+                            .first()
+                            .map_or([0, 0], |part| {
+                                [part.entry.pixel_size[0] as u32, part.entry.pixel_size[1] as u32]
+                            });
+                        log::info!("Art={name}: local asset drawn at {width}x{height}");
+                        Some(found)
+                    }
+                    None => {
+                        log::warn!(
+                            "Art={name}: decoded local asset cannot be drawn (too large or no atlas room)"
+                        );
+                        self.failures.insert(key.clone(), PictureOutcome::Failed);
+                        None
+                    }
+                },
+                Err(outcome) => {
+                    self.failures.insert(key.clone(), outcome);
+                    None
+                }
+            };
+            self.index.insert(key, self.known.len());
+            self.known.push((name, part));
+        }
+        self.upload(gpu, batch, writes);
+    }
+
+    /// One decoded still picture placed on a sheet within `limits`, its
+    /// pixels added to `writes`; `None` when its size or byte count is
+    /// illegal or the sheets' memory is full.
+    fn place_decoded(
+        &mut self,
+        picture: DecodedPicture,
+        limits: Limits,
+        writes: &mut Vec<Write>,
+    ) -> Option<Found> {
+        let [width, height] = [picture.width, picture.height];
+        if width == 0 || height == 0 || width.max(height) > limits.picture_side {
+            return None;
+        }
+        let expected = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?
+            .checked_mul(4)?;
+        if picture.rgba.len() != expected {
+            return None;
+        }
+        let own = [width, height];
+        let (sheet, origin) = self.place(own, limits)?;
+        let part = self.part(sheet, origin, own);
+        writes.push(Write {
+            sheet,
+            origin,
+            size: own,
+            rgba: picture.rgba,
+        });
+        Some(Found {
+            frames: vec![part],
+            timeline: Timeline::default(),
+            looks: [None; 3],
+        })
+    }
+
+    /// Create the sheets' GPU textures on first use and write every placed
+    /// picture's pixels into them.
+    fn upload(&mut self, gpu: &GpuContext, batch: &BatchRenderer, writes: Vec<Write>) {
         if writes.is_empty() {
             return;
         }

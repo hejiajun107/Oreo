@@ -118,6 +118,9 @@ pub(crate) fn reset_scenario_exit_runtime(
     // The managed extension overlay is per-match too: drop its nodes and
     // pending VUI1 work so nothing survives into the shell or the next world.
     crate::app::ext_ui::teardown(match_state);
+    // Generic local-selection snapshot is per-match too: clear it, bump its
+    // epoch and refuse any accepted-but-unapplied extension mutation.
+    crate::app::local_selection::teardown();
     crate::app::lan_service::return_transport(frontend, match_state);
     audio.restore_sound_master();
     // NPATCH (NPExt bug-fix changelog item 79, issue #2931): a mid-shake

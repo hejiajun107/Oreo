@@ -88,9 +88,9 @@ pub(crate) use hotkey_dispatch::{
     place_ready_building_for_tab, run_window_command,
 };
 pub(crate) use selection::{
-    CommittedSelection, KeyModifiers, is_alt_held, is_ctrl_held, is_shift_held,
-    queue_selection_snapshot_command, reconcile_selection_order_after_sim, selected_in_order,
-    selected_stable_ids_in_order, selection_order_for_world,
+    CommittedSelection, KeyModifiers, apply_local_selection_mutation, is_alt_held, is_ctrl_held,
+    is_shift_held, queue_selection_snapshot_command, reconcile_selection_order_after_sim,
+    selected_in_order, selected_stable_ids_in_order, selection_order_for_world,
 };
 use selection::{apply_selection_action_line_policy, apply_selection_mutation};
 #[cfg(all(test, tests_app_input_d_z))]

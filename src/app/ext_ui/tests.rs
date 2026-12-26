@@ -2,18 +2,22 @@
 //! types (CPU only: no GPU, window or audio).
 
 use super::{
-    ExtUiHost, ExtUiKey, enter_preempts_chat, route_pointer_button, route_pointer_moved,
+    ExtUiHost, ExtUiKey, UiImageStatus, enter_preempts_chat, route_pointer_button,
+    route_pointer_moved,
 };
 use crate::render::bit_font::BitFont;
 use crate::render::bit_font::tests::make_test_font;
 use crate::render::hud_paint::{HudPaint, HudSpace, Material, NodeDraw};
+use crate::render::sidebar_chrome::SidebarChromeEntry;
+use crate::render::ui_pictures::{SheetPart, UiPictures};
 use crate::util::ext_ui_mailbox::{
     EXT_UI_MAX_PENDING_FRAMES, ExtUiMailbox, UI_STATUS_DISABLED, UI_STATUS_INVALID_ARGUMENT,
     UI_STATUS_LIMIT, UI_STATUS_OK, UI_STATUS_REFUSED, UI_STATUS_VERSION_MISMATCH,
 };
 use crate::util::ext_ui_wire::{
-    UI_FRAME_HEADER_SIZE, UiClientEvent, UiNodeKind, UiProp, decode_events_frame,
-    ui_node_reference,
+    UI_EVENT_IMAGE_STATUS, UI_FRAME_HEADER_SIZE, UI_IMAGE_STATUS_FAILED, UI_IMAGE_STATUS_INVALID,
+    UI_IMAGE_STATUS_MISSING, UI_IMAGE_STATUS_READY, UiClientEvent, UiNodeKind, UiProp,
+    decode_events_frame, ui_image_name_hash, ui_node_reference,
 };
 use vera20k_gui::{
     Gui, Layer, NodeId, NodeKind, Origin, PaintOp, Prop, Rect, Rgba, Value,
@@ -1761,4 +1765,362 @@ fn chat_editing_cancels_captured_overlay_press_and_focus_without_stale_click() {
             UiClientEvent::focus_changed(None),
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// C4: generic local pictures on managed `Image` nodes
+// ---------------------------------------------------------------------------
+
+fn picture_part(sheet: u16) -> SheetPart {
+    SheetPart {
+        sheet,
+        entry: SidebarChromeEntry {
+            uv_origin: [0.25, 0.5],
+            uv_size: [10.0 / 64.0, 8.0 / 64.0],
+            pixel_size: [10.0, 8.0],
+        },
+    }
+}
+
+/// A test atlas that already holds `names` at `part`, as if the GPU loader
+/// had decoded them: `UiPictures::with_known` is the shared test seam.
+fn known_pictures(names: &[&str], part: SheetPart) -> UiPictures {
+    let known: Vec<(&str, SheetPart, [Option<SheetPart>; 3])> =
+        names.iter().map(|name| (*name, part, [None; 3])).collect();
+    UiPictures::with_known(&known)
+}
+
+fn image_init(x: i64, y: i64, w: i64, h: i64) -> Vec<(UiProp, i64)> {
+    geometry(x, y, w, h)
+}
+
+fn assert_close<const N: usize>(actual: [f32; N], expected: [f32; N], what: &str) {
+    for axis in 0..N {
+        assert!(
+            (actual[axis] - expected[axis]).abs() < 1e-6,
+            "{what}: axis {axis} was {} not {}",
+            actual[axis],
+            expected[axis]
+        );
+    }
+}
+
+/// The smallest C4 vertical slice: a managed `Image` node naming a local
+/// picture already in the interface picture atlas becomes a real `Gui`
+/// `Image` node with `Art`, and `HudPaint` emits one stretched textured quad
+/// on `Material::Sheet` with the node's rect as destination, its source
+/// sub-rect as UVs, and its packed tint as colour and opacity. The status
+/// event is delivered once per epoch.
+#[test]
+fn image_node_draws_ready_local_picture_with_rect_source_rect_tint_and_alpha() {
+    let font = test_font();
+    let (mailbox, mut host, mut gui) = setup();
+    let part = picture_part(2);
+    host.install_test_pictures(known_pictures(&["panel.png"], part));
+
+    // Create the node and name its picture; the atlas already holds it.
+    let frame = SubmitBuilder::new()
+        .create(1, 0, UiNodeKind::Image, &image_init(20, 30, 40, 24))
+        .set_text(1, UiProp::Art, "Panel.PNG")
+        .build();
+    assert_eq!(mailbox.ui_submit(TOKEN, &frame), UI_STATUS_OK);
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!(report.applied, 1);
+    assert_eq!(report.nodes, 1);
+    assert_eq!(report.runs, 1);
+    assert_eq!(report.instances, 1);
+    assert_eq!(
+        host.hud().runs(),
+        [(Material::Sheet(2), 0..1)],
+        "the picture samples the shared interface picture sheet"
+    );
+    let drawn = host.hud().instances()[0];
+    assert_eq!(drawn.position, [20.0, 30.0]);
+    assert_eq!(drawn.size, [40.0, 24.0], "stretched to the node's rect");
+    assert_eq!(drawn.uv_origin, [0.25, 0.5]);
+    assert_close(drawn.uv_size, [10.0 / 64.0, 8.0 / 64.0], "uv size");
+    assert_eq!(drawn.tint, [1.0, 1.0, 1.0]);
+    assert_eq!(drawn.alpha, 1.0);
+    assert_eq!(drawn.depth, 0.0);
+
+    // The real Gui node carries the Image kind and the Art name.
+    let info = host.node_info(1).expect("node info");
+    assert_eq!(info.kind, UiNodeKind::Image);
+    match gui.get(info.node, Prop::Art) {
+        Ok(Some(Value::Text(art))) => assert_eq!(art, "Panel.PNG"),
+        other => panic!("Art text on the Gui node: {other:?}"),
+    }
+    // Lookup is case-insensitive; status becomes Ready and is reported once.
+    assert_eq!(host.image_status("panel.png"), Some(UiImageStatus::Ready));
+    assert_eq!(host.image_status("PANEL.PNG"), Some(UiImageStatus::Ready));
+    let events = poll(&mailbox, TOKEN);
+    assert_eq!(
+        events,
+        vec![UiClientEvent::image_status(
+            ui_image_name_hash("panel.png"),
+            UI_IMAGE_STATUS_READY
+        )]
+    );
+    assert_eq!(events[0].kind, UI_EVENT_IMAGE_STATUS);
+    // An unchanged frame redraws the same quad and reports no status again.
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!((report.applied, report.instances), (0, 1));
+    assert!(poll(&mailbox, TOKEN).is_empty());
+
+    // Source sub-rect (2,1,5,4) of the 10x8 picture and a tinted, partly
+    // transparent 0xFF804020: UVs move into the sheet, size is still the
+    // node rect, tint channels and alpha multiply the picture.
+    let frame = SubmitBuilder::new()
+        .set(1, UiProp::SourceX, 2)
+        .set(1, UiProp::SourceY, 1)
+        .set(1, UiProp::SourceWidth, 5)
+        .set(1, UiProp::SourceHeight, 4)
+        .set(1, UiProp::Tint, 0xFF80_4020)
+        .build();
+    assert_eq!(mailbox.ui_submit(TOKEN, &frame), UI_STATUS_OK);
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!((report.applied, report.instances), (1, 1));
+    let drawn = host.hud().instances()[0];
+    let per_pixel = [part.entry.uv_size[0] / 10.0, part.entry.uv_size[1] / 8.0];
+    assert_close(
+        drawn.uv_origin,
+        [
+            part.entry.uv_origin[0] + 2.0 * per_pixel[0],
+            part.entry.uv_origin[1] + 1.0 * per_pixel[1],
+        ],
+        "source uv origin",
+    );
+    assert_close(
+        drawn.uv_size,
+        [5.0 * per_pixel[0], 4.0 * per_pixel[1]],
+        "source uv size",
+    );
+    assert_eq!(drawn.size, [40.0, 24.0]);
+    assert_close(
+        drawn.tint,
+        [1.0, 128.0 / 255.0, 64.0 / 255.0],
+        "tint rgb",
+    );
+    assert!((drawn.alpha - 32.0 / 255.0).abs() < 1e-6, "alpha {}", drawn.alpha);
+    assert!(poll(&mailbox, TOKEN).is_empty(), "status unchanged");
+
+    // A source rect reaching past the picture is clipped to its bounds.
+    let frame = SubmitBuilder::new()
+        .set(1, UiProp::SourceX, 8)
+        .set(1, UiProp::SourceY, 6)
+        .set(1, UiProp::SourceWidth, 100)
+        .set(1, UiProp::SourceHeight, 100)
+        .set(1, UiProp::Tint, 0xFFFF_FFFF)
+        .build();
+    assert_eq!(mailbox.ui_submit(TOKEN, &frame), UI_STATUS_OK);
+    let _ = render(&mut host, &mut gui, &font, &mailbox);
+    let drawn = host.hud().instances()[0];
+    assert_close(
+        drawn.uv_origin,
+        [
+            part.entry.uv_origin[0] + 8.0 * per_pixel[0],
+            part.entry.uv_origin[1] + 6.0 * per_pixel[1],
+        ],
+        "clipped uv origin",
+    );
+    assert_close(drawn.uv_size, [2.0 * per_pixel[0], 2.0 * per_pixel[1]], "clipped uv size");
+
+    // A fully transparent tint draws no quad but keeps the picture cached.
+    let frame = SubmitBuilder::new().set(1, UiProp::Tint, 0xFFFF_FF00).build();
+    assert_eq!(mailbox.ui_submit(TOKEN, &frame), UI_STATUS_OK);
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!((report.nodes, report.instances, report.runs), (1, 0, 0));
+    assert_eq!(host.image_status("panel.png"), Some(UiImageStatus::Ready));
+
+    // Clearing Art empties the Gui Art text: the node paints nothing at all.
+    let frame = SubmitBuilder::new().set_text(1, UiProp::Art, "").build();
+    assert_eq!(mailbox.ui_submit(TOKEN, &frame), UI_STATUS_OK);
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!((report.applied, report.nodes, report.instances, report.runs), (1, 1, 0, 0));
+    match gui.get(info.node, Prop::Art) {
+        Ok(Some(Value::Text(art))) => assert!(art.is_empty()),
+        other => panic!("cleared Art text on the Gui node: {other:?}"),
+    }
+    // Naming it again (with the tint restored to white) draws the cached
+    // picture with no new status event.
+    let frame = SubmitBuilder::new()
+        .set_text(1, UiProp::Art, "panel.png")
+        .set(1, UiProp::Tint, 0xFFFF_FFFF)
+        .build();
+    assert_eq!(mailbox.ui_submit(TOKEN, &frame), UI_STATUS_OK);
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!((report.applied, report.instances), (1, 1));
+    assert!(poll(&mailbox, TOKEN).is_empty());
+    assert_eq!(host.hud().runs(), [(Material::Sheet(2), 0..1)]);
+}
+
+/// Names that cannot be drawn fail soft: a malformed local name is Invalid,
+/// a valid name with no local file is Missing, a found-but-unusable one is
+/// Failed, and a name still awaiting the loader is Pending. All draw nothing
+/// (no quad, no run) and report their terminal status once; the overlay stays
+/// usable and a Reset unloads the epoch's cache.
+#[test]
+fn invalid_missing_failed_and_pending_pictures_draw_nothing_and_report_status() {
+    let font = test_font();
+    let (mailbox, mut host, mut gui) = setup();
+
+    // 1. Invalid name (path traversal): the frame applies, no GPU work is
+    // queued, nothing draws, status Invalid is reported.
+    let frame = SubmitBuilder::new()
+        .create(1, 0, UiNodeKind::Image, &image_init(10, 10, 32, 32))
+        .set_text(1, UiProp::Art, "../escape.png")
+        .build();
+    assert_eq!(mailbox.ui_submit(TOKEN, &frame), UI_STATUS_OK);
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!((report.applied, report.nodes, report.instances, report.runs), (1, 1, 0, 0));
+    assert_eq!(host.image_status("../escape.png"), Some(UiImageStatus::Invalid));
+    assert_eq!(
+        poll(&mailbox, TOKEN),
+        vec![UiClientEvent::image_status(
+            ui_image_name_hash("../escape.png"),
+            UI_IMAGE_STATUS_INVALID
+        )]
+    );
+    // An `Image` with no Art yet is valid and simply draws nothing.
+    let frame = SubmitBuilder::new()
+        .create(2, 0, UiNodeKind::Image, &image_init(50, 10, 16, 16))
+        .build();
+    assert_eq!(mailbox.ui_submit(TOKEN, &frame), UI_STATUS_OK);
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!((report.applied, report.nodes, report.instances), (1, 2, 0));
+    assert!(poll(&mailbox, TOKEN).is_empty());
+
+    // 2. Valid names with no atlas entry yet stay Pending without a loader;
+    // the GPU-free no-op loader never claims they are Ready.
+    let frame = SubmitBuilder::new()
+        .set_text(1, UiProp::Art, "missing.png")
+        .set_text(2, UiProp::Art, "broken.png")
+        .build();
+    assert_eq!(mailbox.ui_submit(TOKEN, &frame), UI_STATUS_OK);
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!((report.applied, report.nodes, report.instances, report.runs), (1, 2, 0, 0));
+    assert_eq!(host.image_status("missing.png"), Some(UiImageStatus::Pending));
+    assert_eq!(host.image_status("broken.png"), Some(UiImageStatus::Pending));
+    assert!(poll(&mailbox, TOKEN).is_empty(), "pending is an internal state");
+    // Still pending on the next frame; nothing is drawn.
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!((report.applied, report.instances), (0, 0));
+    assert_eq!(host.image_status("missing.png"), Some(UiImageStatus::Pending));
+
+    // 3. The loader runs and the shared lookup recorded Missing / Failed:
+    // statuses become terminal, nothing draws, both are reported in order.
+    host.install_test_pictures(UiPictures::with_failures_for_test(
+        &["missing.png"],
+        &["broken.png"],
+    ));
+    let report = host.render_frame_at_loaded(
+        &mut gui,
+        Some(&font),
+        &mailbox,
+        240,
+        120,
+        [0.0; 2],
+        true,
+        |_images, _names| true,
+    );
+    assert_eq!((report.applied, report.nodes, report.instances, report.runs), (0, 2, 0, 0));
+    assert_eq!(host.image_status("missing.png"), Some(UiImageStatus::Missing));
+    assert_eq!(host.image_status("broken.png"), Some(UiImageStatus::Failed));
+    assert_eq!(
+        poll(&mailbox, TOKEN),
+        vec![
+            UiClientEvent::image_status(ui_image_name_hash("missing.png"), UI_IMAGE_STATUS_MISSING),
+            UiClientEvent::image_status(ui_image_name_hash("broken.png"), UI_IMAGE_STATUS_FAILED),
+        ]
+    );
+    // Unchanged frame: still nothing draws, no repeated status events.
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!((report.applied, report.instances), (0, 0));
+    assert!(poll(&mailbox, TOKEN).is_empty());
+
+    // 4. The overlay is still healthy: fixing the art to a ready picture draws
+    // it, and a reset unloads the epoch's names, statuses and pending work.
+    let good = picture_part(0);
+    host.install_test_pictures(known_pictures(&["fixed.png"], good));
+    let frame = SubmitBuilder::new().set_text(1, UiProp::Art, "fixed.png").build();
+    assert_eq!(mailbox.ui_submit(TOKEN, &frame), UI_STATUS_OK);
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert_eq!((report.applied, report.instances), (1, 1));
+    assert_eq!(host.image_status("fixed.png"), Some(UiImageStatus::Ready));
+    assert!(host.image_status("missing.png").is_some(), "cached until reset");
+    let report = host.render_frame_at_loaded(
+        &mut gui,
+        Some(&font),
+        &mailbox,
+        240,
+        120,
+        [0.0; 2],
+        true,
+        |_images, _names| true,
+    );
+    assert!(report.instances >= 1);
+
+    assert_eq!(mailbox.ui_reset(TOKEN), UI_STATUS_OK);
+    let report = render(&mut host, &mut gui, &font, &mailbox);
+    assert!(report.cleared);
+    assert_eq!((report.nodes, report.instances, report.runs), (0, 0, 0));
+    assert_eq!(host.image_status("fixed.png"), None);
+    assert_eq!(host.image_status("missing.png"), None);
+    assert_eq!(host.image_status("broken.png"), None);
+    assert!(host.hud().instances().is_empty());
+    assert!(poll(&mailbox, TOKEN).is_empty());
+}
+
+/// Image-only properties are confined to `Image` nodes: setting `Art`,
+/// `Source*` or `Tint` on a Panel/Text/Button or in its Create init rejects
+/// the whole frame before any Gui change and quarantines the overlay, as
+/// every other invalid Submit does.
+#[test]
+fn image_properties_on_non_image_nodes_reject_the_frame_without_partial_draw() {
+    for (what, frame) in [
+        (
+            "Art on a Panel",
+            SubmitBuilder::new()
+                .create(1, 0, UiNodeKind::Panel, &geometry(0, 0, 40, 40))
+                .set_text(1, UiProp::Art, "panel.png")
+                .build(),
+        ),
+        (
+            "SourceX on a Button",
+            SubmitBuilder::new()
+                .create(1, 0, UiNodeKind::Button, &button_init(0, 0, 40, 20, true))
+                .set(1, UiProp::SourceX, 2)
+                .build(),
+        ),
+        (
+            "Tint on a Text",
+            SubmitBuilder::new()
+                .create(1, 0, UiNodeKind::Text, &geometry(0, 0, 40, 20))
+                .set(1, UiProp::Tint, 0xFFFF_FFFF)
+                .build(),
+        ),
+        (
+            "SourceWidth in a Panel's Create init",
+            SubmitBuilder::new()
+                .create(
+                    1,
+                    0,
+                    UiNodeKind::Panel,
+                    &[(UiProp::SourceWidth, 4)],
+                )
+                .build(),
+        ),
+    ] {
+        let font = test_font();
+        let (mailbox, mut host, mut gui) = setup();
+        assert_eq!(mailbox.ui_submit(TOKEN, &frame), UI_STATUS_OK, "{what}");
+        let report = render(&mut host, &mut gui, &font, &mailbox);
+        assert_eq!(report.applied, 0, "{what}: frame rejected");
+        assert_eq!(report.nodes, 0, "{what}: no partial tree");
+        assert_eq!(report.instances, 0, "{what}: no partial draw");
+        assert_eq!(host.node_count(), 0, "{what}: sidecar empty");
+        assert!(gui.roots(Layer::Extensions).is_empty(), "{what}: Gui empty");
+        assert!(mailbox.is_quarantined(), "{what}: overlay quarantined");
+        assert_ne!(report.generation, 1, "{what}: generation bumped");
+    }
 }

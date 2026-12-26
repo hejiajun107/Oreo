@@ -43,6 +43,32 @@ pub const UI_FRAME_KIND_PAINT: u16 = 3;
 pub const UI_EVENT_CLICK: i32 = 0;
 pub const UI_EVENT_HOVER: i32 = 1;
 pub const UI_EVENT_FOCUS_CHANGED: i32 = 16;
+/// Bridge extension: resolution status of a generic local picture named by
+/// an `Image` node's `Art`. `reference` carries the name's
+/// [`ui_image_name_hash`]; `value` is one of the `UI_IMAGE_STATUS_*` codes.
+/// Emitted once per host generation when a name becomes resolved (or its
+/// status changes), never per frame.
+pub const UI_EVENT_IMAGE_STATUS: i32 = 17;
+
+/// `UiImageStatus` codes shared with the SDK (`UiImageStatus` enum).
+pub const UI_IMAGE_STATUS_INVALID: i32 = 0;
+pub const UI_IMAGE_STATUS_PENDING: i32 = 1;
+pub const UI_IMAGE_STATUS_MISSING: i32 = 2;
+pub const UI_IMAGE_STATUS_FAILED: i32 = 3;
+pub const UI_IMAGE_STATUS_LIMIT: i32 = 4;
+pub const UI_IMAGE_STATUS_READY: i32 = 5;
+
+/// Stable 64-bit handle for a picture name: ASCII-lower-cased bytes hashed
+/// with FNV-1a 64-bit. The overlay host's `ImageStatus` event references
+/// pictures by it and the SDK's `UiImage` computes the same value.
+pub fn ui_image_name_hash(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.bytes().map(|byte| byte.to_ascii_lowercase()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 /// Node handle kind stored in bits 48..52 of an event `reference`
 /// (`UiNodeRefs.KindNode` / wasm-ext `REF_KIND_NODE`).
@@ -99,10 +125,14 @@ impl UiNodeKind {
         self as u16
     }
 
-    /// Kinds Phase B1 materializes; every other valid VUI1 kind is rejected
+    /// Kinds the managed overlay host materializes (Phase B1 controls plus
+    /// the C4 `Image` picture node); every other valid VUI1 kind is rejected
     /// as `Unsupported` when the frame is applied, never half-drawn.
     pub const fn is_b1_supported(self) -> bool {
-        matches!(self, Self::Panel | Self::Dialog | Self::Text | Self::Button)
+        matches!(
+            self,
+            Self::Panel | Self::Dialog | Self::Text | Self::Button | Self::Image
+        )
     }
 
     /// Container kinds (the only kinds a child may be parented to).
@@ -144,6 +174,28 @@ pub enum UiProp {
     Focusable = 9,
     Name = 10,
     Label = 11,
+
+    /// Text: generic local picture name shown by an `Image` node (a PNG,
+    /// APNG or WebP file found through the same local asset lookup the
+    /// client modules' `Art=` uses: `render::ui_pictures`). Empty draws
+    /// nothing. Additive to VUI1 v1; hosts without it reject the frame
+    /// closed instead of drawing half a tree.
+    Art = 12,
+
+    /// Numeric: source rectangle inside the picture, in image pixels:
+    /// left, top, width and height. All zero (the default) is the whole
+    /// picture; otherwise width and height must be positive and the
+    /// rectangle is clipped to the picture. The picture is stretched to
+    /// fill the node's `X`/`Y`/`Width`/`Height` destination rectangle.
+    SourceX = 13,
+    SourceY = 14,
+    SourceWidth = 15,
+    SourceHeight = 16,
+
+    /// Numeric: packed RGBA multiplier `0xRRGGBBAA` for the picture
+    /// (`0xFFFF_FFFF` white opaque is the default). The alpha byte is the
+    /// picture's opacity; both channels multiply the decoded RGBA texels.
+    Tint = 17,
 }
 
 impl UiProp {
@@ -160,6 +212,12 @@ impl UiProp {
             9 => Self::Focusable,
             10 => Self::Name,
             11 => Self::Label,
+            12 => Self::Art,
+            13 => Self::SourceX,
+            14 => Self::SourceY,
+            15 => Self::SourceWidth,
+            16 => Self::SourceHeight,
+            17 => Self::Tint,
             _ => return None,
         })
     }
@@ -181,12 +239,31 @@ impl UiProp {
                 | Self::Clickable
                 | Self::Hoverable
                 | Self::Focusable
+                | Self::SourceX
+                | Self::SourceY
+                | Self::SourceWidth
+                | Self::SourceHeight
+                | Self::Tint
         )
     }
 
     /// Text properties travel only in `SetText`.
     pub const fn is_text(self) -> bool {
-        matches!(self, Self::Name | Self::Label)
+        matches!(self, Self::Name | Self::Label | Self::Art)
+    }
+
+    /// Source-rectangle properties are non-negative `i32` picture pixels.
+    pub const fn is_source(self) -> bool {
+        matches!(
+            self,
+            Self::SourceX | Self::SourceY | Self::SourceWidth | Self::SourceHeight
+        )
+    }
+
+    /// The packed `0xRRGGBBAA` picture multiplier travels as an unsigned
+    /// 32-bit value in the signed 64-bit numeric slot.
+    pub const fn is_tint(self) -> bool {
+        matches!(self, Self::Tint)
     }
 
     /// Integer-valued geometry property range is `i32`; bools are 0 or 1.
@@ -283,6 +360,18 @@ impl UiClientEvent {
                 id: -1,
                 value: 0,
             },
+        }
+    }
+
+    /// Bridge extension: resolved status of the local picture named
+    /// [`ui_image_name_hash`]`(name)`.
+    pub const fn image_status(name_hash: u64, status: i32) -> Self {
+        Self {
+            kind: UI_EVENT_IMAGE_STATUS,
+            source: 0,
+            reference: name_hash as i64,
+            id: -1,
+            value: status,
         }
     }
 }
@@ -382,6 +471,12 @@ fn prop_name(prop: UiProp) -> &'static str {
         UiProp::Focusable => "Focusable",
         UiProp::Name => "Name",
         UiProp::Label => "Label",
+        UiProp::Art => "Art",
+        UiProp::SourceX => "SourceX",
+        UiProp::SourceY => "SourceY",
+        UiProp::SourceWidth => "SourceWidth",
+        UiProp::SourceHeight => "SourceHeight",
+        UiProp::Tint => "Tint",
     }
 }
 
@@ -490,6 +585,10 @@ fn numeric_prop(raw: u16) -> Result<UiProp, UiWireError> {
 fn validate_numeric_value(prop: UiProp, value: i64) -> Result<(), UiWireError> {
     let ok = if prop.is_bool() {
         value == 0 || value == 1
+    } else if prop.is_source() {
+        (0..=i64::from(i32::MAX)).contains(&value)
+    } else if prop.is_tint() {
+        (0..=i64::from(u32::MAX)).contains(&value)
     } else {
         i32::try_from(value).is_ok()
     };
@@ -869,8 +968,8 @@ mod tests {
             Err(UiWireError::InvalidSerial(0x8000_0000))
         );
         assert_eq!(
-            decode_submit_frame(&set_frame(1, 12, 0)),
-            Err(UiWireError::UnknownProperty(12))
+            decode_submit_frame(&set_frame(1, 18, 0)),
+            Err(UiWireError::UnknownProperty(18))
         );
         assert_eq!(
             decode_submit_frame(&set_frame(1, UiProp::Label as u16, 0)),
@@ -970,7 +1069,7 @@ mod tests {
         );
         assert_eq!(
             decode_submit_frame(&set_text_frame(1, 12, b"x")),
-            Err(UiWireError::UnknownProperty(12))
+            Err(UiWireError::UnknownProperty(18))
         );
         assert_eq!(
             decode_submit_frame(&set_text_frame(1, UiProp::Label as u16, &[0xFF, 0xFE])),
@@ -1116,6 +1215,87 @@ mod tests {
         ];
         for error in samples {
             assert!(!error.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn additive_image_properties_decode_with_ranges_and_type_rules() {
+        // Art=12 is a text property carried only in SetText.
+        let art = set_text_frame(5, UiProp::Art as u16, b"hud/panel.png").unwrap();
+        assert_eq!(
+            decode_submit_frame(&art).unwrap().ops,
+            vec![UiSubmitOp::SetText {
+                serial: 5,
+                prop: UiProp::Art,
+                text: "hud/panel.png".into()
+            }]
+        );
+        assert_eq!(
+            decode_submit_frame(&set_frame(5, UiProp::Art as u16, 1)),
+            Err(UiWireError::PropertyTypeMismatch(UiProp::Art))
+        );
+        // Image is a valid VUI1 kind and the host accepts it; its numeric
+        // source-rectangle and tint properties decode in Create init or Set.
+        let mut init = Vec::new();
+        for (prop, value) in [
+            (UiProp::SourceX, 4i64),
+            (UiProp::SourceY, 2),
+            (UiProp::SourceWidth, 16),
+            (UiProp::SourceHeight, 12),
+            (UiProp::Tint, 0x80FF_4020),
+        ] {
+            init.extend_from_slice(&prop.wire().to_le_bytes());
+            init.extend_from_slice(&value.to_le_bytes());
+        }
+        let frame = decode_submit_frame(&create_frame(1, UiNodeKind::Image.wire(), 5, &init)).unwrap();
+        let UiSubmitOp::Create { kind, init, .. } = &frame.ops[0] else {
+            panic!("one create");
+        };
+        assert_eq!(*kind, UiNodeKind::Image);
+        assert!(kind.is_b1_supported());
+        assert_eq!(init[0], (UiProp::SourceX, 4));
+        assert_eq!(init[4], (UiProp::Tint, 0x80FF_4020));
+        // Ranges: sources are non-negative i32 picture pixels; tint fills u32.
+        assert_eq!(
+            decode_submit_frame(&set_frame(5, UiProp::SourceX as u16, -1)),
+            Err(UiWireError::ValueOutOfRange { prop: UiProp::SourceX, value: -1 })
+        );
+        assert_eq!(
+            decode_submit_frame(&set_frame(5, UiProp::SourceWidth as u16, 0x8000_0000)),
+            Err(UiWireError::ValueOutOfRange {
+                prop: UiProp::SourceWidth,
+                value: 0x8000_0000
+            })
+        );
+        assert_eq!(
+            decode_submit_frame(&set_frame(5, UiProp::Tint as u16, 0x1_0000_0000)),
+            Err(UiWireError::ValueOutOfRange { prop: UiProp::Tint, value: 0x1_0000_0000 })
+        );
+        for (prop, value) in [(UiProp::SourceX, 0i64), (UiProp::SourceHeight, 7), (UiProp::Tint, 0)] {
+            let bytes = set_frame(5, prop as u16, value);
+            assert_eq!(
+                decode_submit_frame(&bytes).unwrap().ops,
+                vec![UiSubmitOp::Set { serial: 5, prop, value }]
+            );
+        }
+        // Numeric-only ops reject Art as a type mismatch; text ops reject the
+        // new numeric properties.
+        assert_eq!(
+            decode_submit_frame(&set_text_frame(5, UiProp::SourceX as u16, b"x")),
+            Err(UiWireError::PropertyTypeMismatch(UiProp::SourceX))
+        );
+        assert_eq!(
+            decode_submit_frame(&set_text_frame(5, UiProp::Tint as u16, b"x")),
+            Err(UiWireError::PropertyTypeMismatch(UiProp::Tint))
+        );
+        // Art obeys the shared strict UTF-8 and string-length bounds.
+        assert_eq!(
+            decode_submit_frame(&set_text_frame(5, UiProp::Art as u16, &[0xFF])),
+            Err(UiWireError::InvalidUtf8)
+        );
+        assert!(UiProp::Art.is_text() && !UiProp::Art.is_numeric());
+        for prop in [UiProp::SourceX, UiProp::SourceY, UiProp::SourceWidth, UiProp::SourceHeight, UiProp::Tint] {
+            assert!(prop.is_numeric() && !prop.is_text(), "{prop:?}");
         }
     }
 }

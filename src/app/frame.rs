@@ -1538,6 +1538,10 @@ impl App {
         // It is active only on the local in-match battlefield page and clears
         // itself on pause/menu/load/replay/observer/leave.
         crate::app::ext_ui::render_frame(state);
+        // Generic local-selection service (C2/C3): publish the ordered local
+        // selection snapshot and apply queued authorized extension mutations
+        // through the stock selection path at this main-thread boundary.
+        crate::app::local_selection::sync(state);
         // Native polls timed pause before Logic, then Manage55DDA5 afterwards.
         // Retain that admission: Action110 can enter a new hold during Logic.
         // Exact-step diagnostics already advanced their admitted frame above.

@@ -364,6 +364,9 @@ impl App {
         if let Some(modules) = state.match_state.ui_modules.as_mut() {
             modules.forget_art();
         }
+        // The managed overlay's local picture sheets lived on the old device;
+        // re-resolve every ready picture name on the replacement device.
+        state.match_state.ext_ui.forget_pictures();
     }
 
     /// Install the match's art, its sprite atlas drawn: only the GPU

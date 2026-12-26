@@ -9,6 +9,11 @@
 //!   (`Clickable`/`Hoverable`/`Focusable` are not `Gui` props), routes
 //!   pointer/focus/keyboard input, and builds the overlay's `HudPaint`
 //!   instances through `HudPaint::build_from` (the real solid/glyph path).
+//!   C4 adds generic local pictures: an `Image` node names a PNG/APNG/WebP
+//!   file through `UiProp::Art`; `host::ExtUiImages` resolves it from local
+//!   assets only through the shared `render::ui_pictures::UiPictures` atlas
+//!   and `HudPaint` emits a textured `Material::Sheet` quad for the node's
+//!   rect, source sub-rect, tint and alpha.
 //! - The bounded mailbox and strict VUI1 decoder live in the GPU-free core
 //!   crate (`crate::util::ext_ui_mailbox`, `crate::util::ext_ui_wire`) so
 //!   `sim::ext_native` Host API callbacks never touch `Gui`/render state.
@@ -24,8 +29,9 @@
 //!   `BitFont`.
 //! - The draw pass uploads `ExtUiHost::hud().instances()` to the pooled GPU
 //!   buffer `"ext_ui"` (`presentation::render`) and draws its `Solid`/`Glyphs`
-//!   runs with `draw_passthrough_range_bound` over the module overlay and
-//!   under tooltips/dialogs (`presentation::render::draw_passes`).
+//!   and picture `Sheet` runs with `draw_passthrough_range_bound` over the
+//!   module overlay and under tooltips/dialogs
+//!   (`presentation::render::draw_passes`).
 //! - `match_runtime::redraw_gate::StillFrame::Battlefield` carries
 //!   `ExtUiHost::picture_key()`, so hover/press/click/toggle repaint while
 //!   the simulation still holds still frames.
@@ -39,8 +45,11 @@
 //! match with no extension overlay emits none.
 
 mod host;
+mod images;
 
 pub use host::{ExtNodeInfo, ExtUiFrameReport, ExtUiHost, ExtUiKey};
+#[cfg(test)]
+pub(crate) use images::UiImageStatus;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -135,6 +144,7 @@ pub(crate) fn render_frame(state: &mut AppState) {
     ];
     let AppState {
         renderer,
+        process_assets,
         match_state,
         ..
     } = state;
@@ -144,7 +154,11 @@ pub(crate) fn render_frame(state: &mut AppState) {
         ..
     } = match_state;
     let gui = match_presentation.dialog_ui.gui_mut();
-    let _ = ext_ui.render_frame_at(
+    // The managed overlay's `Image` nodes resolve their local picture names
+    // through the same interface picture atlas the client modules use: the
+    // active mod's files first, then the installation's (local only).
+    let assets = process_assets.manager();
+    let _ = ext_ui.render_frame_at_loaded(
         gui,
         Some(&renderer.bit_font),
         mailbox(),
@@ -152,6 +166,7 @@ pub(crate) fn render_frame(state: &mut AppState) {
         height,
         camera_origin,
         active,
+        |images, names| images.load(&renderer.gpu, &renderer.batch_renderer, assets, names),
     );
 }
 

@@ -76,6 +76,13 @@ pub(crate) struct NodeDraw {
     /// A fill's size on the target, where a rect cannot hold it: between
     /// whole pixels, empty or negative.
     pub(crate) size: Option<[f32; 2]>,
+    /// A picture's size on the target, where it is not drawn at its own
+    /// pixel size: a host that stretches or slices a picture to its node's
+    /// rect. `None`: [`Picture::pixel_size`] at the [`HudSpace`]'s scale.
+    pub(crate) picture_size: Option<[f32; 2]>,
+    /// A picture's opacity multiplier, `0.0..=1.0`; `None` is opaque. Its
+    /// RGB is still [`NodeDraw::tint`] (none: as decoded).
+    pub(crate) picture_alpha: Option<f32>,
     /// What the node's `Art` shows.
     pub(crate) picture: Option<Picture>,
     /// The depth its instances carry, for a host whose shader sorts by it.
@@ -176,10 +183,11 @@ impl HudPaint {
                     };
                     self.instances.push(quad(
                         node.position.unwrap_or_else(|| space.point(rect.x, rect.y)),
-                        picture.pixel_size.map(|length| length * space.scale),
+                        node.picture_size
+                            .unwrap_or_else(|| picture.pixel_size.map(|length| length * space.scale)),
                         (picture.uv_origin, picture.uv_size),
                         node.tint.unwrap_or([1.0; 3]),
-                        1.0,
+                        node.picture_alpha.unwrap_or(1.0),
                         node.depth,
                     ));
                     picture.sheet.map_or(Material::Pictures, Material::Sheet)

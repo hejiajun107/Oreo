@@ -75,6 +75,16 @@ pub(crate) struct SheetPart {
     pub(crate) entry: SidebarChromeEntry,
 }
 
+/// Why a picture name that was asked for has nothing to draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PictureOutcome {
+    /// No local asset answered the name (nor a `.png` name's WebP twin).
+    Missing,
+    /// A local asset was found but could not be decoded, was too large or
+    /// did not fit the interface pictures' memory.
+    Failed,
+}
+
 /// A button's look that has a picture of its own beside the button's
 /// picture, named with its [`ButtonLook::suffix`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,6 +296,9 @@ pub(crate) struct UiPictures {
     known: Vec<(String, Option<Found>)>,
     /// `known`'s places by the name in ASCII lower case.
     index: HashMap<String, usize>,
+    /// Why each asked-for name that is not in `known` with a `Found` drew
+    /// nothing, by the name in ASCII lower case ([`Self::outcome`]).
+    failures: HashMap<String, PictureOutcome>,
     /// The names to look for again on the next ask: the textures were lost
     /// with their device ([`Self::forget`]).
     again: Vec<String>,
@@ -391,6 +404,17 @@ impl UiPictures {
             .any(|(_, found)| found.as_ref().is_some_and(|found| found.timeline.total > 0))
     }
 
+    /// Why `name` has nothing to draw, for a name already asked for that was
+    /// not found ([`Self::picture`] is then `None`): `None` when it was
+    /// never asked for, or is found and drawn.
+    pub(crate) fn outcome(&self, name: &str) -> Option<PictureOutcome> {
+        let key = name.to_ascii_lowercase();
+        if self.found(name).is_some() {
+            return None;
+        }
+        self.failures.get(&key).copied()
+    }
+
     /// Picture `name`'s picture for button look `look`, when one is beside
     /// it.
     pub(crate) fn look(&self, name: &str, look: ButtonLook) -> Option<SheetPart> {
@@ -470,6 +494,24 @@ impl UiPictures {
         pictures
     }
 
+    /// An atlas already asked for `missing` and `failed` names, for the
+    /// overlay picture cache's status tests.
+    #[cfg(test)]
+    pub(crate) fn with_failures_for_test(missing: &[&str], failed: &[&str]) -> Self {
+        let mut pictures = Self::default();
+        for name in missing {
+            pictures
+                .failures
+                .insert(name.to_ascii_lowercase(), PictureOutcome::Missing);
+        }
+        for name in failed {
+            pictures
+                .failures
+                .insert(name.to_ascii_lowercase(), PictureOutcome::Failed);
+        }
+        pictures
+    }
+
     /// Look for the names not asked for yet through `lookup`, place each
     /// picture found on a sheet within `limits`, and give the pixels to
     /// write there.
@@ -536,6 +578,8 @@ impl UiPictures {
         writes: &mut Vec<Write>,
     ) -> Option<Loaded> {
         let Some((found, bytes)) = find_picture(name, lookup) else {
+            self.failures
+                .insert(name.to_ascii_lowercase(), PictureOutcome::Missing);
             log::warn!("Art={name}: no such picture; the node shows none");
             return None;
         };
@@ -550,6 +594,8 @@ impl UiPictures {
                 Some(loaded)
             }
             Err(problem) => {
+                self.failures
+                    .insert(name.to_ascii_lowercase(), PictureOutcome::Failed);
                 log::warn!("Art={name}: {found} cannot be drawn: {problem}; the node shows none");
                 None
             }
@@ -1109,5 +1155,38 @@ mod tests {
         let writes = pictures.find(std::iter::empty(), LIMITS, lookup);
         assert_eq!(writes.len(), 1);
         assert!(pictures.picture("w.png").is_some());
+    }
+
+    /// A name that draws nothing says why: missing from every local source,
+    /// or found but not decodable as a picture; a name never asked for (or
+    /// one that draws) has no failure outcome, and forgetting clears it.
+    #[test]
+    fn pictures_that_draw_nothing_report_missing_or_failed() {
+        let file = png(5, 3);
+        let mut pictures = UiPictures::default();
+        let writes = pictures.find(
+            [
+                "win.png".to_owned(),
+                "gone.png".to_owned(),
+                "broken.png".to_owned(),
+            ],
+            LIMITS,
+            |name: &str| match name {
+                "win.png" => Some(file.as_slice()),
+                "broken.png" => Some(&b"not a picture"[..]),
+                _ => None,
+            },
+        );
+        assert_eq!(writes.len(), 1);
+        assert!(pictures.picture("win.png").is_some());
+        assert_eq!(pictures.outcome("win.png"), None);
+        assert_eq!(pictures.outcome("gone.png"), Some(PictureOutcome::Missing));
+        assert_eq!(pictures.outcome("broken.png"), Some(PictureOutcome::Failed));
+        assert_eq!(pictures.outcome("never.png"), None);
+        // Case-insensitive like the lookup itself.
+        assert_eq!(pictures.outcome("GONE.PNG"), Some(PictureOutcome::Missing));
+        pictures.forget();
+        assert_eq!(pictures.outcome("gone.png"), None);
+        assert_eq!(pictures.outcome("broken.png"), None);
     }
 }

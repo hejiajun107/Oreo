@@ -12,11 +12,17 @@ use std::collections::HashMap;
 use vera20k_gui::{Gui, Layer, NodeId, NodeKind, Origin, Prop, Rect, Rgba, Value};
 
 use crate::render::bit_font::BitFont;
-use crate::render::hud_paint::{HudPaint, HudSpace, NodeDraw};
+use crate::render::hud_paint::{HudPaint, HudSpace, NodeDraw, Picture};
+#[cfg(test)]
+use crate::render::ui_pictures::UiPictures;
 use crate::util::ext_ui_mailbox::{ExtUiMailbox, UiRequest};
 use crate::util::ext_ui_wire::{
     UiClientEvent, UiNodeKind, UiProp, UiSubmitFrame, UiSubmitOp, decode_submit_frame,
 };
+
+use super::images::ExtUiImages;
+#[cfg(test)]
+use super::images::UiImageStatus;
 
 /// Origin reserved for the extension overlay. Existing external origins are
 /// module=1, map=2, map layout=3; `Origin::External(4)` is next free.
@@ -114,6 +120,13 @@ struct ExtNode {
     y: i32,
     width: i32,
     height: i32,
+    /// The `Art` picture name of an `Image` node; empty draws nothing.
+    art: String,
+    /// Source rectangle inside the picture in image pixels
+    /// (`[left, top, width, height]`); all zero is the whole picture.
+    source: [i32; 4],
+    /// Packed RGBA multiplier (`0xRRGGBBAA`), white opaque by default.
+    tint: [u8; 4],
     /// Child serials in creation order (GUI paint order).
     children: Vec<u32>,
 }
@@ -133,6 +146,7 @@ struct ScratchNode {
     hoverable: bool,
     focusable: bool,
     rect: [i32; 4],
+    source: [i32; 4],
     children: Vec<u32>,
 }
 
@@ -161,6 +175,9 @@ pub struct ExtUiHost {
     /// Keyboard key whose press edge the overlay consumed; its matching
     /// release is consumed without calling [`Self::key_edge`] again.
     owned_key: Option<ExtUiKey>,
+    /// Local picture names the overlay's `Image` nodes use, resolved through
+    /// the shared interface picture atlas; cleared with the overlay.
+    images: ExtUiImages,
 }
 
 impl Default for ExtUiHost {
@@ -189,6 +206,7 @@ impl ExtUiHost {
             trace: ExtUiTrace::default(),
             last_drawn_key: Cell::new(None),
             owned_key: None,
+            images: ExtUiImages::default(),
         }
     }
 
@@ -291,7 +309,40 @@ impl ExtUiHost {
         self.owned_key = None;
         self.last_drawn_key.set(None);
         self.hud.clear();
+        self.images.clear();
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Status of the local picture `name` in this overlay epoch, or `None`
+    /// when no `Image` node has named it since the last clear.
+    #[cfg(test)]
+    pub(crate) fn image_status(&self, name: &str) -> Option<UiImageStatus> {
+        self.images.status(name)
+    }
+
+    /// Sheet `sheet`'s GPU texture, for the real draw pass.
+    pub(crate) fn picture_sheet(
+        &self,
+        sheet: u16,
+    ) -> Option<&crate::render::batch::BatchTexture> {
+        self.images.sheet(sheet)
+    }
+
+    /// Drops the overlay's picture sheet textures and queues its ready
+    /// names for resolution on the replacement graphics device.
+    #[cfg_attr(
+        not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")),
+        allow(dead_code, reason = "the browser build alone loses its device")
+    )]
+    pub(crate) fn forget_pictures(&mut self) {
+        self.images.forget_pictures();
+    }
+
+    /// Pre-seeds the picture atlas for GPU-free host tests (the GPU loader is
+    /// the only production writer).
+    #[cfg(test)]
+    pub(crate) fn install_test_pictures(&mut self, pictures: UiPictures) {
+        *self.images.pictures_mut() = pictures;
     }
 
     /// Change-only overlay trace on target `oreo_ext_ui`: one
@@ -422,6 +473,28 @@ impl ExtUiHost {
         origin: [f32; 2],
         active: bool,
     ) -> ExtUiFrameReport {
+        self.render_frame_at_loaded(gui, font, mailbox, width, height, origin, active, |_, _| false)
+    }
+
+    /// [`Self::render_frame_at`] with a local picture loader: after the
+    /// frame's Submit ops are applied, every newly named valid picture is
+    /// handed to `load` once (the app passes the shared interface picture
+    /// atlas resolver `UiPictures::ask`). A `true` return means the names
+    /// were resolved and are classified `Ready`/`Missing`/`Failed`; `false`
+    /// keeps them pending for a later frame (no asset manager yet). With the
+    /// no-op loader of [`Self::render_frame`] names stay pending, so a
+    /// GPU-free host never claims a picture is ready.
+    pub(crate) fn render_frame_at_loaded(
+        &mut self,
+        gui: &mut Gui,
+        font: Option<&BitFont>,
+        mailbox: &ExtUiMailbox,
+        width: u32,
+        height: u32,
+        origin: [f32; 2],
+        active: bool,
+        mut load: impl FnMut(&mut ExtUiImages, &[String]) -> bool,
+    ) -> ExtUiFrameReport {
         let mut report = ExtUiFrameReport {
             generation: mailbox.generation(),
             ..Default::default()
@@ -438,6 +511,7 @@ impl ExtUiHost {
                 self.focus = None;
                 self.ext_keyboard_active = false;
                 self.hud.clear();
+                self.images.clear();
             }
             self.owned_key = None;
             if was_live {
@@ -552,6 +626,25 @@ impl ExtUiHost {
         report.cleared = cleared_now;
         report.active = true;
 
+        // Resolve the local pictures this frame's `Image` nodes name before
+        // building the paint list; a resolved picture then draws on the same
+        // frame that named it. Each name's status is reported once per epoch.
+        let pending = self.images.take_pending();
+        if !pending.is_empty() {
+            if load(&mut self.images, &pending) {
+                if self.images.finish_pending(&pending) {
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            } else {
+                self.images.requeue_pending(pending);
+            }
+        }
+        if owner_now != 0 {
+            for (name_hash, status) in self.images.take_unreported() {
+                self.emit(mailbox, UiClientEvent::image_status(name_hash, status));
+            }
+        }
+
         if self.roots.is_empty() {
             self.hud.clear();
             self.trace_render(&report, width, height, clear_reason);
@@ -574,6 +667,10 @@ impl ExtUiHost {
             .iter()
             .filter_map(|serial| self.nodes.get(serial).map(|node| node.node))
             .collect();
+        // `HudPaint` draws a picture node's quad from this map: the node's
+        // rect stretched over the resolved sheet part, its source sub-rect,
+        // tint and alpha. Nodes without a ready picture draw nothing.
+        let draws = self.node_draws();
         self.hud.build_from(
             gui,
             Some(&roots),
@@ -582,7 +679,7 @@ impl ExtUiHost {
                 scale: 1.0,
             },
             font,
-            |_| NodeDraw::default(),
+            |node| draws.get(&node).copied().unwrap_or_default(),
         );
         report.nodes = self.nodes.len();
         report.runs = self.hud.runs().len();
@@ -959,6 +1056,77 @@ impl ExtUiHost {
         }
     }
 
+    /// `HudPaint` extras for every `Image` node with a ready local picture.
+    fn node_draws(&self) -> HashMap<NodeId, NodeDraw> {
+        let mut draws = HashMap::new();
+        for node in self.nodes.values() {
+            if let Some(draw) = self.image_draw(node) {
+                draws.insert(node.node, draw);
+            }
+        }
+        draws
+    }
+
+    /// One `Image` node's picture as a `HudPaint` quad: the node's rect as
+    /// the destination size, the source rectangle (image pixels; all zero
+    /// is the whole picture, otherwise clipped to it) as the sampled part of
+    /// its sheet, the packed RGBA tint as colour and opacity. `None` when
+    /// the node is not an image, names nothing, or its name is not `Ready`.
+    fn image_draw(&self, ext: &ExtNode) -> Option<NodeDraw> {
+        if ext.kind != UiNodeKind::Image || ext.art.is_empty() {
+            return None;
+        }
+        let part = self.images.picture(&ext.art)?;
+        let entry = part.entry;
+        let [natural_width, natural_height] = entry.pixel_size;
+        if !(natural_width > 0.0 && natural_height > 0.0) || ext.width <= 0 || ext.height <= 0 {
+            return None;
+        }
+        let (left, top, width, height) = if ext.source == [0, 0, 0, 0] {
+            (0.0f32, 0.0f32, natural_width, natural_height)
+        } else {
+            let [source_x, source_y, source_width, source_height] = ext.source;
+            if source_width <= 0 || source_height <= 0 {
+                return None;
+            }
+            let x0 = (source_x as f32).clamp(0.0, natural_width);
+            let y0 = (source_y as f32).clamp(0.0, natural_height);
+            let x1 = (source_x as f32 + source_width as f32).clamp(0.0, natural_width);
+            let y1 = (source_y as f32 + source_height as f32).clamp(0.0, natural_height);
+            if x1 <= x0 || y1 <= y0 {
+                return None;
+            }
+            (x0, y0, x1 - x0, y1 - y0)
+        };
+        let uv_per_pixel = [
+            entry.uv_size[0] / natural_width,
+            entry.uv_size[1] / natural_height,
+        ];
+        let [red, green, blue, alpha] = ext.tint;
+        if alpha == 0 {
+            return None;
+        }
+        Some(NodeDraw {
+            picture: Some(Picture {
+                uv_origin: [
+                    entry.uv_origin[0] + left * uv_per_pixel[0],
+                    entry.uv_origin[1] + top * uv_per_pixel[1],
+                ],
+                uv_size: [width * uv_per_pixel[0], height * uv_per_pixel[1]],
+                pixel_size: [width, height],
+                sheet: Some(part.sheet),
+            }),
+            picture_size: Some([ext.width as f32, ext.height as f32]),
+            picture_alpha: Some(f32::from(alpha) / 255.0),
+            tint: Some([
+                f32::from(red) / 255.0,
+                f32::from(green) / 255.0,
+                f32::from(blue) / 255.0,
+            ]),
+            ..Default::default()
+        })
+    }
+
     // ---------------------------------------------------------- apply / diff
 
     /// Reconciles interaction state after a Submit was applied: hover leave
@@ -1016,6 +1184,7 @@ impl ExtUiHost {
                         hoverable: node.hoverable,
                         focusable: node.focusable,
                         rect: [node.x, node.y, node.width, node.height],
+                        source: node.source,
                         children: node.children.clone(),
                     },
                 )
@@ -1078,6 +1247,7 @@ impl ExtUiHost {
                         hoverable: false,
                         focusable: false,
                         rect: [0, 0, 0, 0],
+                        source: [0; 4],
                         children: Vec::new(),
                     };
                     for (prop, value) in init {
@@ -1190,6 +1360,9 @@ impl ExtUiHost {
                             y: 0,
                             width: 0,
                             height: 0,
+                            art: String::new(),
+                            source: [0; 4],
+                            tint: [255; 4],
                             children: Vec::new(),
                         },
                     );
@@ -1321,7 +1494,51 @@ impl ExtUiHost {
                     _ => unreachable!(),
                 }
             }
-            UiProp::Name | UiProp::Label => {
+            UiProp::SourceX | UiProp::SourceY | UiProp::SourceWidth | UiProp::SourceHeight => {
+                let value = i32::try_from(value)
+                    .map_err(|_| format!("property {} value {value} is outside Int32", prop.wire()))?;
+                if value < 0 {
+                    return Err(format!(
+                        "property {} value {value} must not be negative",
+                        prop.wire()
+                    ));
+                }
+                let ext = self
+                    .nodes
+                    .get_mut(&serial)
+                    .ok_or_else(|| format!("set targets unknown serial {serial}"))?;
+                if ext.kind != UiNodeKind::Image {
+                    return Err(format!(
+                        "property {} is only valid on Image nodes, serial {serial} is {}",
+                        prop.wire(),
+                        ext.kind.name()
+                    ));
+                }
+                match prop {
+                    UiProp::SourceX => ext.source[0] = value,
+                    UiProp::SourceY => ext.source[1] = value,
+                    UiProp::SourceWidth => ext.source[2] = value,
+                    UiProp::SourceHeight => ext.source[3] = value,
+                    _ => unreachable!(),
+                }
+            }
+            UiProp::Tint => {
+                let packed = u32::try_from(value)
+                    .map_err(|_| format!("property {} value {value} is outside u32", prop.wire()))?;
+                let ext = self
+                    .nodes
+                    .get_mut(&serial)
+                    .ok_or_else(|| format!("set targets unknown serial {serial}"))?;
+                if ext.kind != UiNodeKind::Image {
+                    return Err(format!(
+                        "property {} is only valid on Image nodes, serial {serial} is {}",
+                        prop.wire(),
+                        ext.kind.name()
+                    ));
+                }
+                ext.tint = packed.to_be_bytes();
+            }
+            UiProp::Name | UiProp::Label | UiProp::Art => {
                 return Err(format!(
                     "property {} is text and cannot travel in Create/Set",
                     prop.wire()
@@ -1339,11 +1556,33 @@ impl ExtUiHost {
         prop: UiProp,
         text: &str,
     ) -> Result<(), String> {
-        let node = self
-            .nodes
-            .get(&serial)
-            .ok_or_else(|| format!("set-text targets unknown serial {serial}"))?
-            .node;
+        let (node, kind) = {
+            let ext = self
+                .nodes
+                .get(&serial)
+                .ok_or_else(|| format!("set-text targets unknown serial {serial}"))?;
+            (ext.node, ext.kind)
+        };
+        if prop == UiProp::Art {
+            if kind != UiNodeKind::Image {
+                return Err(format!(
+                    "property {} (Art) is only valid on Image nodes, serial {serial} is {}",
+                    prop.wire(),
+                    kind.name()
+                ));
+            }
+            if let Some(ext) = self.nodes.get_mut(&serial) {
+                ext.art = text.to_owned();
+            }
+            // The real Gui carries the name as `Prop::Art`, so its paint list
+            // emits `PaintOp::Image` for the node while the name is non-empty;
+            // `node_draws` supplies the resolved sheet part to `HudPaint`.
+            set_prop(gui, node, Prop::Art, Value::Text(text.to_owned()))?;
+            // Request resolution (or the cached status) before reporting.
+            let _ = self.images.request(text);
+            self.revision = self.revision.wrapping_add(1);
+            return Ok(());
+        }
         let gui_prop = match prop {
             UiProp::Name => Prop::Name,
             UiProp::Label => Prop::Label,
@@ -1432,7 +1671,42 @@ fn apply_scratch_numeric(node: &mut ScratchNode, prop: UiProp, value: i64) -> Re
                 _ => unreachable!(),
             }
         }
-        UiProp::Name | UiProp::Label => {
+        UiProp::SourceX | UiProp::SourceY | UiProp::SourceWidth | UiProp::SourceHeight => {
+            let value = i32::try_from(value)
+                .map_err(|_| format!("property {} value {value} is outside Int32", prop.wire()))?;
+            if value < 0 {
+                return Err(format!(
+                    "property {} value {value} must not be negative",
+                    prop.wire()
+                ));
+            }
+            if node.kind != UiNodeKind::Image {
+                return Err(format!(
+                    "property {} is only valid on Image nodes, got {}",
+                    prop.wire(),
+                    node.kind.name()
+                ));
+            }
+            match prop {
+                UiProp::SourceX => node.source[0] = value,
+                UiProp::SourceY => node.source[1] = value,
+                UiProp::SourceWidth => node.source[2] = value,
+                UiProp::SourceHeight => node.source[3] = value,
+                _ => unreachable!(),
+            }
+        }
+        UiProp::Tint => {
+            u32::try_from(value)
+                .map_err(|_| format!("property {} value {value} is outside u32", prop.wire()))?;
+            if node.kind != UiNodeKind::Image {
+                return Err(format!(
+                    "property {} is only valid on Image nodes, got {}",
+                    prop.wire(),
+                    node.kind.name()
+                ));
+            }
+        }
+        UiProp::Name | UiProp::Label | UiProp::Art => {
             return Err(format!(
                 "property {} is text and cannot travel in Create/Set",
                 prop.wire()
@@ -1450,6 +1724,7 @@ fn gui_kind(kind: UiNodeKind) -> Option<NodeKind> {
         UiNodeKind::Dialog => Some(NodeKind::Dialog),
         UiNodeKind::Text => Some(NodeKind::Text),
         UiNodeKind::Button => Some(NodeKind::Button),
+        UiNodeKind::Image => Some(NodeKind::Image),
         _ => None,
     }
 }

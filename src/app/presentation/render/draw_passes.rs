@@ -2114,11 +2114,12 @@ fn draw_pooled_ui_passthrough<'a>(
     }
 }
 
-/// The managed extension overlay's `HudPaint` runs (`Material::Solid` fills
-/// and `Material::Glyphs` captions) from the pooled `"ext_ui"` buffer, in
-/// their paint order, with the UI camera. Runs are already clipped to the
-/// uploaded instance count. After recording them, the overlay's change-only
-/// `ui overlay drawn` trace is emitted.
+/// The managed extension overlay's `HudPaint` runs (`Material::Solid` fills,
+/// `Material::Glyphs` captions and `Material::Sheet` local pictures of its
+/// `Image` nodes) from the pooled `"ext_ui"` buffer, in their paint order,
+/// with the UI camera. Runs are already clipped to the uploaded instance
+/// count. After recording them, the overlay's change-only `ui overlay drawn`
+/// trace is emitted.
 fn draw_ext_ui<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     renderer: &'a RendererState,
@@ -2178,6 +2179,10 @@ fn draw_ext_ui<'a>(
         let texture = match material {
             crate::render::hud_paint::Material::Solid => solid,
             crate::render::hud_paint::Material::Glyphs => Some(renderer.bit_font.atlas()),
+            // Generic local pictures: the host's own picture atlas sheets
+            // (`render::ui_pictures`), sampled through the shared picture
+            // path exactly as the client modules' `Art=` runs are.
+            crate::render::hud_paint::Material::Sheet(sheet) => host.picture_sheet(*sheet),
             _ => None,
         };
         let Some(texture) = texture else {

@@ -730,6 +730,50 @@ pub(crate) fn queue_selection_snapshot_command(
     );
 }
 
+/// Engine-owned entry for the generic managed local-selection service (C3).
+///
+/// The app pump (`app::local_selection`) maps a validated extension request to
+/// a [`SelectionMutation`] and calls this helper. It runs the same stock
+/// [`apply_selection_mutation`] path as input selection (admission,
+/// `techno_select_admits`, `can_select_object`, `select_unselects_all`,
+/// pending ledger, local `Command::Select` frame ingress, voice latch and UI
+/// sounds) with the ordinary selection voice policy; nothing here writes
+/// simulation selected bits directly and no network packet is produced. The
+/// return value is `apply_selection_mutation`'s `applied` flag (`false` only
+/// when the mutation is an empty no-op).
+pub(crate) fn apply_local_selection_mutation(
+    state: &mut crate::app::AppState,
+    mutation: SelectionMutation,
+) -> bool {
+    use crate::app::ui_sound::{UiSounds, play_ui_sounds};
+    let mut sounds = UiSounds::default();
+    let applied = apply_selection_mutation(
+        &state.platform,
+        &state.renderer,
+        &state.diag,
+        &state.frontend,
+        &mut state.match_state,
+        crate::app::shell_rules::RulesSource::of(state.frontend.shell_route, &state.frontend.screen),
+        &state.shell_rules,
+        &state.strings,
+        &mut sounds,
+        &state.settings,
+        mutation,
+        ORDINARY_SELECTION_VOICE_POLICY,
+    );
+    play_ui_sounds(
+        crate::app::shell_rules::active_rules(
+            crate::app::shell_rules::RulesSource::of(state.frontend.shell_route, &state.frontend.screen),
+            &state.shell_rules,
+            &state.match_state.sim_runtime,
+        ),
+        state.process_assets.audio_catalog(),
+        &mut state.audio.sfx_player,
+        sounds,
+    );
+    applied
+}
+
 /// Apply the selection caller's action-line policy.
 ///
 /// Band-box release, click-select and control-group recall all call the

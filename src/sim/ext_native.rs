@@ -528,6 +528,7 @@ impl Drop for NativeState {
             let token = host_ui_token(host.ctx);
             if token != 0 {
                 crate::util::ext_ui_mailbox::mailbox().unregister_runtime(token);
+                crate::util::ext_local_selection::mailbox().unregister_runtime(token);
             }
         }
         // Only a state that actually owned loaded runtimes owns the
@@ -1870,6 +1871,11 @@ const HOST_CAPABILITY_UI_V1: u64 = 1;
 /// when an extension-layer read-model provider was installed before the host
 /// table was built. Bit 0 and the 144-byte prefix are unchanged.
 const HOST_CAPABILITY_READ_MODEL_V1: u64 = 2;
+/// C2/C3: `OreoHostApi.Capabilities` bit 2 (`HostCapabilityLocalSelectionV1`).
+/// Set because the appended `LocalSelectionRead` (offset 152) and
+/// `LocalSelectionApply` (offset 160) callbacks are always wired on the
+/// engine host. The 144/152-byte prefixes are unchanged.
+const HOST_CAPABILITY_LOCAL_SELECTION_V1: u64 = 4;
 /// Maximum generic read-model requests processed by one host callback.
 pub const READ_MODEL_MAX_REQUESTS: u32 = 4096;
 /// Maximum optional custom-source UTF-8 argument bytes in one request.
@@ -2100,6 +2106,183 @@ unsafe extern "C" fn host_ui_screen_info(ctx: *mut c_void, out: *mut OreoUiScree
         }
         Err(status) => status,
     }
+}
+
+// ============================================================================
+// C2/C3: generic local-selection read/observe + authorized local mutation.
+//
+// Two append-only callbacks at the tail of `OreoHostApi` (offsets 152 and 160,
+// ABI 1.0, 152 -> 168 bytes; capability bit 2). Both are thin synchronous
+// wrappers over the bounded `util::ext_local_selection` mailbox: they never
+// read or write `MatchInputState`, simulation selected bits or render state.
+// The app's main-thread pump (`app::local_selection::sync`) publishes the
+// ordered ledger and applies queued mutations through the existing stock
+// selection path (`apply_selection_mutation`).
+// ============================================================================
+
+/// `LocalSelectionRead(ctx, out_info, ids, id_capacity)`.
+///
+/// Fills the 24-byte `OreoLocalSelectionInfo` header from the latest published
+/// local-selection snapshot and returns the number of stable subject IDs in
+/// it (`>= 0`). When `ids` is non-null and `id_capacity` is at least that
+/// count, the IDs are copied in native order and `0` is returned for a
+/// non-empty snapshot; a zero count also returns `0`. A short/null buffer
+/// copies nothing and returns the required count for a retry. Negative
+/// returns are `-OreoStatus`: `-4` for a zero/unknown runtime token, `-1` for
+/// a null `out_info`, `-6` when the snapshot exceeds the read bound.
+unsafe extern "C" fn host_local_selection_read(
+    ctx: *mut c_void,
+    out_info: *mut OreoLocalSelectionInfo,
+    ids: *mut u64,
+    id_capacity: u32,
+) -> i32 {
+    use crate::util::ext_local_selection as selection;
+    let token = host_ui_token(ctx);
+    let mailbox = selection::mailbox();
+    if token == 0 || !mailbox.is_registered(token) {
+        return -4;
+    }
+    if out_info.is_null() {
+        return -1;
+    }
+    let snapshot = mailbox.snapshot();
+    if snapshot.ids.len() > selection::LOCAL_SELECTION_MAX_SNAPSHOT_SUBJECTS {
+        return -6;
+    }
+    let count = snapshot.ids.len();
+    // SAFETY: `out_info` was checked non-null; the caller passes a writable
+    // aligned `OreoLocalSelectionInfo` for this synchronous fill.
+    unsafe {
+        *out_info = OreoLocalSelectionInfo {
+            revision: snapshot.revision,
+            epoch: snapshot.epoch,
+            count: count as u32,
+            flags: snapshot.flags,
+        };
+    }
+    if count == 0 {
+        return 0;
+    }
+    if ids.is_null() || id_capacity < count as u32 {
+        return count as i32;
+    }
+    // SAFETY: the caller supplies a writable buffer of `id_capacity` u64
+    // slots and `id_capacity >= count`; only `count` slots are written.
+    unsafe {
+        std::ptr::copy_nonoverlapping(snapshot.ids.as_ptr(), ids, count);
+    }
+    0
+}
+
+/// `LocalSelectionApply(ctx, operation, ids, id_count, out_receipt)`.
+///
+/// Validates a generic local selection mutation (`Replace`, `Add`, `Remove`,
+/// `Clear`) against the runtime token and the last published local scope and
+/// either queues it FIFO for the app's stock selection path or refuses it.
+/// Returns `0` when the 32-byte `OreoLocalSelectionReceipt` was written (its
+/// `status` is `Accepted` or `Refused` and `reason` is the typed reason), `1`
+/// for a null `out_receipt`, or `4` for a zero/unknown runtime token with no
+/// receipt written. The managed pointer `ids` is read only for this call and
+/// never retained.
+unsafe extern "C" fn host_local_selection_apply(
+    ctx: *mut c_void,
+    operation: u32,
+    ids: *const u64,
+    id_count: u32,
+    out_receipt: *mut OreoLocalSelectionReceipt,
+) -> i32 {
+    use crate::util::ext_local_selection as selection;
+    if out_receipt.is_null() {
+        return 1;
+    }
+    let token = host_ui_token(ctx);
+    let mailbox = selection::mailbox();
+    let receipt = if token == 0 || !mailbox.is_registered(token) {
+        selection::LocalSelectionReceipt {
+            status: selection::STATUS_REFUSED,
+            reason: selection::REASON_NOT_AUTHORIZED,
+            ..Default::default()
+        }
+    } else if id_count > selection::LOCAL_SELECTION_MAX_SUBJECTS {
+        // Reject an oversized declared count before forming a slice.
+        selection::LocalSelectionReceipt {
+            status: selection::STATUS_REFUSED,
+            reason: selection::REASON_LIMIT,
+            ..Default::default()
+        }
+    } else if id_count > 0 && ids.is_null() {
+        selection::LocalSelectionReceipt {
+            status: selection::STATUS_REFUSED,
+            reason: selection::REASON_INVALID_ARGUMENT,
+            ..Default::default()
+        }
+    } else {
+        // SAFETY: `ids` is non-null when `id_count > 0`; the caller passes
+        // `id_count` readable u64 values for this synchronous call. The
+        // mailbox copies only the IDs it accepts and never stores `ids`.
+        let subjects: &[u64] = if id_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ids, id_count as usize) }
+        };
+        mailbox.apply(token, operation, subjects)
+    };
+    // SAFETY: `out_receipt` was checked non-null; the caller passes a writable
+    // aligned `OreoLocalSelectionReceipt` for this synchronous write.
+    unsafe {
+        *out_receipt = OreoLocalSelectionReceipt {
+            status: receipt.status,
+            reason: receipt.reason,
+            sequence: receipt.sequence,
+            epoch: receipt.epoch,
+            revision: receipt.revision,
+        };
+    }
+    0
+}
+
+/// `LocalSelectionOutcomes(ctx, after_sequence, out, capacity)`.
+///
+/// Returns the number of terminal outcomes (`Applied` or `Refused`) with
+/// `sequence > after_sequence` currently retained by the mailbox, oldest
+/// first. When `out` is non-null and `capacity` is at least that count, the
+/// 32-byte receipts are copied and the same count is returned; nothing is
+/// consumed (polling is non-destructive; the bounded history keeps the
+/// newest 128 outcomes). A short/null buffer copies nothing and returns the
+/// required count for a retry with a larger buffer. Negative returns are
+/// `-OreoStatus`: `-4` for a zero/unknown runtime token. Passing
+/// `after_sequence = 0` reads every retained outcome.
+unsafe extern "C" fn host_local_selection_outcomes(
+    ctx: *mut c_void,
+    after_sequence: u64,
+    out: *mut OreoLocalSelectionReceipt,
+    capacity: u32,
+) -> i32 {
+    use crate::util::ext_local_selection as selection;
+    let token = host_ui_token(ctx);
+    let mailbox = selection::mailbox();
+    if token == 0 || !mailbox.is_registered(token) {
+        return -4;
+    }
+    let outcomes = mailbox.outcomes_after(after_sequence);
+    let count = outcomes.len();
+    if count == 0 || out.is_null() || capacity < count as u32 {
+        return count as i32;
+    }
+    for (index, outcome) in outcomes.iter().enumerate() {
+        // SAFETY: `out` is non-null and the caller supplies `capacity >= count`
+        // writable aligned receipt slots; only `count` are written.
+        unsafe {
+            *out.add(index) = OreoLocalSelectionReceipt {
+                status: outcome.status,
+                reason: outcome.reason,
+                sequence: outcome.sequence,
+                epoch: outcome.epoch,
+                revision: outcome.revision,
+            };
+        }
+    }
+    count as i32
 }
 
 // ============================================================================
@@ -4945,7 +5128,7 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
     let mut host = Box::new(OreoHostApi {
         abi_version: (1 << 16) | 0,
         struct_size: std::mem::size_of::<OreoHostApi>() as u32,
-        capabilities: HOST_CAPABILITY_UI_V1,
+        capabilities: HOST_CAPABILITY_UI_V1 | HOST_CAPABILITY_LOCAL_SELECTION_V1,
         ctx: std::ptr::null_mut(),
         frame: Some(host_frame),
         random: Some(host_random),
@@ -4963,6 +5146,9 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
         ui_reset: Some(host_ui_reset),
         ui_screen_info: Some(host_ui_screen_info),
         read_model: Some(host_read_model),
+        local_selection_read: Some(host_local_selection_read),
+        local_selection_apply: Some(host_local_selection_apply),
+        local_selection_outcomes: Some(host_local_selection_outcomes),
     });
     // Advertise the appended read-model capability only when the extension
     // layer installed its provider before this runtime's table was built.
@@ -5167,6 +5353,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                 host.ctx = host_ptr as *mut c_void;
                 let token = host_ui_token(host.ctx);
                 crate::util::ext_ui_mailbox::mailbox().register_runtime(token);
+                crate::util::ext_local_selection::mailbox().register_runtime(token);
                 let status = runtime.initialize(host_ptr);
                 if status == 0 {
                     // D21 Gate 2: bind after successful initialize, while the
@@ -5218,6 +5405,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                     hosts.push(host);
                 } else {
                     crate::util::ext_ui_mailbox::mailbox().unregister_runtime(token);
+                    crate::util::ext_local_selection::mailbox().unregister_runtime(token);
                     log::error!(target: "oreo_ext", "initialize {} failed: {}", runtime.runtime_id, status);
                 }
             }

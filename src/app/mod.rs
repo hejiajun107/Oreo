@@ -177,6 +177,7 @@ pub(crate) mod ext_ui;
 pub(crate) mod local_selection;
 pub(crate) mod local_presentation;
 pub(crate) mod local_gesture;
+pub(crate) mod local_screen_pick;
 pub(crate) mod ui_modules;
 pub(crate) mod ui_sound;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

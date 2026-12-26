@@ -361,6 +361,18 @@ pub(crate) fn probe_input(state: &mut AppState) {
     };
     let long_only = *LONG_ONLY
         .get_or_init(|| env_u32("VERA20K_GESTURE_PROBE_LONG_ONLY").is_some_and(|value| value != 0));
+    // Optional evidence-run origin (frame pixels), defaulting to the original
+    // (200, 180). The fixed relative drag path below is shifted so a probe can
+    // place its press over a fixture's on-screen position. -SPAWN-only, like
+    // every other synthetic input above; ordinary launches never read it.
+    let origin_x = env_u32("VERA20K_GESTURE_PROBE_ORIGIN_X").unwrap_or(200);
+    let origin_y = env_u32("VERA20K_GESTURE_PROBE_ORIGIN_Y").unwrap_or(180);
+    let shifted = |x: i64, y: i64| -> (u32, u32) {
+        (
+            (x - 200 + i64::from(origin_x)).clamp(0, i64::from(u32::MAX)) as u32,
+            (y - 180 + i64::from(origin_y)).clamp(0, i64::from(u32::MAX)) as u32,
+        )
+    };
     if !state.external_launch.is_external()
         || state.frontend.screen != crate::ui::game_screen::GameScreen::InGame
     {
@@ -389,12 +401,12 @@ pub(crate) fn probe_input(state: &mut AppState) {
             break;
         }
         let (offset, scheduled) = match step {
-            0 => (0, "move 200,180"),
-            1 => (1, "left down 200,180"),
-            2 => (3, "move 212,186"),
-            3 => (5, "move 228,196"),
-            4 => (12, "move 240,205"),
-            5 => (14, "left up 240,205"),
+            0 => (0, "move origin"),
+            1 => (1, "left down origin"),
+            2 => (3, "move origin+12,6"),
+            3 => (5, "move origin+28,16"),
+            4 => (12, "move origin+40,25"),
+            5 => (14, "left up origin+40,25"),
             6 => (18, "move 100,100"),
             7 => (19, "left down 100,100"),
             8 => (20, "left up 100,100"),
@@ -406,16 +418,22 @@ pub(crate) fn probe_input(state: &mut AppState) {
         STEP.store(step + 1, Ordering::Relaxed);
         log::info!(
             target: "oreo_ext_gesture",
-            "gesture probe step={step} scheduled={} frame={frame} action={scheduled}",
-            start.saturating_add(offset)
+            "gesture probe step={step} scheduled={} frame={frame} action={scheduled} origin={},{}",
+            start.saturating_add(offset),
+            origin_x,
+            origin_y
         );
+        let (press_x, press_y) = shifted(200, 180);
+        let (m2_x, m2_y) = shifted(212, 186);
+        let (m3_x, m3_y) = shifted(228, 196);
+        let (up_x, up_y) = shifted(240, 205);
         match step {
-            0 => probe_move_to(state, 200, 180),
-            1 => probe_button(state, 200, 180, MouseButton::Left, true),
-            2 => probe_move_to(state, 212, 186),
-            3 => probe_move_to(state, 228, 196),
-            4 => probe_move_to(state, 240, 205),
-            5 => probe_button(state, 240, 205, MouseButton::Left, false),
+            0 => probe_move_to(state, press_x, press_y),
+            1 => probe_button(state, press_x, press_y, MouseButton::Left, true),
+            2 => probe_move_to(state, m2_x, m2_y),
+            3 => probe_move_to(state, m3_x, m3_y),
+            4 => probe_move_to(state, up_x, up_y),
+            5 => probe_button(state, up_x, up_y, MouseButton::Left, false),
             6 => probe_move_to(state, 100, 100),
             7 => probe_button(state, 100, 100, MouseButton::Left, true),
             8 => probe_button(state, 100, 100, MouseButton::Left, false),

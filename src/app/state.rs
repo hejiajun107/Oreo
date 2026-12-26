@@ -121,6 +121,8 @@ pub(crate) fn reset_scenario_exit_runtime(
     // Generic local-selection snapshot is per-match too: clear it, bump its
     // epoch and refuse any accepted-but-unapplied extension mutation.
     crate::app::local_selection::teardown();
+    // The read-only screen-pick snapshot is per-match too.
+    crate::app::local_screen_pick::teardown();
     // Managed local-presentation contributions are per-match: drop them with
     // the world so no tint/hidden look or redraw key leaks into the next one.
     crate::app::local_presentation::teardown_for_match(match_state);

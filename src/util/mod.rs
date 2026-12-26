@@ -22,6 +22,7 @@ pub mod extension_setting;
 pub mod ext_local_selection;
 pub mod ext_local_presentation;
 pub mod ext_local_gesture;
+pub mod ext_local_screen_pick;
 pub mod ext_ui_mailbox;
 pub mod ext_ui_wire;
 pub mod kratos_launch;

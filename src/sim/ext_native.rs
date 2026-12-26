@@ -536,6 +536,7 @@ impl Drop for NativeState {
                 crate::util::ext_local_selection::mailbox().unregister_runtime(token);
                 crate::util::ext_local_presentation::mailbox().unregister_runtime(token);
                 crate::util::ext_local_gesture::mailbox().unregister_runtime(token);
+                crate::util::ext_local_screen_pick::mailbox().unregister_runtime(token);
             }
         }
         // Only a state that actually owned loaded runtimes owns the
@@ -1899,6 +1900,10 @@ const HOST_CAPABILITY_LOCAL_GESTURE_V1: u64 = 16;
 /// both append-only callbacks at offsets 232 (`PlayerCommandSubmit`) and 240
 /// (`PlayerCommandPoll`); the 232-byte prefix is unchanged.
 const HOST_CAPABILITY_REPLICATED_PLAYER_COMMAND_V1: u64 = 32;
+/// C9: `OreoHostApi.Capabilities` bit 6 (`HostCapabilityLocalScreenPickV1`).
+/// Set only by hosts that wire `LocalScreenPick` (the engine host table
+/// appends it at offset 248; the 248-byte prefix is unchanged).
+const HOST_CAPABILITY_LOCAL_SCREEN_PICK_V1: u64 = 64;
 /// Maximum generic read-model requests processed by one host callback.
 pub const READ_MODEL_MAX_REQUESTS: u32 = 4096;
 /// Maximum optional custom-source UTF-8 argument bytes in one request.
@@ -3670,6 +3675,65 @@ unsafe extern "C" fn host_player_command_poll(
         }
     }
     collected.len() as i32
+}
+
+/// `OreoHostApi.LocalScreenPick(ctx, out_info, out_entries, out_capacity)`.
+///
+/// Read-only snapshot of the local battlefield's frame-pixel screen-pick
+/// candidates (`app::local_screen_pick::sync`, C9). Sizing call: a null/zero
+/// `out_entries` returns the entry count (>= 0) and fills `out_info`; a full
+/// buffer copies min(count, capacity) entries in encounter order and returns
+/// that copied count. Negative values are `-OreoStatus` refusals: `-1` null
+/// header, `-2` not authorized (zero/unknown runtime token), `-4` no active
+/// snapshot? A zero count is a success (inactive or no candidates).
+unsafe extern "C" fn host_local_screen_pick(
+    ctx: *mut c_void,
+    out_info: *mut OreoLocalScreenPickInfo,
+    out_entries: *mut OreoLocalScreenPickEntry,
+    out_capacity: u32,
+) -> i32 {
+    use crate::util::ext_local_screen_pick as pick;
+    if out_info.is_null() {
+        return -1;
+    }
+    let token = host_ui_token(ctx);
+    let mailbox = pick::mailbox();
+    if !mailbox.is_registered(token) {
+        return -4;
+    }
+    let snap = mailbox.snapshot();
+    let count = snap.entries.len();
+    // SAFETY: out_info was checked non-null; caller supplies a writable
+    // aligned OreoLocalScreenPickInfo for this synchronous fill.
+    unsafe {
+        *out_info = OreoLocalScreenPickInfo {
+            revision: snap.revision,
+            epoch: snap.epoch,
+            count: count as u32,
+            flags: snap.flags,
+        };
+    }
+    if count == 0 {
+        return 0;
+    }
+    if out_entries.is_null() || out_capacity == 0 {
+        return count as i32;
+    }
+    let copied = count.min(out_capacity as usize);
+    for (index, entry) in snap.entries.iter().take(copied).enumerate() {
+        // SAFETY: caller supplied out_capacity writable entries (capacity >=
+        // copied) for this synchronous copy.
+        unsafe {
+            out_entries.add(index).write(OreoLocalScreenPickEntry {
+                subject: entry.subject,
+                screen_x: entry.screen_x,
+                screen_y: entry.screen_y,
+                flags: entry.flags,
+                reserved: 0,
+            });
+        }
+    }
+    copied as i32
 }
 
 fn log_player_admission_failure(intent: &PendingPlayerCommand, next_frame: u32, reason: &str) {
@@ -6083,7 +6147,8 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
             | HOST_CAPABILITY_LOCAL_SELECTION_V1
             | HOST_CAPABILITY_LOCAL_PRESENTATION_V1
             | HOST_CAPABILITY_LOCAL_GESTURE_V1
-            | HOST_CAPABILITY_REPLICATED_PLAYER_COMMAND_V1,
+            | HOST_CAPABILITY_REPLICATED_PLAYER_COMMAND_V1
+            | HOST_CAPABILITY_LOCAL_SCREEN_PICK_V1,
         ctx: std::ptr::null_mut(),
         frame: Some(host_frame),
         random: Some(host_random),
@@ -6113,6 +6178,7 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
         local_gesture_release: Some(host_local_gesture_release),
         player_command_submit: Some(host_player_command_submit),
         player_command_poll: Some(host_player_command_poll),
+        local_screen_pick: Some(host_local_screen_pick),
     });
     // Advertise the appended read-model capability only when the extension
     // layer installed its provider before this runtime's table was built.
@@ -6320,6 +6386,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                 crate::util::ext_local_selection::mailbox().register_runtime(token);
                 crate::util::ext_local_presentation::mailbox().register_runtime(token);
                 crate::util::ext_local_gesture::mailbox().register_runtime(token);
+                crate::util::ext_local_screen_pick::mailbox().register_runtime(token);
                 let status = runtime.initialize(host_ptr);
                 if status == 0 {
                     // D21 Gate 2: bind after successful initialize, while the
@@ -6374,6 +6441,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                     crate::util::ext_local_selection::mailbox().unregister_runtime(token);
                     crate::util::ext_local_presentation::mailbox().unregister_runtime(token);
                     crate::util::ext_local_gesture::mailbox().unregister_runtime(token);
+                    crate::util::ext_local_screen_pick::mailbox().unregister_runtime(token);
                     log::error!(target: "oreo_ext", "initialize {} failed: {}", runtime.runtime_id, status);
                 }
             }

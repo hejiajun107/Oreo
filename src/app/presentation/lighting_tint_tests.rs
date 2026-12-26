@@ -467,3 +467,68 @@ fn the_module_tint_folds_into_the_custom_tint() {
     );
     assert_eq!(with_module_tint((0, 0), Some(([0, 0, 0], -0.25))), (0, -250));
 }
+
+/// C5: a managed per-object contribution captured into the client-only
+/// `LocalLook` reaches `custom_tint` exactly as a WASM decoration's tint
+/// does — ORed RGB565 word and added thousandth intensity — after the
+/// simulation module's tint. Hidden rides the same `LocalLook`.
+#[test]
+fn local_look_managed_tint_folds_into_custom_tint_after_module_tint() {
+    use crate::app::presentation::frame::{LocalLook, ObjectRecord, managed_tint_intensity};
+    use crate::map::entities::EntityCategory;
+    use crate::sim::game_entity::GameEntity;
+
+    let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+    let unit = GameEntity::test_default_of_category(
+        1,
+        "MTNK",
+        "Americans",
+        10,
+        10,
+        EntityCategory::Unit,
+    );
+    let sim = Simulation::new();
+    let mut record = ObjectRecord::of_test(&unit);
+    // No look yet: the record's base custom tint is empty.
+    assert_eq!(custom_tint(&record, &sim, &rules), (0, 0));
+
+    // The simulation module's replicated tint (red, +0.5) is folded first.
+    record.set_module_tint_for_test(Some(([0xFF, 0x00, 0x00], 0.5)));
+    assert_eq!(custom_tint(&record, &sim, &rules), (0xF800, 500));
+
+    // A managed contribution (green word, +0.75 = 750 milli) ORs its RGB565
+    // word into the module word and adds its intensity; the local look is
+    // the only carrier of the managed value.
+    record.set_local_look_for_test(LocalLook {
+        tint: Some(([0x00, 0xFF, 0x00], managed_tint_intensity(750))),
+        hidden: true,
+        ..LocalLook::default()
+    });
+    assert_eq!(custom_tint(&record, &sim, &rules), (0xF800 | 0x07E0, 1250));
+    assert!(record.local_look().hidden, "hidden rides the same captured look");
+    // The simulation module's tint is not what carried the managed value.
+    assert_eq!(record.module_tint(), Some(([0xFF, 0x00, 0x00], 0.5)));
+
+    // A negative additive intensity dims; cleared look returns to the module
+    // tint alone with no residual managed colour or intensity.
+    record.set_local_look_for_test(LocalLook {
+        tint: Some(([0, 0, 0], managed_tint_intensity(-250))),
+        hidden: false,
+        ..LocalLook::default()
+    });
+    assert_eq!(custom_tint(&record, &sim, &rules), (0xF800, 250));
+    record.set_local_look_for_test(LocalLook::default());
+    assert_eq!(custom_tint(&record, &sim, &rules), (0xF800, 500));
+    assert!(!record.local_look().hidden);
+
+    // Every accepted signed thousandth value survives the full-unit
+    // conversion that `with_module_tint` truncates back to an integer.
+    for milli in -10_000..=10_000 {
+        let intensity = managed_tint_intensity(milli);
+        assert_eq!(
+            with_module_tint((0x1234, 100), Some(([0, 0, 0], intensity))),
+            (0x1234, 100 + milli),
+            "milli {milli}"
+        );
+    }
+}

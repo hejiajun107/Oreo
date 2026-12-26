@@ -1221,7 +1221,7 @@ mod tests {
     #[test]
     fn additive_image_properties_decode_with_ranges_and_type_rules() {
         // Art=12 is a text property carried only in SetText.
-        let art = set_text_frame(5, UiProp::Art as u16, b"hud/panel.png").unwrap();
+        let art = set_text_frame(5, UiProp::Art as u16, b"hud/panel.png");
         assert_eq!(
             decode_submit_frame(&art).unwrap().ops,
             vec![UiSubmitOp::SetText {

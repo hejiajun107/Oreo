@@ -200,3 +200,62 @@ fn an_shp_body_reads_primary_facing_through_the_games_current() {
         [0x3FFC, 0x4000]
     );
 }
+
+/// C5: managed contributions fold into the WASM client modules' `LocalLooks`
+/// at capture. Tint words OR and intensities add in the same order
+/// `custom_tint` folds successive owners; hidden is ORed; a WASM decoration's
+/// live `model_frame` is preserved. Neither source map is mutated.
+#[test]
+fn managed_local_looks_compose_with_wasm_decorations() {
+    let mut wasm = LocalLooks::new();
+    wasm.insert(
+        7,
+        LocalLook {
+            tint: Some(([0xFF, 0x00, 0x00], 0.5)),
+            hidden: false,
+            model_frame: Some(ModelFrame { x: 120, ..ModelFrame::default() }),
+        },
+    );
+    wasm.insert(
+        8,
+        LocalLook {
+            tint: None,
+            hidden: true,
+            model_frame: None,
+        },
+    );
+    let mut managed = LocalLooks::new();
+    managed.insert(
+        7,
+        LocalLook {
+            tint: Some(([0x00, 0xFF, 0x00], managed_tint_intensity(750))),
+            hidden: true,
+            model_frame: None,
+        },
+    );
+    managed.insert(
+        9,
+        LocalLook {
+            tint: Some(([0, 0, 0], managed_tint_intensity(250))),
+            hidden: false,
+            model_frame: None,
+        },
+    );
+    let merged = merge_managed_local_looks(&wasm, &managed);
+    // Subject 7: ORed colour, added intensity, ORed hidden, WASM frame kept.
+    let seven = merged[&7];
+    assert_eq!(seven.tint, Some(([0xFF, 0xFF, 0x00], 0.5 + managed_tint_intensity(750))));
+    assert!(seven.hidden);
+    assert_eq!(seven.model_frame, Some(ModelFrame { x: 120, ..ModelFrame::default() }));
+    // Subject 8: WASM-only hidden look is untouched by the managed map.
+    assert_eq!(merged[&8], wasm[&8]);
+    // Subject 9: managed-only brightness contribution (black word).
+    assert_eq!(merged[&9].tint, Some(([0, 0, 0], managed_tint_intensity(250))));
+    assert!(!merged[&9].hidden);
+    // The source maps stay independent so either can republish alone.
+    assert_eq!(wasm[&7].tint, Some(([0xFF, 0x00, 0x00], 0.5)));
+    assert!(!wasm[&7].hidden);
+    assert!(!managed.contains_key(&8));
+    // An empty managed map is the identity (stock/WASM-only captures).
+    assert_eq!(merge_managed_local_looks(&wasm, &LocalLooks::new()), wasm);
+}

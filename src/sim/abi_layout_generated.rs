@@ -21,6 +21,8 @@ type ReadModelFn = Option<unsafe extern "C" fn(*mut c_void, *const OreoReadModel
 type LocalSelectionReadFn = Option<unsafe extern "C" fn(*mut c_void, *mut OreoLocalSelectionInfo, *mut u64, u32) -> i32>;
 type LocalSelectionApplyFn = Option<unsafe extern "C" fn(*mut c_void, u32, *const u64, u32, *mut OreoLocalSelectionReceipt) -> i32>;
 type LocalSelectionOutcomesFn = Option<unsafe extern "C" fn(*mut c_void, u64, *mut OreoLocalSelectionReceipt, u32) -> i32>;
+type LocalPresentationApplyFn = Option<unsafe extern "C" fn(*mut c_void, *const OreoLocalPresentationEntry, u32, *mut OreoLocalPresentationReceipt) -> i32>;
+type LocalPresentationReadFn = Option<unsafe extern "C" fn(*mut c_void, *mut OreoLocalPresentationInfo, *mut OreoLocalPresentationEntry, u32) -> i32>;
 
 #[repr(C)]
 struct TechnoReceiveDamagePayload {
@@ -230,6 +232,8 @@ struct OreoHostApi {
     local_selection_read: LocalSelectionReadFn,
     local_selection_apply: LocalSelectionApplyFn,
     local_selection_outcomes: LocalSelectionOutcomesFn,
+    local_presentation_apply: LocalPresentationApplyFn,
+    local_presentation_read: LocalPresentationReadFn,
 }
 
 #[repr(C)]
@@ -286,6 +290,34 @@ struct OreoLocalSelectionReceipt {
     sequence: u64,
     epoch: u64,
     revision: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct OreoLocalPresentationEntry {
+    subject: u64,
+    tint_rgb: u32,
+    intensity_milli: i32,
+    flags: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct OreoLocalPresentationReceipt {
+    status: u32,
+    reason: u32,
+    generation: u64,
+    epoch: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct OreoLocalPresentationInfo {
+    generation: u64,
+    epoch: u64,
+    count: u32,
+    flags: u32,
 }
 
 // ---- Generated compile-time ABI layout assertions ----
@@ -413,7 +445,7 @@ const _: () = {
     assert!(core::mem::offset_of!(OreoStateWriter, ctx) == 0, "ABI offset mismatch for OreoStateWriter.Ctx");
     assert!(core::mem::offset_of!(OreoStateWriter, write) == 8, "ABI offset mismatch for OreoStateWriter.Write");
     assert!(core::mem::offset_of!(OreoStateWriter, max_size) == 16, "ABI offset mismatch for OreoStateWriter.MaxSize");
-    assert!(core::mem::size_of::<OreoHostApi>() == 176, "ABI size mismatch for OreoHostApi");
+    assert!(core::mem::size_of::<OreoHostApi>() == 192, "ABI size mismatch for OreoHostApi");
     assert!(core::mem::offset_of!(OreoHostApi, abi_version) == 0, "ABI offset mismatch for OreoHostApi.AbiVersion");
     assert!(core::mem::offset_of!(OreoHostApi, struct_size) == 4, "ABI offset mismatch for OreoHostApi.StructSize");
     assert!(core::mem::offset_of!(OreoHostApi, capabilities) == 8, "ABI offset mismatch for OreoHostApi.Capabilities");
@@ -437,6 +469,8 @@ const _: () = {
     assert!(core::mem::offset_of!(OreoHostApi, local_selection_read) == 152, "ABI offset mismatch for OreoHostApi.LocalSelectionRead");
     assert!(core::mem::offset_of!(OreoHostApi, local_selection_apply) == 160, "ABI offset mismatch for OreoHostApi.LocalSelectionApply");
     assert!(core::mem::offset_of!(OreoHostApi, local_selection_outcomes) == 168, "ABI offset mismatch for OreoHostApi.LocalSelectionOutcomes");
+    assert!(core::mem::offset_of!(OreoHostApi, local_presentation_apply) == 176, "ABI offset mismatch for OreoHostApi.LocalPresentationApply");
+    assert!(core::mem::offset_of!(OreoHostApi, local_presentation_read) == 184, "ABI offset mismatch for OreoHostApi.LocalPresentationRead");
     assert!(core::mem::size_of::<OreoUiScreenInfo>() == 16, "ABI size mismatch for OreoUiScreenInfo");
     assert!(core::mem::offset_of!(OreoUiScreenInfo, width) == 0, "ABI offset mismatch for OreoUiScreenInfo.Width");
     assert!(core::mem::offset_of!(OreoUiScreenInfo, height) == 4, "ABI offset mismatch for OreoUiScreenInfo.Height");
@@ -471,5 +505,21 @@ const _: () = {
     assert!(core::mem::offset_of!(OreoLocalSelectionReceipt, sequence) == 8, "ABI offset mismatch for OreoLocalSelectionReceipt.Sequence");
     assert!(core::mem::offset_of!(OreoLocalSelectionReceipt, epoch) == 16, "ABI offset mismatch for OreoLocalSelectionReceipt.Epoch");
     assert!(core::mem::offset_of!(OreoLocalSelectionReceipt, revision) == 24, "ABI offset mismatch for OreoLocalSelectionReceipt.Revision");
+    assert!(core::mem::size_of::<OreoLocalPresentationEntry>() == 24, "ABI size mismatch for OreoLocalPresentationEntry");
+    assert!(core::mem::offset_of!(OreoLocalPresentationEntry, subject) == 0, "ABI offset mismatch for OreoLocalPresentationEntry.Subject");
+    assert!(core::mem::offset_of!(OreoLocalPresentationEntry, tint_rgb) == 8, "ABI offset mismatch for OreoLocalPresentationEntry.TintRgb");
+    assert!(core::mem::offset_of!(OreoLocalPresentationEntry, intensity_milli) == 12, "ABI offset mismatch for OreoLocalPresentationEntry.IntensityMilli");
+    assert!(core::mem::offset_of!(OreoLocalPresentationEntry, flags) == 16, "ABI offset mismatch for OreoLocalPresentationEntry.Flags");
+    assert!(core::mem::offset_of!(OreoLocalPresentationEntry, reserved) == 20, "ABI offset mismatch for OreoLocalPresentationEntry.Reserved");
+    assert!(core::mem::size_of::<OreoLocalPresentationReceipt>() == 24, "ABI size mismatch for OreoLocalPresentationReceipt");
+    assert!(core::mem::offset_of!(OreoLocalPresentationReceipt, status) == 0, "ABI offset mismatch for OreoLocalPresentationReceipt.Status");
+    assert!(core::mem::offset_of!(OreoLocalPresentationReceipt, reason) == 4, "ABI offset mismatch for OreoLocalPresentationReceipt.Reason");
+    assert!(core::mem::offset_of!(OreoLocalPresentationReceipt, generation) == 8, "ABI offset mismatch for OreoLocalPresentationReceipt.Generation");
+    assert!(core::mem::offset_of!(OreoLocalPresentationReceipt, epoch) == 16, "ABI offset mismatch for OreoLocalPresentationReceipt.Epoch");
+    assert!(core::mem::size_of::<OreoLocalPresentationInfo>() == 24, "ABI size mismatch for OreoLocalPresentationInfo");
+    assert!(core::mem::offset_of!(OreoLocalPresentationInfo, generation) == 0, "ABI offset mismatch for OreoLocalPresentationInfo.Generation");
+    assert!(core::mem::offset_of!(OreoLocalPresentationInfo, epoch) == 8, "ABI offset mismatch for OreoLocalPresentationInfo.Epoch");
+    assert!(core::mem::offset_of!(OreoLocalPresentationInfo, count) == 16, "ABI offset mismatch for OreoLocalPresentationInfo.Count");
+    assert!(core::mem::offset_of!(OreoLocalPresentationInfo, flags) == 20, "ABI offset mismatch for OreoLocalPresentationInfo.Flags");
 };
-// structs checked: 24
+// structs checked: 27

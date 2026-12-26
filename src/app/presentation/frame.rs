@@ -124,6 +124,47 @@ impl Default for ModelFrame {
 /// Every object's [`LocalLook`], by stable id.
 pub(crate) type LocalLooks = std::collections::BTreeMap<u64, LocalLook>;
 
+/// Full-unit tint intensity for a managed contribution carrying thousandths.
+///
+/// `lighting::with_module_tint` adds `(intensity * 1000.0) as i32` (truncating
+/// toward zero) to the custom tint intensity. Biasing by a quarter thousandth
+/// makes that truncation land exactly on the requested signed milli value for
+/// every accepted bound (`-10000..=10000`) without changing how WASM
+/// decorations are converted.
+pub(crate) fn managed_tint_intensity(intensity_milli: i32) -> f64 {
+    let bias = if intensity_milli >= 0 { 0.25 } else { -0.25 };
+    (f64::from(intensity_milli) + bias) / 1000.0
+}
+
+/// Folds managed local-presentation contributions into the WASM client
+/// modules' local looks without changing either source map.
+///
+/// Tint composes exactly as `custom_tint` folds successive owners: RGB bytes
+/// OR together and intensities add (in full units), so a managed pulse and a
+/// WASM decoration on one object both contribute. Visibility is the OR of
+/// both. A managed contribution never supplies a `model_frame`; a WASM
+/// decoration's live frame transform is kept.
+pub(crate) fn merge_managed_local_looks(base: &LocalLooks, managed: &LocalLooks) -> LocalLooks {
+    let mut merged = base.clone();
+    for (&id, contribution) in managed {
+        let look = merged.entry(id).or_default();
+        look.tint = match (look.tint, contribution.tint) {
+            (Some((base, base_intensity)), Some((extra, extra_intensity))) => Some((
+                [
+                    base[0] | extra[0],
+                    base[1] | extra[1],
+                    base[2] | extra[2],
+                ],
+                base_intensity + extra_intensity,
+            )),
+            (None, Some(tint)) => Some(tint),
+            (base, None) => base,
+        };
+        look.hidden |= contribution.hidden;
+    }
+    merged
+}
+
 /// One object's draw record: its state under [`GameEntity`]'s names.
 #[derive(Clone, Debug)]
 pub(crate) struct ObjectRecord {
@@ -1897,6 +1938,14 @@ impl ObjectRecord {
         self.module
             .get_or_insert_with(|| Box::new(ModuleFacts::default()))
             .tint = tint;
+    }
+
+    /// Inject a client-module or managed local look into a test record, as a
+    /// captured `LocalLook` reaches `custom_tint` and the hidden check.
+    pub(crate) fn set_local_look_for_test(&mut self, look: LocalLook) {
+        self.module
+            .get_or_insert_with(|| Box::new(ModuleFacts::default()))
+            .local_look = look;
     }
 
     /// The record of `sim`'s object `id` under `rules`.

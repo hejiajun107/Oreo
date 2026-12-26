@@ -130,6 +130,7 @@ impl App {
         // before the match GUI is retired below.
         crate::app::ext_ui::teardown(&mut state.match_state);
         crate::app::local_selection::teardown();
+        crate::app::local_presentation::teardown_for_match(&mut state.match_state);
         let wall_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
         let rules_source = crate::app::shell_rules::RulesSource::of(
             state.frontend.shell_route,

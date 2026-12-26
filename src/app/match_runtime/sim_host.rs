@@ -135,6 +135,17 @@ pub(crate) struct SimHost {
     status_rows: bool,
     /// The client modules' local looks of objects ([`Self::set_local_looks`]).
     local_looks: crate::app::presentation::frame::LocalLooks,
+    /// Managed extensions' local presentation contributions, already merged
+    /// per subject by `app::local_presentation::sync` ([`Self::set_managed_local_looks`]).
+    /// Kept apart from the WASM client modules' `local_looks` so either source
+    /// can republish without erasing the other; [`Self::frame`] folds both
+    /// through `merge_managed_local_looks` at capture.
+    managed_local_looks: crate::app::presentation::frame::LocalLooks,
+    /// Redraw generation of the effective managed contribution set, or `None`
+    /// when no managed contribution is active. Carried by
+    /// `StillFrame::Battlefield` so a pulse that changes only local
+    /// presentation repaints while the simulation stands still.
+    local_presentation_key: Option<u64>,
     /// Whether frames capture the status templates' amounts
     /// ([`Self::capture_status_amounts`]).
     status_amounts: bool,
@@ -181,6 +192,8 @@ impl SimHost {
             sidebar_types: SidebarTypes::default(),
             status_rows: false,
             local_looks: Default::default(),
+            managed_local_looks: Default::default(),
+            local_presentation_key: None,
             status_amounts: false,
             high_terrain_lift,
             frame_checksums: FrameChecksumState::default(),
@@ -526,11 +539,24 @@ impl SimHost {
         let runtime = self.runtime.as_ref()?;
         let captured = self.frame.get_or_init(|| {
             let started = Instant::now();
+            // The WASM decorations' looks and the managed contributions are
+            // folded into one capture input only while a managed contribution
+            // is active; stock and WASM-only captures borrow the base map.
+            let merged;
+            let looks = if self.managed_local_looks.is_empty() {
+                &self.local_looks
+            } else {
+                merged = crate::app::presentation::frame::merge_managed_local_looks(
+                    &self.local_looks,
+                    &self.managed_local_looks,
+                );
+                &merged
+            };
             let frame = Box::new(PresentationFrame::capture_with_looks(
                 runtime,
                 &self.sidebar_types,
                 self.status_rows,
-                &self.local_looks,
+                looks,
                 self.status_amounts,
                 self.high_terrain_lift,
             ));
@@ -571,6 +597,31 @@ impl SimHost {
         if !self.lent {
             self.forget_frame();
         }
+    }
+
+    /// Have frames carry the managed extensions' local presentation
+    /// contributions (`app::local_presentation::sync`) and the redraw key of
+    /// the effective set. A changed map or key drops a home frame; a lent
+    /// tick's frame stands until the tick comes back.
+    pub(crate) fn set_managed_local_looks(
+        &mut self,
+        looks: crate::app::presentation::frame::LocalLooks,
+        key: Option<u64>,
+    ) {
+        if self.managed_local_looks == looks && self.local_presentation_key == key {
+            return;
+        }
+        self.managed_local_looks = looks;
+        self.local_presentation_key = key;
+        if !self.lent {
+            self.forget_frame();
+        }
+    }
+
+    /// Redraw key of the effective managed local-presentation contributions
+    /// (`None` while none is active), read by the still-frame gate.
+    pub(crate) fn local_presentation_key(&self) -> Option<u64> {
+        self.local_presentation_key
     }
 
     /// Have frames capture the amounts the client modules' status templates
@@ -664,6 +715,10 @@ impl SimHost {
         self.lend_cost = None;
         self.forget_frame();
         self.sidebar_types = SidebarTypes::default();
+        // Managed presentation is per-match: a removed world never keeps its
+        // contributions or redraw key.
+        self.managed_local_looks = Default::default();
+        self.local_presentation_key = None;
         self.spare = None;
         let mut runtime = self.runtime.take()?;
         self.dominator_ripples.take_from(&mut runtime.simulation);

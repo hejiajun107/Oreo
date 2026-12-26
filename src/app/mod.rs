@@ -175,6 +175,7 @@ pub(crate) mod telemetry_server;
 pub(crate) mod types;
 pub(crate) mod ext_ui;
 pub(crate) mod local_selection;
+pub(crate) mod local_presentation;
 pub(crate) mod ui_modules;
 pub(crate) mod ui_sound;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

@@ -1542,6 +1542,11 @@ impl App {
         // selection snapshot and apply queued authorized extension mutations
         // through the stock selection path at this main-thread boundary.
         crate::app::local_selection::sync(state);
+        // Generic managed local-presentation contributions (C5): publish the
+        // local battlefield scope, prune dead/despawned subjects, and fold the
+        // effective per-subject tint/intensity/hidden contributions into the
+        // client-only LocalLook path with their redraw generation.
+        crate::app::local_presentation::sync(state);
         // Native polls timed pause before Logic, then Manage55DDA5 afterwards.
         // Retain that admission: Action110 can enter a new hold during Logic.
         // Exact-step diagnostics already advanced their admitted frame above.

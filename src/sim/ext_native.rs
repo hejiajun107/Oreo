@@ -529,6 +529,7 @@ impl Drop for NativeState {
             if token != 0 {
                 crate::util::ext_ui_mailbox::mailbox().unregister_runtime(token);
                 crate::util::ext_local_selection::mailbox().unregister_runtime(token);
+                crate::util::ext_local_presentation::mailbox().unregister_runtime(token);
             }
         }
         // Only a state that actually owned loaded runtimes owns the
@@ -1876,6 +1877,11 @@ const HOST_CAPABILITY_READ_MODEL_V1: u64 = 2;
 /// `LocalSelectionApply` (offset 160) callbacks are always wired on the
 /// engine host. The 144/152-byte prefixes are unchanged.
 const HOST_CAPABILITY_LOCAL_SELECTION_V1: u64 = 4;
+/// C5: `OreoHostApi.Capabilities` bit 3 (`HostCapabilityLocalPresentationV1`).
+/// Set because the appended `LocalPresentationApply` (offset 176) and
+/// `LocalPresentationRead` (offset 184) callbacks are always wired on the
+/// engine host. The 144/152/176-byte prefixes are unchanged.
+const HOST_CAPABILITY_LOCAL_PRESENTATION_V1: u64 = 8;
 /// Maximum generic read-model requests processed by one host callback.
 pub const READ_MODEL_MAX_REQUESTS: u32 = 4096;
 /// Maximum optional custom-source UTF-8 argument bytes in one request.
@@ -2283,6 +2289,180 @@ unsafe extern "C" fn host_local_selection_outcomes(
         }
     }
     count as i32
+}
+
+// ============================================================================
+// C5: generic local per-object presentation contributions (tint/intensity/
+// hidden) + redraw generation.
+//
+// Two append-only callbacks at the tail of `OreoHostApi` (offsets 176 and 184,
+// ABI 1.0, 176 -> 192 bytes; capability bit 3). Both are thin synchronous
+// wrappers over the bounded `util::ext_local_presentation` mailbox: they never
+// read or write the simulation, its hash/saves/network or render state. The
+// app's main-thread pump (`app::local_presentation::sync`) publishes the local
+// battlefield scope, prunes dead/despawned subjects and folds the effective
+// contributions into the client-only `LocalLooks` consumed by `custom_tint`.
+// ============================================================================
+
+/// `LocalPresentationApply(ctx, entries, entry_count, out_receipt)`.
+///
+/// Replaces the calling runtime's per-subject local contribution set with
+/// `entry_count` 24-byte `OreoLocalPresentationEntry` records (an empty list
+/// clears it). Fills the 24-byte `OreoLocalPresentationReceipt`
+/// (`status`, `reason`, `generation`, `epoch`) and returns `0` whenever the
+/// receipt was written, including a `Refused` receipt; `1` for a null receipt
+/// or an invalid structural argument (a non-null `entries` pointer is required
+/// for a non-empty list and the declared count is capped before any slice is
+/// formed). The managed pointer is read only for this synchronous call and
+/// never retained.
+unsafe extern "C" fn host_local_presentation_apply(
+    ctx: *mut c_void,
+    entries: *const OreoLocalPresentationEntry,
+    entry_count: u32,
+    out_receipt: *mut OreoLocalPresentationReceipt,
+) -> i32 {
+    use crate::util::ext_local_presentation as presentation;
+    if out_receipt.is_null() {
+        return 1;
+    }
+    let token = host_ui_token(ctx);
+    let mailbox = presentation::mailbox();
+    let receipt = if token == 0 || !mailbox.is_registered(token) {
+        presentation::LocalPresentationReceipt {
+            status: presentation::STATUS_REFUSED,
+            reason: presentation::REASON_NOT_AUTHORIZED,
+            generation: mailbox.effective().generation,
+            epoch: mailbox.effective().epoch,
+        }
+    } else if entry_count > presentation::LOCAL_PRESENTATION_MAX_SUBJECTS {
+        // Reject an oversized declared count before forming a slice.
+        let effective = mailbox.effective();
+        presentation::LocalPresentationReceipt {
+            status: presentation::STATUS_REFUSED,
+            reason: presentation::REASON_LIMIT,
+            generation: effective.generation,
+            epoch: effective.epoch,
+        }
+    } else if entry_count > 0 && entries.is_null() {
+        let effective = mailbox.effective();
+        presentation::LocalPresentationReceipt {
+            status: presentation::STATUS_REFUSED,
+            reason: presentation::REASON_INVALID_ARGUMENT,
+            generation: effective.generation,
+            epoch: effective.epoch,
+        }
+    } else {
+        // SAFETY: `entries` is non-null when `entry_count > 0`, and the
+        // caller passes `entry_count` readable entries (capped at 4096
+        // above) for this synchronous call. The mailbox copies what it
+        // accepts and never stores `entries`.
+        let mut copied = Vec::with_capacity(entry_count as usize);
+        let mut unknown_bits = false;
+        if entry_count > 0 {
+            let raw = unsafe { std::slice::from_raw_parts(entries, entry_count as usize) };
+            for entry in raw {
+                // Unknown entry bits are reserved for a future revision:
+                // refuse the whole batch rather than ignoring them.
+                if entry.reserved != 0 || entry.flags & !presentation::FLAG_HIDDEN != 0 {
+                    unknown_bits = true;
+                    break;
+                }
+                copied.push(presentation::LocalPresentationEntry {
+                    subject: entry.subject,
+                    tint_rgb: entry.tint_rgb,
+                    intensity_milli: entry.intensity_milli,
+                    hidden: entry.flags & presentation::FLAG_HIDDEN != 0,
+                });
+            }
+        }
+        if unknown_bits {
+            let effective = mailbox.effective();
+            presentation::LocalPresentationReceipt {
+                status: presentation::STATUS_REFUSED,
+                reason: presentation::REASON_INVALID_ARGUMENT,
+                generation: effective.generation,
+                epoch: effective.epoch,
+            }
+        } else {
+            mailbox.apply(token, &copied)
+        }
+    };
+    // SAFETY: `out_receipt` was checked non-null; the caller passes a writable
+    // aligned `OreoLocalPresentationReceipt` for this synchronous write.
+    unsafe {
+        *out_receipt = OreoLocalPresentationReceipt {
+            status: receipt.status,
+            reason: receipt.reason,
+            generation: receipt.generation,
+            epoch: receipt.epoch,
+        };
+    }
+    0
+}
+
+/// `LocalPresentationRead(ctx, out_info, out_entries, entry_capacity)`.
+///
+/// Fills the 24-byte `OreoLocalPresentationInfo` header (`generation`,
+/// `epoch`, `count`, `flags`) from this runtime's accepted contribution set
+/// and returns the number of entries in that set. When `out_entries` is
+/// non-null and `entry_capacity` is at least that count, the 24-byte entries
+/// are copied in ascending subject order and `0` is returned (a zero count
+/// also returns `0`). A short/null buffer copies nothing and returns the
+/// required count for a retry. Negative returns are `-OreoStatus`: `-4` for a
+/// zero/unknown runtime token, `-1` for a null `out_info`, `-6` when the set
+/// exceeds the read bound.
+unsafe extern "C" fn host_local_presentation_read(
+    ctx: *mut c_void,
+    out_info: *mut OreoLocalPresentationInfo,
+    out_entries: *mut OreoLocalPresentationEntry,
+    entry_capacity: u32,
+) -> i32 {
+    use crate::util::ext_local_presentation as presentation;
+    let token = host_ui_token(ctx);
+    let mailbox = presentation::mailbox();
+    let Some((info, entries)) = (token != 0 && mailbox.is_registered(token))
+        .then(|| mailbox.read_runtime(token))
+        .flatten()
+    else {
+        return -4;
+    };
+    if out_info.is_null() {
+        return -1;
+    }
+    let count = entries.len();
+    if count > presentation::LOCAL_PRESENTATION_MAX_SUBJECTS as usize {
+        return -6;
+    }
+    // SAFETY: `out_info` was checked non-null; the caller passes a writable
+    // aligned `OreoLocalPresentationInfo` for this synchronous fill.
+    unsafe {
+        *out_info = OreoLocalPresentationInfo {
+            generation: info.generation,
+            epoch: info.epoch,
+            count: count as u32,
+            flags: info.flags,
+        };
+    }
+    if count == 0 {
+        return 0;
+    }
+    if out_entries.is_null() || entry_capacity < count as u32 {
+        return count as i32;
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        // SAFETY: the caller supplies `entry_capacity >= count` writable
+        // aligned entry slots; only `count` are written.
+        unsafe {
+            *out_entries.add(index) = OreoLocalPresentationEntry {
+                subject: entry.subject,
+                tint_rgb: entry.tint_rgb,
+                intensity_milli: entry.intensity_milli,
+                flags: if entry.hidden { presentation::FLAG_HIDDEN } else { 0 },
+                reserved: 0,
+            };
+        }
+    }
+    0
 }
 
 // ============================================================================
@@ -5128,7 +5308,9 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
     let mut host = Box::new(OreoHostApi {
         abi_version: (1 << 16) | 0,
         struct_size: std::mem::size_of::<OreoHostApi>() as u32,
-        capabilities: HOST_CAPABILITY_UI_V1 | HOST_CAPABILITY_LOCAL_SELECTION_V1,
+        capabilities: HOST_CAPABILITY_UI_V1
+            | HOST_CAPABILITY_LOCAL_SELECTION_V1
+            | HOST_CAPABILITY_LOCAL_PRESENTATION_V1,
         ctx: std::ptr::null_mut(),
         frame: Some(host_frame),
         random: Some(host_random),
@@ -5149,6 +5331,8 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
         local_selection_read: Some(host_local_selection_read),
         local_selection_apply: Some(host_local_selection_apply),
         local_selection_outcomes: Some(host_local_selection_outcomes),
+        local_presentation_apply: Some(host_local_presentation_apply),
+        local_presentation_read: Some(host_local_presentation_read),
     });
     // Advertise the appended read-model capability only when the extension
     // layer installed its provider before this runtime's table was built.
@@ -5354,6 +5538,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                 let token = host_ui_token(host.ctx);
                 crate::util::ext_ui_mailbox::mailbox().register_runtime(token);
                 crate::util::ext_local_selection::mailbox().register_runtime(token);
+                crate::util::ext_local_presentation::mailbox().register_runtime(token);
                 let status = runtime.initialize(host_ptr);
                 if status == 0 {
                     // D21 Gate 2: bind after successful initialize, while the
@@ -5406,6 +5591,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                 } else {
                     crate::util::ext_ui_mailbox::mailbox().unregister_runtime(token);
                     crate::util::ext_local_selection::mailbox().unregister_runtime(token);
+                    crate::util::ext_local_presentation::mailbox().unregister_runtime(token);
                     log::error!(target: "oreo_ext", "initialize {} failed: {}", runtime.runtime_id, status);
                 }
             }

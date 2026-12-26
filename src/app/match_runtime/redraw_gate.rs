@@ -254,6 +254,13 @@ pub(crate) fn still_frame<R>(
                 // an interactive overlay repaints while the simulation still
                 // stands still.
                 ext_ui: match_state.ext_ui.picture_key(),
+                // Managed local presentation (C5): `None` while no accepted
+                // per-subject contribution is active; otherwise its monotonic
+                // redraw generation, so a pulse that changes only tint,
+                // intensity or body-hidden state repaints while the world and
+                // the simulation still stand. Clearing the last contribution
+                // returns to `None` and owes exactly one cleanup redraw.
+                local_presentation: match_state.sim_runtime.local_presentation_key(),
                 panel_due,
                 fonts,
             })
@@ -449,6 +456,13 @@ pub(crate) enum StillFrame {
         /// applied submit, a hover/press/focus look, the viewport or the
         /// overlay generation moves it and a still battlefield repaints.
         ext_ui: Option<u64>,
+        /// The managed local-presentation redraw generation
+        /// (`app::local_presentation::sync`): `None` while no managed
+        /// per-subject tint/intensity/hidden contribution is active, so stock
+        /// still frames stay keyless. A pulse that changes only local
+        /// presentation advances it and the still battlefield repaints; the
+        /// last clear returns it to `None`.
+        local_presentation: Option<u64>,
         /// Whether the shown performance panel has new figures.
         panel_due: bool,
         fonts: usize,
@@ -750,6 +764,7 @@ mod tests {
             atlas_growths: 0,
             modules: None,
             ext_ui: None,
+            local_presentation: None,
             panel_due: false,
             fonts: 0,
         }
@@ -822,6 +837,16 @@ mod tests {
         if let StillFrame::Battlefield { ext_ui, .. } = &mut extension_overlay {
             *ext_ui = Some(0x0E37_0000_0000_0001);
         }
+        // A managed local-presentation pulse (tint/intensity/hidden only).
+        let mut presentation_pulse = shown;
+        if let StillFrame::Battlefield { local_presentation, .. } = &mut presentation_pulse {
+            *local_presentation = Some(1);
+        }
+        // A later pulse: generation advanced, simulation unchanged.
+        let mut later_pulse = presentation_pulse;
+        if let StillFrame::Battlefield { local_presentation, .. } = &mut later_pulse {
+            *local_presentation = Some(2);
+        }
         let mut gate = RedrawGate::default();
         gate.record_presented(Some(shown), t, LIMITS);
         assert_eq!(gate.next_pass(after_limit), NextPass::Probe);
@@ -846,6 +871,8 @@ mod tests {
             new_figures,
             module_nodes,
             extension_overlay,
+            presentation_pulse,
+            later_pulse,
         ] {
             assert_eq!(
                 gate.probe_verdict(Some(changed), after_limit, false),
@@ -854,6 +881,39 @@ mod tests {
         }
         gate.record_presented(None, t, LIMITS);
         assert_eq!(gate.next_pass(after_limit), NextPass::Draw);
+    }
+
+    /// Managed local presentation owns a narrow redraw key: nothing while no
+    /// contribution is active, a new draw on every generation change, and one
+    /// cleanup draw when the last contribution clears.
+    #[test]
+    fn local_presentation_key_draws_on_pulse_and_clear_only_while_active() {
+        let t = Instant::now();
+        let after_limit = t + LIMITS.picture;
+        let keyed = |key: Option<u64>| {
+            let mut frame = battlefield(120, 480.0, 7, true);
+            if let StillFrame::Battlefield { local_presentation, .. } = &mut frame {
+                *local_presentation = key;
+            }
+            frame
+        };
+        let mut gate = RedrawGate::default();
+        // A stock/WASM-only still picture carries no key and stands.
+        let stock = keyed(None);
+        gate.record_presented(Some(stock), t, LIMITS);
+        assert_eq!(gate.probe_verdict(Some(stock), after_limit, false), ProbeVerdict::Stands);
+        // The first managed pulse starts a bounded redraw.
+        assert_eq!(gate.probe_verdict(Some(keyed(Some(1))), after_limit, false), ProbeVerdict::Draw);
+        gate.record_presented(Some(keyed(Some(1))), t, LIMITS);
+        assert_eq!(gate.probe_verdict(Some(keyed(Some(1))), after_limit, false), ProbeVerdict::Stands);
+        // A later intensity/colour/hidden change advances the generation.
+        assert_eq!(gate.probe_verdict(Some(keyed(Some(2))), after_limit, false), ProbeVerdict::Draw);
+        gate.record_presented(Some(keyed(Some(2))), t, LIMITS);
+        // Clearing every contribution returns the key to None: one redraw
+        // removes the tint, then the stock picture stands again.
+        assert_eq!(gate.probe_verdict(Some(stock), after_limit, false), ProbeVerdict::Draw);
+        gate.record_presented(Some(stock), t, LIMITS);
+        assert_eq!(gate.probe_verdict(Some(stock), after_limit, false), ProbeVerdict::Stands);
     }
 
     #[test]

@@ -530,6 +530,7 @@ impl Drop for NativeState {
                 crate::util::ext_ui_mailbox::mailbox().unregister_runtime(token);
                 crate::util::ext_local_selection::mailbox().unregister_runtime(token);
                 crate::util::ext_local_presentation::mailbox().unregister_runtime(token);
+                crate::util::ext_local_gesture::mailbox().unregister_runtime(token);
             }
         }
         // Only a state that actually owned loaded runtimes owns the
@@ -1882,6 +1883,12 @@ const HOST_CAPABILITY_LOCAL_SELECTION_V1: u64 = 4;
 /// `LocalPresentationRead` (offset 184) callbacks are always wired on the
 /// engine host. The 144/152/176-byte prefixes are unchanged.
 const HOST_CAPABILITY_LOCAL_PRESENTATION_V1: u64 = 8;
+/// C6: `OreoHostApi.Capabilities` bit 4 (`HostCapabilityLocalGestureV1`).
+/// Set because the appended `LocalGestureSubscribe` (offset 192),
+/// `LocalGestureUnsubscribe` (200), `LocalGesturePoll` (208),
+/// `LocalGestureTryCapture` (216) and `LocalGestureRelease` (224) callbacks
+/// are always wired on the engine host. The 192-byte prefix is unchanged.
+const HOST_CAPABILITY_LOCAL_GESTURE_V1: u64 = 16;
 /// Maximum generic read-model requests processed by one host callback.
 pub const READ_MODEL_MAX_REQUESTS: u32 = 4096;
 /// Maximum optional custom-source UTF-8 argument bytes in one request.
@@ -2463,6 +2470,132 @@ unsafe extern "C" fn host_local_presentation_read(
         }
     }
     0
+}
+
+// ============================================================================
+// C6: generic local pointer gesture routing for managed extensions (GP-B07).
+//
+// Five append-only callbacks at the tail of `OreoHostApi` (offsets 192..224,
+// ABI 1.0, 192 -> 232 bytes; capability bit 4). They are thin wrappers over
+// the bounded `util::ext_local_gesture` FIFO: never read or write simulation,
+// hash/save/network or render state, never retain managed pointers, and never
+// call back into managed code. The app input route
+// (`app::local_gesture::pointer_button`/`pointer_moved`) feeds observed
+// `Down`/`Move`/`Up` events plus terminal `Cancel`; observer mode leaves the
+// stock path untouched, while `LocalGestureTryCapture` arms stock suppression
+// and one stock-gesture cancellation drained by `app::local_gesture::sync`.
+// ============================================================================
+
+/// `LocalGestureSubscribe(ctx, flags) -> token (> 0) | -OreoStatus`.
+///
+/// `flags` is reserved and must be zero. One subscription per runtime;
+/// repeating the call returns the existing token. Returns `-4` for a zero or
+/// unregistered runtime token or a foreign runtime, `-1` for nonzero flags,
+/// `-6` when `OreoLocalGesture.MaxSubscriptions` (32) are already active.
+unsafe extern "C" fn host_local_gesture_subscribe(ctx: *mut c_void, flags: u32) -> i64 {
+    use crate::util::ext_local_gesture as gesture;
+    let runtime_token = host_ui_token(ctx);
+    match gesture::mailbox().subscribe(runtime_token, flags) {
+        Ok(token) => token as i64,
+        Err(status) => -(status as i64),
+    }
+}
+
+/// `LocalGestureUnsubscribe(ctx, token) -> OreoStatus`.
+///
+/// Removes this runtime's subscription and queued events; if it owned the
+/// capture, the capture is released and the remaining held gesture stays
+/// suppressed from stock until every button is up. `0` ok, `1` zero token,
+/// `2` unknown token, `4` not authorized / token of another runtime.
+unsafe extern "C" fn host_local_gesture_unsubscribe(ctx: *mut c_void, token: u64) -> i32 {
+    use crate::util::ext_local_gesture as gesture;
+    let runtime_token = host_ui_token(ctx);
+    gesture::mailbox().unsubscribe(runtime_token, token)
+}
+
+/// `LocalGesturePoll(ctx, token, out_events, capacity) -> copied | -OreoStatus`.
+///
+/// Copies up to `min(capacity, pending)` FIFO events for this runtime's
+/// subscription into `out_events` and dequeues exactly those. Returns the
+/// number copied (`0` when empty or `capacity == 0`), or `-OreoStatus` on
+/// error (`-1` for a null buffer with nonzero capacity or a zero token,
+/// `-2` unknown subscription token, `-4` unauthorized/foreign runtime,
+/// `-6` capacity above `OreoLocalGesture.MaxQueueEvents`). The declared
+/// capacity is validated before any pointer is formed; the managed buffer is
+/// written only for this synchronous call and never retained.
+unsafe extern "C" fn host_local_gesture_poll(
+    ctx: *mut c_void,
+    token: u64,
+    out_events: *mut OreoLocalGestureEvent,
+    capacity: u32,
+) -> i32 {
+    use crate::util::ext_local_gesture as gesture;
+    let runtime_token = host_ui_token(ctx);
+    if capacity as usize > gesture::MAX_QUEUE_EVENTS {
+        return -gesture::STATUS_LIMIT;
+    }
+    if capacity == 0 {
+        // Validate authorization even for an empty poll so a stale token is
+        // reported rather than silently looking empty.
+        return match gesture::mailbox().poll(runtime_token, token, 0) {
+            Ok(_) => 0,
+            Err(status) => -status,
+        };
+    }
+    if out_events.is_null() {
+        return -gesture::STATUS_INVALID_ARGUMENT;
+    }
+    match gesture::mailbox().poll(runtime_token, token, capacity as usize) {
+        Ok(events) => {
+            for (index, event) in events.iter().enumerate() {
+                // SAFETY: `out_events` is non-null and the caller supplies
+                // `capacity >= events.len()` writable aligned slots for this
+                // synchronous copy; events.len() is bounded by 128.
+                unsafe {
+                    *out_events.add(index) = OreoLocalGestureEvent {
+                        token: event.token,
+                        timestamp_us: event.timestamp_us,
+                        frame: event.frame,
+                        x: event.x,
+                        y: event.y,
+                        kind: event.kind,
+                        button: event.button,
+                        modifiers: event.modifiers,
+                        pointer_id: event.pointer_id,
+                    };
+                }
+            }
+            events.len() as i32
+        }
+        Err(status) => -status,
+    }
+}
+
+/// `LocalGestureTryCapture(ctx, token) -> OreoStatus`.
+///
+/// Binds the active observed gesture of this runtime's subscription to its
+/// token. On success (`0`) subsequent pointer events go only to this
+/// subscription; stock is suppressed from the next event and the app pump
+/// cancels any pending stock gesture once. `1` zero token, `2` no observed
+/// active gesture, `4` unauthorized/foreign token or another subscription
+/// already holds capture. Repeating while this token owns capture is `0`.
+unsafe extern "C" fn host_local_gesture_try_capture(ctx: *mut c_void, token: u64) -> i32 {
+    use crate::util::ext_local_gesture as gesture;
+    let runtime_token = host_ui_token(ctx);
+    gesture::mailbox().try_capture(runtime_token, token).status
+}
+
+/// `LocalGestureRelease(ctx, token) -> OreoStatus`.
+///
+/// Releases a capture held by this token early; `0` also when no capture is
+/// active (idempotent), `1` zero token, `2` unknown token, `4` unauthorized or
+/// capture owned by another subscription. The remainder of a still-held
+/// gesture remains suppressed from stock and hidden from observers, who
+/// already received their terminal `Cancel` when capture began.
+unsafe extern "C" fn host_local_gesture_release(ctx: *mut c_void, token: u64) -> i32 {
+    use crate::util::ext_local_gesture as gesture;
+    let runtime_token = host_ui_token(ctx);
+    gesture::mailbox().release(runtime_token, token)
 }
 
 // ============================================================================
@@ -5310,7 +5443,8 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
         struct_size: std::mem::size_of::<OreoHostApi>() as u32,
         capabilities: HOST_CAPABILITY_UI_V1
             | HOST_CAPABILITY_LOCAL_SELECTION_V1
-            | HOST_CAPABILITY_LOCAL_PRESENTATION_V1,
+            | HOST_CAPABILITY_LOCAL_PRESENTATION_V1
+            | HOST_CAPABILITY_LOCAL_GESTURE_V1,
         ctx: std::ptr::null_mut(),
         frame: Some(host_frame),
         random: Some(host_random),
@@ -5333,6 +5467,11 @@ fn new_runtime_host_api() -> Box<OreoHostApi> {
         local_selection_outcomes: Some(host_local_selection_outcomes),
         local_presentation_apply: Some(host_local_presentation_apply),
         local_presentation_read: Some(host_local_presentation_read),
+        local_gesture_subscribe: Some(host_local_gesture_subscribe),
+        local_gesture_unsubscribe: Some(host_local_gesture_unsubscribe),
+        local_gesture_poll: Some(host_local_gesture_poll),
+        local_gesture_try_capture: Some(host_local_gesture_try_capture),
+        local_gesture_release: Some(host_local_gesture_release),
     });
     // Advertise the appended read-model capability only when the extension
     // layer installed its provider before this runtime's table was built.
@@ -5539,6 +5678,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                 crate::util::ext_ui_mailbox::mailbox().register_runtime(token);
                 crate::util::ext_local_selection::mailbox().register_runtime(token);
                 crate::util::ext_local_presentation::mailbox().register_runtime(token);
+                crate::util::ext_local_gesture::mailbox().register_runtime(token);
                 let status = runtime.initialize(host_ptr);
                 if status == 0 {
                     // D21 Gate 2: bind after successful initialize, while the
@@ -5592,6 +5732,7 @@ fn load_state(plan: &ManifestPlan) -> NativeState {
                     crate::util::ext_ui_mailbox::mailbox().unregister_runtime(token);
                     crate::util::ext_local_selection::mailbox().unregister_runtime(token);
                     crate::util::ext_local_presentation::mailbox().unregister_runtime(token);
+                    crate::util::ext_local_gesture::mailbox().unregister_runtime(token);
                     log::error!(target: "oreo_ext", "initialize {} failed: {}", runtime.runtime_id, status);
                 }
             }

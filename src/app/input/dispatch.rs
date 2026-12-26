@@ -133,6 +133,11 @@ pub(crate) fn handle_mouse_input(
     button: MouseButton,
     btn_state: ElementState,
 ) {
+    // C6: drain a pending managed-capture stock cancel and emit terminal
+    // Cancels when the local active surface is gone (menu/modal/pause/chat/
+    // replay/watcher/teardown). A no-op unless a managed gesture subscription
+    // or transient gesture state exists; never delays or swallows stock input.
+    crate::app::local_gesture::sync(state);
     // The window path routes these pages in its own handler from the same
     // decision (`input::precedence`); captures enter here directly.
     let rules = crate::app::shell_rules::active_rules(
@@ -347,6 +352,14 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     // ScrollHandleMouse6930A0 refuses ordinary pointer messages while the
     // Scenario input lock is active; capture cancellation already ran in46.
     if crate::app::input::campaign_input::is_locked(&state.match_state) {
+        return;
+    }
+    // C6: generic local pointer gestures (managed extensions). Observer-only
+    // by default: pointer_button returns false and stock/wasm handling below
+    // is unchanged (no swallowing, no delay, no reordering). A subscription
+    // that explicitly captured the active pointer gesture returns true here,
+    // so no stock/wasm/overlay consumer receives the captured press/release.
+    if crate::app::local_gesture::pointer_button(state, button, pressed) {
         return;
     }
     // Client module nodes lie over the match: a press on a clickable one, a
@@ -1964,6 +1977,9 @@ fn clamp_tactical_drag_endpoint(
 }
 
 pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
+    // C6: emit terminal Cancels / drain a stock-cancel request when the local
+    // active surface ended. Fast no-op on stock runs.
+    crate::app::local_gesture::sync(state);
     let rules = crate::app::shell_rules::active_rules(
         crate::app::shell_rules::RulesSource::of(
             state.frontend.shell_route,
@@ -2046,6 +2062,14 @@ pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
             return;
         }
         Some(ModalPage::ShellError | ModalPage::ShellMessageBox) | None => {}
+    }
+    // C6: managed pointer gestures. Observer-only by default: returns false
+    // and every stock/wasm hover and camera step below is unchanged. While a
+    // subscription explicitly owns capture (or the suppressed remainder of a
+    // released capture is draining) it returns true here, before chrome
+    // hover, wasm module hover, camera pan, edge scroll and band-drag update.
+    if crate::app::local_gesture::pointer_moved(state) {
+        return;
     }
     // The chrome's hover and its held button's pushed look follow the
     // cursor (G7, G22 rows 2/3), the layout edit mode included.

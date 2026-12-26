@@ -23,6 +23,11 @@ type LocalSelectionApplyFn = Option<unsafe extern "C" fn(*mut c_void, u32, *cons
 type LocalSelectionOutcomesFn = Option<unsafe extern "C" fn(*mut c_void, u64, *mut OreoLocalSelectionReceipt, u32) -> i32>;
 type LocalPresentationApplyFn = Option<unsafe extern "C" fn(*mut c_void, *const OreoLocalPresentationEntry, u32, *mut OreoLocalPresentationReceipt) -> i32>;
 type LocalPresentationReadFn = Option<unsafe extern "C" fn(*mut c_void, *mut OreoLocalPresentationInfo, *mut OreoLocalPresentationEntry, u32) -> i32>;
+type LocalGestureSubscribeFn = Option<unsafe extern "C" fn(*mut c_void, u32) -> i64>;
+type LocalGestureUnsubscribeFn = Option<unsafe extern "C" fn(*mut c_void, u64) -> i32>;
+type LocalGesturePollFn = Option<unsafe extern "C" fn(*mut c_void, u64, *mut OreoLocalGestureEvent, u32) -> i32>;
+type LocalGestureTryCaptureFn = Option<unsafe extern "C" fn(*mut c_void, u64) -> i32>;
+type LocalGestureReleaseFn = Option<unsafe extern "C" fn(*mut c_void, u64) -> i32>;
 
 #[repr(C)]
 struct TechnoReceiveDamagePayload {
@@ -234,6 +239,11 @@ struct OreoHostApi {
     local_selection_outcomes: LocalSelectionOutcomesFn,
     local_presentation_apply: LocalPresentationApplyFn,
     local_presentation_read: LocalPresentationReadFn,
+    local_gesture_subscribe: LocalGestureSubscribeFn,
+    local_gesture_unsubscribe: LocalGestureUnsubscribeFn,
+    local_gesture_poll: LocalGesturePollFn,
+    local_gesture_try_capture: LocalGestureTryCaptureFn,
+    local_gesture_release: LocalGestureReleaseFn,
 }
 
 #[repr(C)]
@@ -318,6 +328,20 @@ struct OreoLocalPresentationInfo {
     epoch: u64,
     count: u32,
     flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct OreoLocalGestureEvent {
+    token: u64,
+    timestamp_us: u64,
+    frame: u64,
+    x: i32,
+    y: i32,
+    kind: u32,
+    button: u32,
+    modifiers: u32,
+    pointer_id: u32,
 }
 
 // ---- Generated compile-time ABI layout assertions ----
@@ -445,7 +469,7 @@ const _: () = {
     assert!(core::mem::offset_of!(OreoStateWriter, ctx) == 0, "ABI offset mismatch for OreoStateWriter.Ctx");
     assert!(core::mem::offset_of!(OreoStateWriter, write) == 8, "ABI offset mismatch for OreoStateWriter.Write");
     assert!(core::mem::offset_of!(OreoStateWriter, max_size) == 16, "ABI offset mismatch for OreoStateWriter.MaxSize");
-    assert!(core::mem::size_of::<OreoHostApi>() == 192, "ABI size mismatch for OreoHostApi");
+    assert!(core::mem::size_of::<OreoHostApi>() == 232, "ABI size mismatch for OreoHostApi");
     assert!(core::mem::offset_of!(OreoHostApi, abi_version) == 0, "ABI offset mismatch for OreoHostApi.AbiVersion");
     assert!(core::mem::offset_of!(OreoHostApi, struct_size) == 4, "ABI offset mismatch for OreoHostApi.StructSize");
     assert!(core::mem::offset_of!(OreoHostApi, capabilities) == 8, "ABI offset mismatch for OreoHostApi.Capabilities");
@@ -471,6 +495,11 @@ const _: () = {
     assert!(core::mem::offset_of!(OreoHostApi, local_selection_outcomes) == 168, "ABI offset mismatch for OreoHostApi.LocalSelectionOutcomes");
     assert!(core::mem::offset_of!(OreoHostApi, local_presentation_apply) == 176, "ABI offset mismatch for OreoHostApi.LocalPresentationApply");
     assert!(core::mem::offset_of!(OreoHostApi, local_presentation_read) == 184, "ABI offset mismatch for OreoHostApi.LocalPresentationRead");
+    assert!(core::mem::offset_of!(OreoHostApi, local_gesture_subscribe) == 192, "ABI offset mismatch for OreoHostApi.LocalGestureSubscribe");
+    assert!(core::mem::offset_of!(OreoHostApi, local_gesture_unsubscribe) == 200, "ABI offset mismatch for OreoHostApi.LocalGestureUnsubscribe");
+    assert!(core::mem::offset_of!(OreoHostApi, local_gesture_poll) == 208, "ABI offset mismatch for OreoHostApi.LocalGesturePoll");
+    assert!(core::mem::offset_of!(OreoHostApi, local_gesture_try_capture) == 216, "ABI offset mismatch for OreoHostApi.LocalGestureTryCapture");
+    assert!(core::mem::offset_of!(OreoHostApi, local_gesture_release) == 224, "ABI offset mismatch for OreoHostApi.LocalGestureRelease");
     assert!(core::mem::size_of::<OreoUiScreenInfo>() == 16, "ABI size mismatch for OreoUiScreenInfo");
     assert!(core::mem::offset_of!(OreoUiScreenInfo, width) == 0, "ABI offset mismatch for OreoUiScreenInfo.Width");
     assert!(core::mem::offset_of!(OreoUiScreenInfo, height) == 4, "ABI offset mismatch for OreoUiScreenInfo.Height");
@@ -521,5 +550,15 @@ const _: () = {
     assert!(core::mem::offset_of!(OreoLocalPresentationInfo, epoch) == 8, "ABI offset mismatch for OreoLocalPresentationInfo.Epoch");
     assert!(core::mem::offset_of!(OreoLocalPresentationInfo, count) == 16, "ABI offset mismatch for OreoLocalPresentationInfo.Count");
     assert!(core::mem::offset_of!(OreoLocalPresentationInfo, flags) == 20, "ABI offset mismatch for OreoLocalPresentationInfo.Flags");
+    assert!(core::mem::size_of::<OreoLocalGestureEvent>() == 48, "ABI size mismatch for OreoLocalGestureEvent");
+    assert!(core::mem::offset_of!(OreoLocalGestureEvent, token) == 0, "ABI offset mismatch for OreoLocalGestureEvent.Token");
+    assert!(core::mem::offset_of!(OreoLocalGestureEvent, timestamp_us) == 8, "ABI offset mismatch for OreoLocalGestureEvent.TimestampUs");
+    assert!(core::mem::offset_of!(OreoLocalGestureEvent, frame) == 16, "ABI offset mismatch for OreoLocalGestureEvent.Frame");
+    assert!(core::mem::offset_of!(OreoLocalGestureEvent, x) == 24, "ABI offset mismatch for OreoLocalGestureEvent.X");
+    assert!(core::mem::offset_of!(OreoLocalGestureEvent, y) == 28, "ABI offset mismatch for OreoLocalGestureEvent.Y");
+    assert!(core::mem::offset_of!(OreoLocalGestureEvent, kind) == 32, "ABI offset mismatch for OreoLocalGestureEvent.Kind");
+    assert!(core::mem::offset_of!(OreoLocalGestureEvent, button) == 36, "ABI offset mismatch for OreoLocalGestureEvent.Button");
+    assert!(core::mem::offset_of!(OreoLocalGestureEvent, modifiers) == 40, "ABI offset mismatch for OreoLocalGestureEvent.Modifiers");
+    assert!(core::mem::offset_of!(OreoLocalGestureEvent, pointer_id) == 44, "ABI offset mismatch for OreoLocalGestureEvent.PointerId");
 };
-// structs checked: 27
+// structs checked: 28

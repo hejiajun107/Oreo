@@ -131,6 +131,7 @@ impl App {
         crate::app::ext_ui::teardown(&mut state.match_state);
         crate::app::local_selection::teardown();
         crate::app::local_presentation::teardown_for_match(&mut state.match_state);
+        crate::app::local_gesture::teardown();
         let wall_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
         let rules_source = crate::app::shell_rules::RulesSource::of(
             state.frontend.shell_route,
@@ -560,6 +561,11 @@ impl App {
         }
         if !previous.is_open() && next.is_open() && !Self::state_machine_admits_modal(match_state) {
             return;
+        }
+        // C6: opening any in-game pause/menu/save dialog takes the pointer:
+        // terminal Cancel to every managed gesture now and release capture.
+        if next.is_open() {
+            crate::app::local_gesture::on_menu_or_pause();
         }
         if previous == InGameMenuState::Menu {
             crate::app::input::pause_menu::on_close(

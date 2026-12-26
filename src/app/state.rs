@@ -124,6 +124,9 @@ pub(crate) fn reset_scenario_exit_runtime(
     // Managed local-presentation contributions are per-match: drop them with
     // the world so no tint/hidden look or redraw key leaks into the next one.
     crate::app::local_presentation::teardown_for_match(match_state);
+    // Managed local gestures are per-match too: terminal Cancel to every
+    // in-flight observed/captured gesture and release every capture.
+    crate::app::local_gesture::teardown();
     crate::app::lan_service::return_transport(frontend, match_state);
     audio.restore_sound_master();
     // NPATCH (NPExt bug-fix changelog item 79, issue #2931): a mid-shake

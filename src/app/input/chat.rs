@@ -531,6 +531,9 @@ fn open_edit(
     );
     let presentation = &mut match_state.match_presentation;
     if presentation.message_list.add_edit(&prefix, rgb, true) {
+        // C6: opening the chat edit takes the pointer from managed gestures:
+        // terminal Cancel now, not at the next frame/pointer boundary.
+        crate::app::local_gesture::on_chat_edit();
         presentation.chat.target = target;
         presentation.chat.overflow = None;
         if target == ChatTarget::Skirmish {

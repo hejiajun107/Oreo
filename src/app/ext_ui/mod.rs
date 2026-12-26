@@ -274,6 +274,25 @@ pub(crate) fn pointer_button(state: &mut AppState, button: MouseButton, pressed:
     route_pointer_button(ext_ui, gui, x, y, pressed, chat_editing, mailbox)
 }
 
+/// Drop any transient overlay pointer interaction (hover, captured press,
+/// keyboard focus/owned key) without emitting a click. C6 capture calls this
+/// when the managed gesture service takes the pointer over so the overlay
+/// cannot later release a stale press into a click. The overlay is only
+/// touched when its surface is live; outside it `suspend_pointer` would be a
+/// no-op anyway.
+pub(crate) fn cancel_pointer(match_state: &mut MatchState) {
+    let (x, y) = match_state.input.cursor_position();
+    let (x, y) = (pixel(x), pixel(y));
+    let mailbox = mailbox();
+    let MatchState {
+        ext_ui,
+        match_presentation,
+        ..
+    } = match_state;
+    let gui = match_presentation.dialog_ui.gui_mut();
+    let _ = ext_ui.suspend_pointer(gui, x, y, mailbox);
+}
+
 /// Only these four named keys can ever reach the extension overlay.
 fn ext_key(logical: &Key, shift: bool) -> Option<ExtUiKey> {
     match logical {

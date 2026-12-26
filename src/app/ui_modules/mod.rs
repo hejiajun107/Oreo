@@ -1105,6 +1105,20 @@ pub(crate) fn pointer_button(
     consumed
 }
 
+/// Drop transient module pointer state without emitting an event. C6 capture
+/// calls this when the managed gesture service takes the pointer over: the
+/// module's held-button look is released and the consumed-button bits are
+/// cleared so a captured release cannot be routed to a module that thinks it
+/// still owns the press, and a suppressed release cannot leave a stale bit.
+pub(crate) fn cancel_pointer(match_state: &mut MatchState) {
+    let Some(ui) = match_state.ui_modules.as_mut() else {
+        return;
+    };
+    ui.tree.pointer_up(0);
+    ui.tree.pointer_up(1);
+    ui.consumed_buttons = 0;
+}
+
 /// Esc in the match, before the game's own: true when it dismissed a
 /// module's node (`Dismiss`).
 pub(crate) fn key_escape(state: &mut AppState) -> bool {

@@ -158,6 +158,11 @@ impl App {
     /// routed to the region that captured it (the release that would free it
     /// was lost).
     pub(crate) fn release_in_game_pointer_state(match_state: &mut MatchState) {
+        // C6 note: focus-loss / modal-wait terminal Cancels are emitted by the
+        // two call sites below (`local_gesture::on_pointer_reset`) BEFORE this
+        // reset runs. This helper is also the stock-cancel owner called by
+        // `local_gesture::cancel_stock_gesture` when a managed capture begins,
+        // so it must never cancel the capture that requested it.
         match_state.input.tactical_mouse.reset_on_focus_loss();
         match_state.input.selection_state.cancel_drag();
         // VERA right-click orders: a double-click cannot span a focus change.
@@ -713,6 +718,9 @@ impl App {
             }
             (InputLayer::HouseOutcomeWait, Input::Button(_, edge)) => {
                 if !edge.is_pressed() {
+                    // C6: terminal Cancel to every managed local gesture before
+                    // the stock pointer state is dropped for the wait layer.
+                    crate::app::local_gesture::on_pointer_reset();
                     Self::release_in_game_pointer_state(&mut state.match_state);
                 }
                 return;
@@ -3528,6 +3536,10 @@ impl ApplicationHandler for App {
                     // that ended without an `Ended`, so no phantom finger turns
                     // the next tap into a two-finger pan.
                     state.platform.release_cursor_confinement();
+                    // C6: window blur/focus loss is a terminal Cancel for every
+                    // in-flight managed local gesture; release capture before
+                    // the stock pointer state below is dropped.
+                    crate::app::local_gesture::on_pointer_reset();
                     Self::release_in_game_pointer_state(&mut state.match_state);
                     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                     super::shell_mod_import::pointer_button(

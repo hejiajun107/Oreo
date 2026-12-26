@@ -1547,6 +1547,14 @@ impl App {
         // effective per-subject tint/intensity/hidden contributions into the
         // client-only LocalLook path with their redraw generation.
         crate::app::local_presentation::sync(state);
+        // Generic local pointer gestures (C6): once-per-pass scope check and
+        // stock-cancel pump for managed subscriptions. Emits terminal Cancels
+        // when pause/menu/modal/chat/replay/watcher/teardown ended the local
+        // active surface and is a no-op without a subscription.
+        crate::app::local_gesture::sync(state);
+        // `-SPAWN` evidence-only synthetic pointer driver for the C6 gesture
+        // run (`VERA20K_GESTURE_PROBE_START_FRAME`); no-op on ordinary runs.
+        crate::app::local_gesture::probe_input(state);
         // Native polls timed pause before Logic, then Manage55DDA5 afterwards.
         // Retain that admission: Action110 can enter a new hold during Logic.
         // Exact-step diagnostics already advanced their admitted frame above.
